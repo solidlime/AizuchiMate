@@ -103,8 +103,10 @@ async def run(args) -> dict:
         recv_task = asyncio.create_task(receiver())
         await ws.send(json.dumps({"type": "start"}))
         await asyncio.wait_for(want["state"].wait(), timeout=60)
-        for i in range(nframes):
-            chunk = payload[i * frame_bytes:(i + 1) * frame_bytes]
+        # 末尾に 1s の無音を足す: WAV の途中で barge-in が起きても VAD が発話を確定できるように
+        silence = b"\x00" * frame_bytes
+        for i in range(nframes + 25):
+            chunk = payload[i * frame_bytes:(i + 1) * frame_bytes] if i < nframes else silence
             await ws.send(chunk)
             await asyncio.sleep(0.04)
 

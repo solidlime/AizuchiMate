@@ -197,7 +197,13 @@
       if (ctx.state === "suspended") await ctx.resume();
 
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+          suppressLocalAudioPlayback: true,
+        }
       });
       capturing = true;
 
@@ -227,6 +233,17 @@
         let msg;
         try { msg = JSON.parse(e.data); } catch (_) { return; }
         if (msg.type === "state") setState(msg.value);
+        else if (msg.type === "flush") {
+          if (currentAudio) {
+            detachAudio(currentAudio);
+            currentAudio = null;
+          }
+          queue = [];
+          playing = false;
+          lastPlayedKind = null;
+          sessionToken += 1;
+          addLine("bc", "（割り込み）");
+        }
         else if (msg.type === "user_text") addLine("user", "あなた: " + msg.text);
         else if (msg.type === "assistant_text") addLine("assistant", "AI: " + msg.text);
         else if (msg.type === "bc") {

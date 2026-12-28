@@ -78,6 +78,22 @@ def _loud():
     return float32_to_pcm16(np.full(640, 0.2, dtype=np.float32))
 
 
+def _zero():
+    return float32_to_pcm16(np.zeros(640, dtype=np.float32))
+
+
+def _reach_speaking(ws):
+    _start(ws)
+    for _ in range(3):
+        ws.send_bytes(_loud())
+    for _ in range(3):
+        ws.send_bytes(_zero())
+    while True:
+        msg = ws.receive_json()
+        if msg.get("type") == "say":
+            return msg
+
+
 def test_bc_emits_while_listening_and_user_speaking(monkeypatch, tmp_path):
     engine = _setup(monkeypatch, tmp_path)
     engine.every = 1
@@ -262,6 +278,100 @@ def test_slot_released_before_close_join(monkeypatch):
         release_close.set()
         t.join(3.0)
         server._active_sessions = 0
+
+
+def test_bargein_during_speaking_flushes_and_processes_new_turn(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _reach_speaking(ws)
+        for _ in range(11):
+            ws.send_bytes(_loud())
+        msgs = []
+        flush_idx = listen_idx = None
+        while flush_idx is None or listen_idx is None:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "flush" and flush_idx is None:
+                flush_idx = len(msgs) - 1
+            elif m == {"type": "state", "value": "listening"} and flush_idx is not None and listen_idx is None:
+                listen_idx = len(msgs) - 1
+        assert flush_idx < listen_idx
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        while True:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "user_text":
+                break
+        assert m["text"] == "こんにちは"
+        msgs += _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "error"]
+
+
+def test_short_noise_during_speaking_does_not_barge_in(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _reach_speaking(ws)
+        for _ in range(5):
+            ws.send_bytes(_loud())
+        ws.send_bytes(_zero())
+        time.sleep(0.2)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "flush"]
+    assert not [m for m in msgs if m == {"type": "state", "value": "listening"}]
+
+
+def test_bargein_during_thinking_invalidates_old_reply(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_transcribe(audio):
+        entered.set()
+        release.wait(3.0)
+        return "古い発話"
+
+    monkeypatch.setattr(server, "transcribe", slow_transcribe)
+    monkeypatch.setattr(server, "generate_reply", lambda history, text: "古い返答")
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        while True:
+            msg = ws.receive_json()
+            if msg == {"type": "state", "value": "thinking"}:
+                break
+        assert entered.wait(2.0)
+        for _ in range(11):
+            ws.send_bytes(_loud())
+        msgs = []
+        flush_idx = listen_idx = None
+        while flush_idx is None or listen_idx is None:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "flush" and flush_idx is None:
+                flush_idx = len(msgs) - 1
+            elif m == {"type": "state", "value": "listening"} and flush_idx is not None and listen_idx is None:
+                listen_idx = len(msgs) - 1
+        assert flush_idx < listen_idx
+        release.set()
+        time.sleep(0.3)
+        msgs += _drain_until_idle(ws)
+    bad = [
+        m
+        for m in msgs
+        if m.get("type") in ("user_text", "assistant_text", "say")
+        or m == {"type": "state", "value": "speaking"}
+    ]
+    assert bad == []
 
 
 def test_origin_allowed_localhost_any_port_host_match_and_external(monkeypatch):

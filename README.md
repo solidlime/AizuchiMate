@@ -93,6 +93,8 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `WHISPER_BEAM_SIZE` | `1` | faster-whisper beam size (速度優先) |
 | `VAD_THRESHOLD` | `aizuchi/audio.py` の既定値 | VAD 閾値 |
 | `VAD_SILENCE_SEC` | `0.8` | 発話終了とみなす無音時間 |
+| `BARGEIN_THRESHOLD` | `0.03` | barge-in 判定の RMS 閾値 |
+| `BARGEIN_MIN_SPEECH_SEC` | `0.4` | barge-in とみなす連続音声の長さ |
 | `BC_COOLDOWN_SEC` | `1.2` | BC の最小間隔 |
 | `BC_TIMING_THRESHOLD` | `0.5` | `interpret_bc_type` の `timing_threshold` |
 | `MAAI_SIZE` | `medium` | MaAI サイズ (`medium+` も可) |
@@ -121,7 +123,8 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 `idle → listening → thinking → speaking → listening` (停止で `idle`)。
 
 - 受信 (`_recv_loop` / WS)・解析 (`_analysis_loop` = VAD + MaAI)・ターン生成 (`_turn_loop` = STT→LLM→TTS) は並行に動く。
-- `speaking` 中はマイク音声を VAD/MaAI に渡さない (同じ長さのゼロを投入)。応答再生後、クライアントの `playback_done` で `listening` に戻る。barge-in は v1 では未実装。
+- `thinking`/`speaking` 中はマイク音声を VAD/MaAI に渡さない (同じ長さのゼロを投入。BC 抑制も兼ねる)。応答再生後、クライアントの `playback_done` で `listening` に戻る。
+- 割り込み会話 (barge-in): `thinking`/`speaking` 中も mic フレームは受信し、直近 ~2 秒を ring buffer に保持する。RMS > `BARGEIN_THRESHOLD` の連続音声が `BARGEIN_MIN_SPEECH_SEC` 以上に達したら、`_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit する。拾った発話フレームは ring buffer から VAD に push し直し、そのまま新しい user turn として処理する。クライアントは `flush` 受信で再生中の音声とキューを破棄し (`playback_done` は送らない)、ログに「（割り込み）」を出す。
 - BC は `listening` かつ直近 0.3s にユーザー発話 (RMS>threshold) があり、前回 BC から 1.2s 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms` を含む。サーバは音声を合成せずパスだけを送る。
 - 解析スレッドはキュー待ちで寝ずに非ブロッキング poll (0.5ms) で MaAI 結果を拾う (Windows のブロッキング timeout による ~15ms 遅延を回避)。`engine` 無し/待機中も必ず sleep し、例外は info 単位・ループ単位でログして継続する。
 - `start`/`stop` は世代カウンタ `_gen` を進め、旧世代のターンは STT/LLM/TTS の各チェックポイントと `speaking` 遷移・`say` emit・history 更新を同じロック下で拒否される。
@@ -177,13 +180,13 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-33 passed。内訳:
+37 passed。内訳:
 
 - `tests/test_vad.py` — VAD境界 (無音→発話→無音、ゼロ入力は無視)
 - `tests/test_sentence_split.py` — 文分割 (句点・感嘆・疑問・記号なし)
 - `tests/test_bc_gate.py` — BCゲート (クールダウン1.2s、speaking中抑制、発話窓)
 - `tests/test_ws_protocol.py` — WSプロトコル状態遷移 (fake engine/TTS/LLM)
-- `tests/test_server_bc.py` — サーバ BC 経路 (発火・1.2s クールダウン・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・同時接続 4224・範囲外 BC skip)
+- `tests/test_server_bc.py` — サーバ BC 経路 (発火・1.2s クールダウン・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・同時接続 4224・範囲外 BC skip・barge-in 発火/新ターン処理・短い物音では不発火・thinking 中 barge-in で旧応答無効化)
 - `tests/test_llm.py` — LLM 既定モデル/max_tokens・環境変数上書き・空/長さ超過の1回再試行と fallback (キー非ログ)
 - `tests/test_tts.py` — worker reader のキュー分離、死亡→再起動、`SpeechCppTts` (ready→chunk×2→end→48kHz WAV、連続2回 synth、error 応答で例外、死亡→再起動で2回目成功)
 
@@ -203,10 +206,19 @@ Irodori ワーカー単体確認:
 '{"id":"test","text":"こんにちは、いっしょに話そうね。"}' | vendor\Irodori-TTS\.venv\Scripts\python.exe scripts\tts_worker.py
 ```
 
+## 割り込み会話 (barge-in)
+
+`thinking` (AI 思考中) / `speaking` (発話再生中) にユーザーが話し始めると、AI の応答を打ち切って新しい発話を拾う。
+
+- サーバは `thinking`/`speaking` 中も mic フレームを ring buffer (~2s) に溜め、RMS > `BARGEIN_THRESHOLD` (既定 0.03) の連続音声が `BARGEIN_MIN_SPEECH_SEC` (既定 0.4s) 以上続いたら barge-in と判定する。
+- `_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit。ring buffer の該当フレームを VAD に push し直し、そのまま新しい user turn として処理する。
+- クライアントは `flush` 受信で再生中の Audio を停止、キューを破棄し、ログに「（割り込み）」を出す (`playback_done` は送らない)。
+- 限界: エコー除去はブラウザの AEC + `suppressLocalAudioPlayback: true` 頼み。実機マイク・スピーカーでの検証は未実施 (自分の声を拾って誤 barge-in する可能性がある)。
+
 ## 既知の制限・妥協点
 
 - UI はヘッドレス Chromium の擬似マイクで 2 回連続検証済み (`logs/browser_check.py`: BC 1 回以上、fallback でない日本語応答、speaking→listening、console error なし。ScriptProcessor の deprecation warning のみ)。実機マイク・スピーカーでの確認は未実施。
-- Barge-in 未実装。speaking 中のマイクはゼロ扱い。
+- Barge-in はサーバ側は RMS ベースの簡易判定。エコー除去はブラウザの AEC と `suppressLocalAudioPlayback` 頼みで、実機マイク・スピーカーでの検証は未実施 (自分の声を拾って誤 barge-in する可能性がある)。
 - 既定 TTS は speech.cpp (Irodori-TTS v4.1-Small-MF, ヘルタ声クローン)。旧 Irodori Python (v4-Small, bf16, watermark なし) は `TTS_BACKEND=irodori` fallback として残存。
 - 初回ターンは Whisper のモデルロードで十数秒かかる (2 回目以降は warm 値)。speech.cpp ワーカー初回は起動+ロード込みで約 1.7 秒。
 - MaAI medium は medium+ より BC 判定がやや変わる (レイテンシ優先の既定)。

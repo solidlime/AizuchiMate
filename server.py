@@ -20,6 +20,8 @@ from fastapi.staticfiles import StaticFiles
 
 from aizuchi.audio import (
     DEFAULT_VAD_THRESHOLD,
+    FRAME_SEC,
+    SAMPLE_RATE,
     TurnDetector,
     pcm16_to_float32,
     rms,
@@ -302,10 +304,14 @@ class Session:
             cooldown_sec=float(os.environ.get("BC_COOLDOWN_SEC", "1.2")),
             speech_window_sec=0.3,
         )
+        bargein_threshold = float(os.environ.get("BARGEIN_THRESHOLD", "0.03"))
+        bargein_min_samples = float(os.environ.get("BARGEIN_MIN_SPEECH_SEC", "0.4")) * SAMPLE_RATE
         engine = self.engine
         last_bc: float | None = None
         last_voice: float | None = None
         pending_ts: deque[float] = deque(maxlen=128)
+        recent: deque[tuple[float, np.ndarray]] = deque(maxlen=int(round(2.0 / FRAME_SEC)))
+        barge_run: list[tuple[float, np.ndarray]] = []
         while not self._stop.is_set():
             try:
                 item = None
@@ -326,6 +332,7 @@ class Session:
                         active = self.active
                         gen = self._gen
                     listening = state == "listening" and active
+                    interruptible = state in ("thinking", "speaking") and active
                     audio = frame if listening else np.zeros(len(frame), dtype=np.float32)
                     if engine is not None:
                         try:
@@ -333,6 +340,42 @@ class Session:
                         except Exception:
                             LOG.debug("BC feed failed", exc_info=True)
                         pending_ts.append(frame_ts)
+                    if interruptible:
+                        recent.append((frame_ts, frame))
+                        if rms(frame) > bargein_threshold:
+                            barge_run.append((frame_ts, frame))
+                            if len(barge_run) * len(frame) >= bargein_min_samples:
+                                run_start_ts = barge_run[0][0]
+                                frames_to_push = [f for ts, f in recent if ts >= run_start_ts]
+                                last_run_ts = barge_run[-1][0]
+                                barge_frames = frames_to_push
+                                triggered = False
+                                with self._state_lock:
+                                    if (
+                                        self.active
+                                        and self._gen == gen
+                                        and self.state in ("thinking", "speaking")
+                                    ):
+                                        self._gen += 1
+                                        self._apply_state_locked("listening")
+                                        self.emit({"type": "flush"})
+                                        self.emit({"type": "state", "value": "listening"})
+                                        gen = self._gen
+                                        triggered = True
+                                recent.clear()
+                                barge_run = []
+                                if triggered:
+                                    if self._vad_reset.is_set():
+                                        detector.reset()
+                                        self._vad_reset.clear()
+                                    for f in barge_frames:
+                                        detector.push(f)
+                                    last_voice = last_run_ts
+                        else:
+                            barge_run = []
+                    else:
+                        recent.clear()
+                        barge_run = []
                     if listening:
                         if rms(frame) > threshold:
                             last_voice = frame_ts
