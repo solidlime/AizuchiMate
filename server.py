@@ -200,7 +200,7 @@ def generate_reply(history: list[dict], user_text: str) -> str:
             status,
             reason,
         )
-        if content and reason == "finish_reason=length" and attempt == 1:
+        if content and reason == "finish_reason=length":
             return _limit_llm_text(content)
     LOG.warning("LLM fallback: model=%s reason=%s", model, last_reason)
     return LLM_FALLBACK
@@ -234,6 +234,8 @@ class Session:
         self.active = False
         self._gen = 0
         self._state_lock = threading.Lock()
+        self._slot_lock = threading.Lock()
+        self._slot_released = False
         self._vad_reset = threading.Event()
         self._stop = threading.Event()
         self.mic_q: queue.Queue = queue.Queue()
@@ -265,12 +267,6 @@ class Session:
         if new_state == "listening":
             self._vad_reset.set()
         return True
-
-    def set_state(self, new_state: str) -> None:
-        with self._state_lock:
-            changed = self._apply_state_locked(new_state)
-        if changed:
-            self.emit({"type": "state", "value": new_state})
 
     def _handle_json(self, text: str) -> None:
         try:
@@ -509,6 +505,13 @@ class Session:
         except asyncio.CancelledError:
             pass
 
+    def release_slot(self) -> None:
+        with self._slot_lock:
+            if self._slot_released:
+                return
+            self._slot_released = True
+        _release_session_slot()
+
     async def run(self, ws: WebSocket) -> None:
         self.ws = ws
         self.loop = asyncio.get_running_loop()
@@ -539,6 +542,7 @@ class Session:
         except WebSocketDisconnect:
             pass
         finally:
+            self.release_slot()
             await self.close()
 
     async def close(self) -> None:
@@ -566,12 +570,12 @@ class Session:
                 self.sender_task.cancel()
 
 
-_ALLOWED_ORIGIN_HOSTS = {"127.0.0.1:8765", "localhost:8765"}
+_LOCAL_ORIGIN_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _sessions_lock = threading.Lock()
 _active_sessions = 0
 
 
-def _origin_allowed(origin: str | None) -> bool:
+def _origin_allowed(origin: str | None, host: str | None = None) -> bool:
     if not origin:
         return True
     try:
@@ -580,7 +584,13 @@ def _origin_allowed(origin: str | None) -> bool:
         return False
     if parts.scheme not in ("http", "https") or parts.path not in ("", "/"):
         return False
-    return parts.netloc.lower() in _ALLOWED_ORIGIN_HOSTS
+    override = os.environ.get("AIZUCHI_ALLOWED_ORIGINS", "")
+    if override.strip():
+        allowed = {o.strip().rstrip("/") for o in override.split(",") if o.strip()}
+        return origin.strip().rstrip("/") in allowed
+    if host and parts.netloc.lower() == host.strip().lower():
+        return True
+    return parts.scheme == "http" and parts.hostname in _LOCAL_ORIGIN_HOSTS
 
 
 def _acquire_session_slot() -> bool:
@@ -607,19 +617,19 @@ async def _nosniff(request, call_next):
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
-    if not _origin_allowed(ws.headers.get("origin")):
+    if not _origin_allowed(ws.headers.get("origin"), ws.headers.get("host")):
         await ws.close(code=1008)
         return
     if not _acquire_session_slot():
         await ws.accept()
         await ws.close(code=4224)
         return
+    session = Session()
     try:
         await ws.accept()
-        session = Session()
         await session.run(ws)
     finally:
-        _release_session_slot()
+        session.release_slot()
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

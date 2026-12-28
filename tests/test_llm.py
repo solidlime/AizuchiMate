@@ -90,3 +90,17 @@ def test_retry_second_attempt_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr(server.httpx, "post", fake_post)
     assert server.generate_reply([], "映画を見たんだ") == "いいね、楽しそう。"
     assert len(calls) == 2
+
+
+def test_nonempty_length_returns_limited_content_without_retry(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    calls = []
+    long_text = "一文目だよ。二文目だよ。三文目だよ。四文目だよ。"
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(json)
+        return FakeResp(long_text, finish="length")
+
+    monkeypatch.setattr(server.httpx, "post", fake_post)
+    assert server.generate_reply([], "長く話した") == "一文目だよ。二文目だよ。三文目だよ。"
+    assert len(calls) == 1

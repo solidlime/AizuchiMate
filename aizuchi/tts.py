@@ -95,6 +95,16 @@ class IrodoriTts:
                 except queue.Empty:
                     raise RuntimeError("TTS worker timeout")
                 if line is None:
+                    proc = self.proc
+                    self.proc = None
+                    if proc is not None:
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
                     raise RuntimeError("TTS worker exited")
                 line = line.strip()
                 if not line:

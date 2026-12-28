@@ -1,3 +1,4 @@
+import asyncio
 import threading
 import time
 
@@ -229,3 +230,53 @@ def test_out_of_range_bc_code_skipped(monkeypatch, tmp_path):
         time.sleep(0.15)
         msgs = _drain_until_idle(ws)
     assert not [m for m in msgs if m.get("type") == "bc"]
+
+
+def test_slot_released_before_close_join(monkeypatch):
+    server._active_sessions = 0
+    assert server._acquire_session_slot()
+    monkeypatch.setattr(server, "create_bc_engine", lambda: FakeBcEngine())
+    session = server.Session()
+    close_started = threading.Event()
+    release_close = threading.Event()
+
+    async def blocking_close():
+        close_started.set()
+        await asyncio.to_thread(release_close.wait, 2.0)
+
+    monkeypatch.setattr(session, "close", blocking_close)
+
+    class FakeWs:
+        async def receive(self):
+            return {"type": "websocket.disconnect"}
+
+        async def send_json(self, msg):
+            pass
+
+    t = threading.Thread(target=lambda: asyncio.run(session.run(FakeWs())), daemon=True)
+    t.start()
+    try:
+        assert close_started.wait(2.0)
+        assert server._acquire_session_slot() is True
+    finally:
+        release_close.set()
+        t.join(3.0)
+        server._active_sessions = 0
+
+
+def test_origin_allowed_localhost_any_port_host_match_and_external(monkeypatch):
+    monkeypatch.delenv("AIZUCHI_ALLOWED_ORIGINS", raising=False)
+    assert server._origin_allowed(None, "127.0.0.1:8765")
+    assert server._origin_allowed("http://localhost:9999", "127.0.0.1:8765")
+    assert server._origin_allowed("http://127.0.0.1:8765", "127.0.0.1:8765")
+    assert server._origin_allowed("http://[::1]:8765", "127.0.0.1:8765")
+    assert server._origin_allowed("http://example.test:9000", "example.test:9000")
+    assert not server._origin_allowed("http://evil.example", "127.0.0.1:8765")
+
+
+def test_origin_allowed_env_override(monkeypatch):
+    monkeypatch.setenv("AIZUCHI_ALLOWED_ORIGINS", "http://custom.example:1234, https://other.example")
+    assert server._origin_allowed("http://custom.example:1234", "127.0.0.1:8765")
+    assert server._origin_allowed("https://other.example", "127.0.0.1:8765")
+    assert not server._origin_allowed("http://localhost:8765", "127.0.0.1:8765")
+    assert not server._origin_allowed("http://evil.example", "127.0.0.1:8765")

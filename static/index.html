@@ -73,7 +73,6 @@
   }
   function playNext() {
     const token = sessionToken;
-    if (token !== sessionToken) return;
     if (!queue.length) {
       playing = false;
       currentAudio = null;
@@ -240,7 +239,7 @@
         }
       };
       sock.onerror = () => addLine("error", "接続エラー");
-      sock.onclose = () => {
+      sock.onclose = (ev) => {
         if (sock === ws) {
           cleanupAudio();
           ws = null;
@@ -248,6 +247,16 @@
           $toggle.textContent = "会話を始める";
           $toggle.classList.remove("stop");
           $toggle.disabled = false;
+          const closeMsg = ev && ev.code === 4224
+            ? "別のタブで会話中です。少し待って再度お試しください"
+            : ev && ev.code === 1008
+            ? "このページからは接続できません（Origin拒否）"
+            : "";
+          if (closeMsg) {
+            setState("error");
+            $state.textContent = closeMsg;
+            addLine("error", closeMsg);
+          }
         }
       };
     } catch (err) {
