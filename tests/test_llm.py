@@ -1,0 +1,92 @@
+import json
+import logging
+
+import pytest
+
+import server
+
+
+class FakeResp:
+    def __init__(self, content, finish="stop", status=200):
+        self.status_code = status
+        self._content = content
+        self._finish = finish
+
+    def json(self):
+        return {
+            "choices": [
+                {
+                    "message": {"content": self._content},
+                    "finish_reason": self._finish,
+                }
+            ]
+        }
+
+
+def _auth(tmp_path, monkeypatch):
+    p = tmp_path / "auth.json"
+    p.write_text(json.dumps({"litellm": {"key": "sk-test-do-not-log"}}), encoding="utf-8")
+    monkeypatch.setattr(server, "AUTH_PATH", p)
+    monkeypatch.delenv("AIZUCHI_LLM_MODEL", raising=False)
+    monkeypatch.delenv("AZUCHI_LLM_MODEL", raising=False)
+
+
+def test_default_model_and_max_tokens(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append({"url": url, "json": json})
+        return FakeResp("やあ、元気だよ。")
+
+    monkeypatch.setattr(server.httpx, "post", fake_post)
+    reply = server.generate_reply([], "こんにちは")
+    assert reply == "やあ、元気だよ。"
+    assert len(calls) == 1
+    assert calls[0]["json"]["model"] == "opencode-go/claude-haiku-5-5"
+    assert calls[0]["json"]["max_tokens"] == 512
+
+
+def test_model_env_override(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    monkeypatch.setenv("AIZUCHI_LLM_MODEL", "custom/model")
+    calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(json)
+        return FakeResp("うん。")
+
+    monkeypatch.setattr(server.httpx, "post", fake_post)
+    assert server.generate_reply([], "ねえ") == "うん。"
+    assert calls[0]["model"] == "custom/model"
+
+
+def test_empty_or_length_retries_once_then_fallback(tmp_path, monkeypatch, caplog):
+    _auth(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(json)
+        return FakeResp("", finish="length")
+
+    monkeypatch.setattr(server.httpx, "post", fake_post)
+    with caplog.at_level(logging.WARNING):
+        reply = server.generate_reply([], "こんにちは")
+    assert reply == server.LLM_FALLBACK
+    assert len(calls) == 2
+    assert "length" in caplog.text
+    assert "sk-test-do-not-log" not in caplog.text
+
+
+def test_retry_second_attempt_succeeds(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    responses = [FakeResp("", finish="length"), FakeResp("いいね、楽しそう。")]
+    calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(json)
+        return responses.pop(0)
+
+    monkeypatch.setattr(server.httpx, "post", fake_post)
+    assert server.generate_reply([], "映画を見たんだ") == "いいね、楽しそう。"
+    assert len(calls) == 2

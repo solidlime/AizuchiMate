@@ -1,0 +1,55 @@
+from aizuchi.maai_bc import BcGate, interpret_to_bc
+
+
+def _args(**kw):
+    base = dict(
+        state="listening",
+        now=10.0,
+        last_bc_time=None,
+        last_voice_time=9.9,
+        should_backchannel=True,
+    )
+    base.update(kw)
+    return base
+
+
+def test_emits_while_listening_and_user_speaking():
+    assert BcGate().should_emit(**_args()) is True
+
+
+def test_cooldown_1_2s():
+    g = BcGate(cooldown_sec=1.2)
+    assert g.should_emit(**_args(now=11.19, last_voice_time=11.1, last_bc_time=10.0)) is False
+    assert g.should_emit(**_args(now=11.2, last_voice_time=11.1, last_bc_time=10.0)) is True
+
+
+def test_suppressed_when_not_listening():
+    g = BcGate()
+    assert g.should_emit(**_args(state="thinking")) is False
+    assert g.should_emit(**_args(state="speaking")) is False
+    assert g.should_emit(**_args(state="idle")) is False
+
+
+def test_suppressed_without_recent_voice_or_trigger():
+    g = BcGate()
+    assert g.should_emit(**_args(last_voice_time=9.69, now=10.0)) is False
+    assert g.should_emit(**_args(last_voice_time=None)) is False
+    assert g.should_emit(**_args(should_backchannel=False)) is False
+
+
+def test_interpret_bc_type_v3_result():
+    info = {
+        "should_backchannel": True,
+        "p_bc": 0.7123,
+        "predicted_code": "C3",
+        "short_name_ja": "へえ",
+        "pragmatic_role_ja": "関心",
+    }
+    bc = interpret_to_bc(info)
+    assert bc == {
+        "should_backchannel": True,
+        "code": "C3",
+        "name": "へえ",
+        "role": "関心",
+        "p_bc": 0.712,
+    }

@@ -1,0 +1,54 @@
+"""Synthesize the 8 backchannel clips (clips/C1.wav .. C8.wav) with Irodori-TTS.
+
+Uses the same worker/voice settings as the server (TTS_BACKEND must be irodori).
+Cluster meanings come from the maai v3 medium+ bc_type checkpoint metadata.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from aizuchi.tts import AUDIO_DIR, IrodoriTts
+
+# Representative short utterances for each cluster of maai v3 bc_type (8 clusters).
+CLIPS = {
+    "C1": "うん。",            # 短め・静か (うん) / 控えめな継続促し
+    "C2": "うん、はい。",      # 下降調・抑揚大 (うん/はい) / 明確な了解
+    "C3": "へえ。",            # 長め・上昇調 (ああ/へえ) / 感心・驚き
+    "C4": "はいっ。",          # 短め・明瞭 (はい/あ) / てきぱき応答
+    "C5": "うーん。",          # 標準・平坦 (うん/うーん) / しっかり同意
+    "C6": "うんうん。",        # 反復 (うんうん) / 積極的共感
+    "C7": "うーん、そうだね。",  # 長め・低め (うーん) / 熟考・傾聴
+    "C8": "あっ。",            # 超短尺 (あ/ん) / 瞬間的気づき
+}
+
+
+def main() -> int:
+    out_dir = ROOT / "clips"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tts = IrodoriTts()
+    try:
+        for code, text in CLIPS.items():
+            path = tts.synth(text)
+            dst = out_dir / f"{code}.wav"
+            shutil.copyfile(path, dst)
+            try:
+                if Path(path).resolve().parent == AUDIO_DIR.resolve():
+                    Path(path).unlink()
+            except OSError:
+                pass
+            print(f"{code}: {text} -> {dst} ({dst.stat().st_size} bytes)", flush=True)
+    finally:
+        tts.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>aizuchi-voice</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: system-ui, "Segoe UI", sans-serif; background: #12202b; color: #e8f0f7; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 1.3rem; margin: 0 0 16px; }
+  .bar { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+  button { font-size: 1rem; padding: 10px 20px; border: 0; border-radius: 8px; background: #2f81f7; color: #fff; cursor: pointer; }
+  button.stop { background: #d64545; }
+  #state { padding: 4px 12px; border-radius: 999px; background: #1c3040; font-size: .9rem; }
+  #state[data-state="listening"] { background: #1f6f4a; }
+  #state[data-state="thinking"] { background: #7a5a16; }
+  #state[data-state="speaking"] { background: #74407e; }
+  #log { display: flex; flex-direction: column; gap: 8px; min-height: 200px; }
+  .line { padding: 8px 12px; border-radius: 8px; line-height: 1.5; white-space: pre-wrap; }
+  .user { background: #1c3040; align-self: flex-end; max-width: 85%; }
+  .assistant { background: #233d2f; max-width: 85%; }
+  .bc { background: transparent; color: #8fb4cc; font-size: .85rem; padding: 0 4px; }
+  .error { background: #4a1f1f; color: #ffb4b4; }
+  #hint { color: #8fa6b8; font-size: .85rem; margin-top: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>声のあいづち付きエージェント</h1>
+  <div class="bar">
+    <button id="toggle">会話を始める</button>
+    <span id="state" data-state="idle">idle</span>
+  </div>
+  <div id="log"></div>
+  <div id="hint">マイク使用を許可すると、声に合わせてあいづちと返答が返ります。</div>
+</main>
+<script>
+(() => {
+  const $state = document.getElementById("state");
+  const $toggle = document.getElementById("toggle");
+  const $log = document.getElementById("log");
+  const active = () => ws && ws.readyState === WebSocket.OPEN && capturing;
+
+  let ws = null;
+  let capturing = false;
+  let stream = null;
+  let ctx = null;
+  let proc = null;
+  let source = null;
+  let buf = [];
+  const SEND_SAMPLES = 640; // 40ms @ 16kHz
+  const TARGET_RATE = 16000;
+
+  // --- serial playback queue (bc + say) ---
+  let queue = [];
+  let playing = false;
+  let lastPlayedKind = null;
+  let currentAudio = null;
+  let sessionToken = 0;
+
+  function enqueue(url, kind) {
+    if (!url) return;
+    queue.push({ url, kind, token: sessionToken });
+    if (!playing) playNext();
+  }
+  function detachAudio(audio) {
+    if (!audio) return;
+    audio.onended = null;
+    audio.onerror = null;
+    try { audio.pause(); } catch (_) {}
+    try { audio.removeAttribute("src"); audio.src = ""; audio.load(); } catch (_) {}
+  }
+  function playNext() {
+    const token = sessionToken;
+    if (token !== sessionToken) return;
+    if (!queue.length) {
+      playing = false;
+      currentAudio = null;
+      if (lastPlayedKind === "say" && ws && ws.readyState === WebSocket.OPEN && capturing) {
+        ws.send(JSON.stringify({ type: "playback_done" }));
+      }
+      lastPlayedKind = null;
+      return;
+    }
+    const item = queue.shift();
+    if (item.token !== sessionToken) {
+      playNext();
+      return;
+    }
+    playing = true;
+    let done = false;
+    const audio = new Audio(item.url);
+    currentAudio = audio;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (token !== sessionToken) return;
+      if (currentAudio === audio) currentAudio = null;
+      audio.onended = null;
+      audio.onerror = null;
+      lastPlayedKind = item.kind;
+      playNext();
+    };
+    audio.onended = finish;
+    audio.onerror = () => { console.warn("audio error", item.url); finish(); };
+    audio.play().catch((err) => {
+      if (token !== sessionToken) return;
+      console.warn("audio play blocked", err);
+      finish();
+    });
+  }
+
+  function addLine(kind, text) {
+    const div = document.createElement("div");
+    div.className = "line " + kind;
+    div.textContent = text;
+    $log.appendChild(div);
+    div.scrollIntoView({ block: "end" });
+  }
+  function setState(v) {
+    const s = typeof v === "string" ? v : "idle";
+    $state.textContent = s;
+    $state.dataset.state = s;
+  }
+
+  function resampleBlock(input, inRate) {
+    if (inRate === TARGET_RATE) return input;
+    const ratio = inRate / TARGET_RATE;
+    const outLen = Math.floor(input.length / ratio);
+    const out = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const i0 = Math.floor(pos);
+      const i1 = Math.min(input.length - 1, i0 + 1);
+      const frac = pos - i0;
+      out[i] = input[i0] * (1 - frac) + input[i1] * frac;
+    }
+    return out;
+  }
+
+  function sendFrames(samples) {
+    for (let i = 0; i < samples.length; i++) buf.push(samples[i]);
+    while (buf.length >= SEND_SAMPLES) {
+      const frame = buf.splice(0, SEND_SAMPLES);
+      if (!active()) continue;
+      const pcm = new Int16Array(SEND_SAMPLES);
+      for (let i = 0; i < SEND_SAMPLES; i++) {
+        const v = Math.max(-1, Math.min(1, frame[i]));
+        pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+      }
+      ws.send(pcm.buffer);
+    }
+  }
+
+  function cleanupAudio() {
+    sessionToken += 1;
+    capturing = false;
+    if (currentAudio) {
+      detachAudio(currentAudio);
+      currentAudio = null;
+    }
+    queue = [];
+    playing = false;
+    lastPlayedKind = null;
+    if (proc) { proc.onaudioprocess = null; try { proc.disconnect(); } catch (_) {} }
+    if (source) { try { source.disconnect(); } catch (_) {} }
+    if (stream) { stream.getTracks().forEach((t) => t.stop()); }
+    if (ctx) { try { ctx.close(); } catch (_) {} }
+    proc = source = stream = ctx = null;
+    buf = [];
+  }
+
+  function stopSession() {
+    const old = ws;
+    if (old && old.readyState === WebSocket.OPEN) {
+      try { old.send(JSON.stringify({ type: "stop" })); } catch (_) {}
+    }
+    cleanupAudio();
+    ws = null;
+    if (old) { try { old.close(); } catch (_) {} }
+    setState("idle");
+    $toggle.textContent = "会話を始める";
+    $toggle.classList.remove("stop");
+  }
+
+  async function startSession() {
+    $toggle.disabled = true;
+    cleanupAudio();
+    try {
+      let context;
+      try {
+        context = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: TARGET_RATE });
+      } catch (_) {
+        context = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      ctx = context;
+      if (ctx.state === "suspended") await ctx.resume();
+
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+      });
+      capturing = true;
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const sock = new WebSocket(proto + "//" + location.host + "/ws");
+      ws = sock;
+      sock.binaryType = "arraybuffer";
+
+      sock.onopen = () => {
+        if (sock !== ws) return;
+        sock.send(JSON.stringify({ type: "start" }));
+        source = ctx.createMediaStreamSource(stream);
+        proc = ctx.createScriptProcessor(4096, 1, 1);
+        proc.onaudioprocess = (e) => {
+          if (!active()) return;
+          const input = e.inputBuffer.getChannelData(0);
+          sendFrames(resampleBlock(input, ctx.sampleRate));
+        };
+        source.connect(proc);
+        proc.connect(ctx.destination);
+        $toggle.textContent = "停止する";
+        $toggle.classList.add("stop");
+        $toggle.disabled = false;
+      };
+      sock.onmessage = (e) => {
+        if (sock !== ws) return;
+        let msg;
+        try { msg = JSON.parse(e.data); } catch (_) { return; }
+        if (msg.type === "state") setState(msg.value);
+        else if (msg.type === "user_text") addLine("user", "あなた: " + msg.text);
+        else if (msg.type === "assistant_text") addLine("assistant", "AI: " + msg.text);
+        else if (msg.type === "bc") {
+          addLine("bc", "（あいづち: " + (msg.name || msg.code || "") + "）");
+          if (msg.clip) enqueue(msg.clip, "bc");
+        } else if (msg.type === "say") {
+          if (msg.url) enqueue(msg.url, "say");
+        } else if (msg.type === "error") {
+          addLine("error", "エラー: " + msg.message);
+        }
+      };
+      sock.onerror = () => addLine("error", "接続エラー");
+      sock.onclose = () => {
+        if (sock === ws) {
+          cleanupAudio();
+          ws = null;
+          setState("idle");
+          $toggle.textContent = "会話を始める";
+          $toggle.classList.remove("stop");
+          $toggle.disabled = false;
+        }
+      };
+    } catch (err) {
+      cleanupAudio();
+      ws = null;
+      setState("idle");
+      $toggle.textContent = "会話を始める";
+      $toggle.classList.remove("stop");
+      $toggle.disabled = false;
+      addLine("error", "マイクを取得できない: " + (err && err.message ? err.message : err));
+    }
+  }
+
+  $toggle.addEventListener("click", () => {
+    if (capturing || ws) stopSession();
+    else startSession();
+  });
+})();
+</script>
+</body>
+</html>

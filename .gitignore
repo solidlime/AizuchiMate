@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+logs/
+audio_out/
+vendor/Irodori-TTS/
+vendor/maai_nemotron/
+vendor/uv_sync.*.log
+_probe_*.py
+
+# local models / generated vendor dirs
+vendor/Irodori-TTS-v4/
+vendor/maai_models/
+vendor/*.log
