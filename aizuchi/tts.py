@@ -299,8 +299,19 @@ class SpeechCppTts:
                 raise
 
     def close(self) -> None:
-        with self._lock:
-            self._reset_proc()
+        # Terminate without the lock: a synth blocked on a silent worker holds it,
+        # and closing its stdout is what unblocks that synth.
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if self._lock.acquire(timeout=5):
+            try:
+                self._reset_proc()
+            finally:
+                self._lock.release()
 
 
 def get_tts(backend: str | None = None):

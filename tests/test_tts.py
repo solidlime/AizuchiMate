@@ -147,3 +147,45 @@ def test_speechcpp_dead_worker_restarts_and_second_synth_succeeds(tmp_path, monk
         assert out.exists()
     finally:
         tts.close()
+
+
+def test_speechcpp_close_unblocks_when_worker_is_silent(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from aizuchi.tts import SpeechCppTts
+
+    marker = tmp_path / "request_received"
+    script = tmp_path / "stub_speech_silent.py"
+    lines = [
+        "import json, sys, time",
+        "from pathlib import Path",
+        "print(json.dumps({'type': 'ready', 'protocol': 3, 'version': 'stub'}), flush=True)",
+        "for line in sys.stdin:",
+        f"    Path({str(marker)!r}).write_text('1')",
+        "    time.sleep(30)",
+    ]
+    script.write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+    monkeypatch.setenv("TTS_TIMEOUT_SEC", "120")
+    tts = SpeechCppTts(cmd=[sys.executable, "-u", str(script)])
+    err: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            tts.synth("沈黙")
+        except BaseException as exc:  # noqa: BLE001
+            err.append(exc)
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert marker.exists(), "synth request was not sent"
+
+    t0 = time.monotonic()
+    tts.close()
+    dt = time.monotonic() - t0
+    assert dt < 5.0
+    thread.join(timeout=5)
+    assert err and "exited" in str(err[0])
