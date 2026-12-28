@@ -632,4 +632,16 @@ async def ws_endpoint(ws: WebSocket):
         session.release_slot()
 
 
+@app.on_event("shutdown")
+def _shutdown_tts() -> None:
+    # Else the speech worker outlives uvicorn when it is stopped.
+    global _tts
+    tts, _tts = _tts, None
+    if tts is not None:
+        try:
+            tts.close()
+        except Exception:
+            pass
+
+
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

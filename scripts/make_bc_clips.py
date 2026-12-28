@@ -1,6 +1,6 @@
-"""Synthesize the 8 backchannel clips (clips/C1.wav .. C8.wav) with Irodori-TTS.
+"""Synthesize the 8 backchannel clips (clips/C1.wav .. C8.wav) via get_tts().
 
-Uses the same worker/voice settings as the server (TTS_BACKEND must be irodori).
+Uses the same TTS backend/voice as the server (default speech.cpp with the herta voice).
 Cluster meanings come from the maai v3 medium+ bc_type checkpoint metadata.
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from aizuchi.tts import AUDIO_DIR, IrodoriTts
+from aizuchi.tts import AUDIO_DIR, get_tts
 
 # Representative short utterances for each cluster of maai v3 bc_type (8 clusters).
 CLIPS = {
@@ -32,7 +32,7 @@ CLIPS = {
 def main() -> int:
     out_dir = ROOT / "clips"
     out_dir.mkdir(parents=True, exist_ok=True)
-    tts = IrodoriTts()
+    tts = get_tts()
     try:
         for code, text in CLIPS.items():
             path = tts.synth(text)
@@ -51,4 +51,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

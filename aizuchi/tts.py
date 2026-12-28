@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -38,6 +40,9 @@ class StubTts:
         wav = (0.12 * np.sin(2 * np.pi * 660.0 * t) * fade).astype(np.float32)
         sf.write(str(path), wav, sr)
         return path
+
+    def close(self) -> None:
+        pass
 
 
 class IrodoriTts:
@@ -134,10 +139,176 @@ class IrodoriTts:
                     pass
 
 
+class SpeechCppTts:
+    """Persistent speech.cpp worker subprocess (protocol 3, JSONL over stdin/stdout)."""
+
+    SAMPLE_RATE = 48000
+
+    def __init__(self, cmd: list[str] | None = None):
+        self._cmd = cmd or self._default_cmd()
+        self.proc: subprocess.Popen | None = None
+        self._lines: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _default_cmd() -> list[str]:
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        binary = os.environ.get("SPEECH_CPP_BIN") or shutil.which("speech") or str(
+            local / "Programs/speech.cpp/current/speech.exe"
+        )
+        model = os.environ.get("SPEECH_CPP_MODEL") or "irodori-tts-mf"
+        device = os.environ.get("SPEECH_CPP_DEVICE") or "gpu"
+        seed = os.environ.get("SPEECH_CPP_SEED") or "42"
+        voice_name = os.environ.get("SPEECH_CPP_VOICE_NAME") or "herta"
+        voice_wav = os.environ.get("SPEECH_CPP_VOICE_WAV") or str(local / "speech.cpp/models/herta.wav")
+        return [
+            binary,
+            "worker",
+            model,
+            "--add-voice",
+            f"{voice_name}={voice_wav}",
+            "--voice",
+            voice_name,
+            "--device",
+            device,
+            "--seed",
+            str(seed),
+        ]
+
+    def _reader(self, proc: subprocess.Popen, lines: queue.Queue) -> None:
+        try:
+            for line in proc.stdout:  # type: ignore[union-attr]
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    def _start(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        lines = queue.Queue()
+        self._lines = lines
+        self.proc = subprocess.Popen(
+            self._cmd,
+            cwd=str(ROOT),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+        threading.Thread(target=self._reader, args=(self.proc, lines), daemon=True).start()
+        deadline = time.monotonic() + float(os.environ.get("TTS_TIMEOUT_SEC", "600"))
+        try:
+            while True:
+                line = self._get_line(deadline)
+                if line is None:
+                    raise RuntimeError("TTS worker exited")
+                obj = self._parse(line)
+                if obj is None:
+                    continue
+                kind = obj.get("type")
+                if kind == "ready":
+                    return
+                if kind == "fatal":
+                    raise RuntimeError(f"TTS worker fatal: {obj.get('error') or obj}")
+        except Exception:
+            self._reset_proc()
+            raise
+
+    def _reset_proc(self) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _get_line(self, deadline: float):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("TTS worker timeout")
+        try:
+            return self._lines.get(timeout=remaining)
+        except queue.Empty:
+            raise RuntimeError("TTS worker timeout")
+
+    @staticmethod
+    def _write_wav(pcm: bytes) -> Path:
+        import numpy as np
+        import soundfile as sf
+
+        AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+        path = AUDIO_DIR / f"{uuid.uuid4().hex}.wav"
+        data = np.frombuffer(pcm, dtype="<i2")
+        sf.write(str(path), data, SpeechCppTts.SAMPLE_RATE, subtype="PCM_16")
+        return path
+
+    @staticmethod
+    def _parse(line: str):
+        line = line.strip()
+        if not line:
+            return None
+        try:
+            return json.loads(line)
+        except Exception:
+            return None
+
+    def synth(self, text: str) -> Path:
+        with self._lock:
+            self._start()
+            assert self.proc is not None and self.proc.stdin is not None
+            deadline = time.monotonic() + float(os.environ.get("TTS_TIMEOUT_SEC", "600"))
+            try:
+                req_id = uuid.uuid4().hex
+                self.proc.stdin.write(
+                    json.dumps({"type": "synthesize", "id": req_id, "text": text}, ensure_ascii=False) + "\n"
+                )
+                self.proc.stdin.flush()
+                chunks: list[bytes] = []
+                while True:
+                    line = self._get_line(deadline)
+                    if line is None:
+                        raise RuntimeError("TTS worker exited")
+                    obj = self._parse(line)
+                    if obj is None or obj.get("id") != req_id:
+                        continue
+                    kind = obj.get("type")
+                    if kind == "chunk":
+                        chunks.append(base64.b64decode(obj.get("pcm", "")))
+                    elif kind == "end":
+                        if obj.get("stop") not in (None, "complete"):
+                            raise RuntimeError(f"TTS worker stopped: {obj.get('stop')}")
+                        return self._write_wav(b"".join(chunks))
+                    elif kind == "error":
+                        raise RuntimeError(f"TTS worker error: {obj.get('error')}")
+                    elif kind == "cancelled":
+                        raise RuntimeError("TTS worker cancelled")
+                    elif kind == "fatal":
+                        raise RuntimeError(f"TTS worker fatal: {obj.get('error') or obj}")
+                    # progress and unknown event types are ignored
+            except Exception:
+                self._reset_proc()
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset_proc()
+
+
 def get_tts(backend: str | None = None):
-    name = (backend or os.environ.get("TTS_BACKEND") or "irodori").strip().lower()
+    name = (backend or os.environ.get("TTS_BACKEND") or "speechcpp").strip().lower()
     if name == "stub":
         return StubTts()
     if name == "irodori":
         return IrodoriTts()
+    if name == "speechcpp":
+        return SpeechCppTts()
     raise ValueError(f"unknown TTS_BACKEND: {name}")

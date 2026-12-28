@@ -1,17 +1,17 @@
 # aizuchi-voice
 
-ローカル環境で動く日本語の音声会話エージェント。ブラウザのマイク音声を WebSocket で送り、VAD + faster-whisper で発話を認識し、LiteLLM 経由で短い口語応答を生成、Irodori-TTS で音声合成して返す。会話中は MaAI による「声のあいづち」(C1〜C8) を適宜再生する。
+ローカル環境で動く日本語の音声会話エージェント。ブラウザのマイク音声を WebSocket で送り、VAD + faster-whisper で発話を認識し、LiteLLM 経由で短い口語応答を生成、speech.cpp ワーカー (Irodori-TTS v4.1-Small-MF, ヘルタ声クローン) で音声合成して返す。会話中は MaAI による「声のあいづち」(C1〜C8) を適宜再生する。
 
 ## 構成
 
 - `server.py` — FastAPI サーバー。`/` (UI)、`/ws` (WebSocket)、`/clips/C1..C8.wav`、`/audio/<id>.wav`
 - `aizuchi/audio.py` — PCM16⇔float32、RMS、発話ターン検出 (VAD境界)
 - `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話中 + 1.2s クールダウン)
-- `aizuchi/tts.py` — 文分割、TTS バックエンド選択 (irodori / stub)
+- `aizuchi/tts.py` — 文分割、TTS バックエンド選択 (speechcpp / irodori / stub、既定 speechcpp)
 - `static/index.html` — CDN なしの単一HTML UI (16kHz mono PCM16 640sample/40ms 送信、echoCancellation:true、状態表示、直列再生キュー、playback_done 送信)
 - `scripts/tts_worker.py` — 別 venv の Irodori-TTS を JSONL (stdin/stdout) で駆動するワーカー
 - `scripts/smoke_ws.py` — WAV を 40ms フレームで流して WS プロトコルとレイテンシを検証
-- `scripts/make_bc_clips.py` — Irodori-TTS で `clips/C1..C8.wav` を生成
+- `scripts/make_bc_clips.py` — `get_tts()` (既定 speech.cpp + ヘルタ声) で `clips/C1..C8.wav` を生成
 - `tests/fixtures/smoke_user.wav` — smoke 用の日本語発話 (Irodori-TTS で生成、48kHz→16k変換は smoke 側で実施)
 - `vendor/Irodori-TTS/` — Irodori-TTS の浅い clone と専用 venv (gitignore)
 - `vendor/Irodori-TTS-v4/` — 実際に使用した v4 フォールバック環境 (gitignore)
@@ -37,7 +37,18 @@ STT は既定で faster-whisper `large-v3` / CUDA / int8_float16。ロード失�
 
 `medium+` (Mimi + Nemotron) を使う場合は `MAAI_SIZE=medium+` を指定。Windows の symlink 問題回避のため Nemotron ONNX の実体を `vendor/maai_nemotron/` に置く。必須ファイルは `ring_nb8.onnx`, `ring_nb8.onnx.data`, `ring_state.pt`。`MAAI_NEMOTRON_DIR` で別ディレクトリを指定可能。
 
-### Irodori-TTS (別 venv)
+### speech.cpp ワーカー (既定 TTS)
+
+`speech` コマンド (v0.8.7, 実体は `%LOCALAPPDATA%\Programs\speech.cpp\current\speech.exe`) の worker プロトコル 3 で Irodori-TTS v4.1-Small-MF (`irodori-tts-mf`, F16, 48kHz 出力) を常駐起動する。参照音声 `%LOCALAPPDATA%\speech.cpp\models\herta.wav` (27s, 44.1kHz stereo) を `--add-voice herta=...` で登録し、応答・BC クリップ共通でヘルタ声にクローンする。既定起動コマンド:
+
+```
+speech worker irodori-tts-mf --add-voice herta=<herta.wav> --voice herta --device gpu --seed 42
+```
+
+- プロトコル: 起動時に `{"type":"ready",...}`、リクエスト `{"type":"synthesize","id":..,"text":..}`、応答 `chunk` (base64 int16le mono 48kHz) ×N → `end`。`progress` は無視、`error` / `cancelled` / `fatal` / EOF は例外 (次回 synth で再起動)。
+- 常駐ワーカーは1リクエストずつ直列処理 (`SpeechCppTts._lock`)。stderr は破棄。
+
+### Irodori-TTS (別 venv, fallback: `TTS_BACKEND=irodori`)
 
 `vendor/Irodori-TTS` に clone 済み、専用 venv は `vendor/Irodori-TTS/.venv`。v5-Small はこの環境でモデル DL が完了しなかったため、キャッシュ済みの `Aratako/Irodori-TTS-v4-Small` にフォールバックしている (`vendor/Irodori-TTS-v4/` のコードを使用)。v4 は bf16、SilentCipher watermark は無効化 (未使用のためロードをスキップ)、`no_ref=True`、seed 固定。v4 実装の詳細は `scripts/tts_worker.py` を参照。`IRODORI_MODEL` でモデル repo を上書きできる。
 
@@ -47,12 +58,12 @@ STT は既定で faster-whisper `large-v3` / CUDA / int8_float16。ロード失�
 .venv\Scripts\python.exe scripts\make_bc_clips.py
 ```
 
-`clips/C1.wav`〜`clips/C8.wav` が生成される (Irodori v4 で生成済み)。
+`clips/C1.wav`〜`clips/C8.wav` が生成される (speech.cpp + ヘルタ声で生成済み、48kHz、0.96〜2.68s)。
 
 ## 起動・停止
 
 ```powershell
-# 通常起動 (既定 TTS_BACKEND=irodori)
+# 通常起動 (既定 TTS_BACKEND=speechcpp, ヘルタ声)
 .venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8765
 
 # バックグラウンド起動の例 (exe は .venv\Scripts\python.exe)
@@ -66,6 +77,7 @@ Invoke-WebRequest http://127.0.0.1:8765/ | Select-Object StatusCode
 $pid8765 = (Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue).OwningProcess
 if ($pid8765) { Stop-Process -Id $pid8765 -Force }
 Get-CimInstance Win32_Process -Filter "name='python.exe'" | Where-Object { $_.CommandLine -match 'tts_worker.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 ```
 
 `TTS_BACKEND=stub` でスタブ TTS (ビープ音) でも動く。ブラウザで `http://127.0.0.1:8765/` を開き「開始」を押す (マイク権限が必要)。
@@ -88,7 +100,13 @@ Get-CimInstance Win32_Process -Filter "name='python.exe'" | Where-Object { $_.Co
 | `MAAI_LOCAL_MODEL` | (medium は `vendor/maai_models/vap_bc_type_v3_medium_jp.pt` があれば自動) | ローカルチェックポイント |
 | `MAAI_NEMOTRON_DIR` | `vendor/maai_nemotron` | MaAI ONNX 実体ディレクトリ |
 | `MAAI_MIMI_THREADS` / `MAAI_NEMOTRON_THREADS` / `MAAI_ALLOW_SPINNING` / `MAAI_NEMOTRON_PRECISION` | 未設定 (maai 既定) | CPU 推論チューニング用 (任意) |
-| `TTS_BACKEND` | `irodori` | `irodori` または `stub` |
+| `TTS_BACKEND` | `speechcpp` | `speechcpp` (既定) / `irodori` (Python fallback) / `stub` |
+| `SPEECH_CPP_BIN` | `shutil.which("speech")` → `%LOCALAPPDATA%\Programs\speech.cpp\current\speech.exe` | speech.exe |
+| `SPEECH_CPP_MODEL` | `irodori-tts-mf` | speech.cpp モデル名 |
+| `SPEECH_CPP_DEVICE` | `gpu` | 実行デバイス |
+| `SPEECH_CPP_SEED` | `42` | seed |
+| `SPEECH_CPP_VOICE_NAME` | `herta` | ボイス名 |
+| `SPEECH_CPP_VOICE_WAV` | `%LOCALAPPDATA%\speech.cpp\models\herta.wav` | クローン参照音声 |
 | `IRODORI_PYTHON` | `vendor/Irodori-TTS/.venv/Scripts/python.exe` | ワーカー Python |
 | `IRODORI_CODE_DIR` | `vendor/Irodori-TTS-v4` (無ければ `vendor/Irodori-TTS`) | ワーカーが import するコード |
 | `IRODORI_MODEL` | `Aratako/Irodori-TTS-v4-Small` (v4 時) | モデル repo |
@@ -108,7 +126,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - 解析スレッドはキュー待ちで寝ずに非ブロッキング poll (0.5ms) で MaAI 結果を拾う (Windows のブロッキング timeout による ~15ms 遅延を回避)。`engine` 無し/待機中も必ず sleep し、例外は info 単位・ループ単位でログして継続する。
 - `start`/`stop` は世代カウンタ `_gen` を進め、旧世代のターンは STT/LLM/TTS の各チェックポイントと `speaking` 遷移・`say` emit・history 更新を同じロック下で拒否される。
 - BC は `C1..C8` の範囲外やクリップ未存在なら emit しない。`/ws` は Origin が `http://127.0.0.1:8765` / `http://localhost:8765` (ポート込み) 以外なら拒否 (Origin 無しは許可、HTTP は `X-Content-Type-Options: nosniff`)。同時接続は1本までで、新規接続は accept 後に close code 4224 で閉じる。
-- TTS の `_tts_lock` はインスタンス生成のみを保護し、合成の直列化は `IrodoriTts._lock` が行う。WS の `close()` はスレッド join を `asyncio.to_thread` で行い event loop を止めない。
+- TTS の `_tts_lock` はインスタンス生成のみを保護し、合成の直列化は各バックエンド (`SpeechCppTts` / `IrodoriTts`) の `_lock` が行う。WS の `close()` はスレッド join を `asyncio.to_thread` で行い event loop を止めない。
 
 ## レイテンシ計測 (目標と実測)
 
@@ -116,33 +134,42 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 
 ### (a) あいづち BC サーバ内レイテンシ
 
-- 既定 `MAAI_SIZE=medium` (Mimi のみ、CPU): **warm 16.0ms / cold 31〜32ms** (n=2)。目標 <50ms を満たす。MaAI 推論は 15〜32ms、解析スレッド先読み + 即時送信。
+- 既定 `MAAI_SIZE=medium` (Mimi のみ、CPU): **warm 15〜31ms / cold 31〜32ms** (n=2)。目標 <50ms を満たす。MaAI 推論は 15〜32ms、解析スレッド先読み + 即時送信。
 - 参考 `MAAI_SIZE=medium+` (Mimi + Nemotron、CPU): 2 イベントで 47〜78ms (median 62〜63ms)。ONNX スレッド調整 (`MAAI_ALLOW_SPINNING=1` 等) でも ~53〜56ms が下限で、安定して 50ms 未満には入らなかったため既定を medium にした。
 - トレードオフ: medium は medium+ より BC 予測がやや変わる (smoke では C2, p_bc 0.717/0.732 で発火、発火タイミングもやや後ろ)。精度優先なら `MAAI_SIZE=medium+` を選べる。
 
 ### (b) 発話終了〜最初の音声 (ターン全体)
 
-| 区間 | warm 2回目 (`logs/smoke_result.json`) | cold 初回 (`logs/smoke_result_cold_rework.json`) |
+| 区間 | warm 2回目 (`logs/smoke_result.json`) | 初回 (worker cold, speech.cpp) |
 |---|---:|---:|
-| VAD 無音待ち | 828 ms | 828 ms |
-| STT (Whisper large-v3) | 532 ms | 10656 ms (初回ロード) |
-| LLM (`opencode-go/claude-haiku-5-5`) | 1234 ms | 1563 ms |
-| TTS (Irodori v4) | 2437 ms | 25203 ms (初回モデルロード) |
-| 発話終了→say イベント (`total_ms`) | 4203 ms | 37422 ms |
-| 発話終了→最初の音声 (`first_audio_ms`) | 5031 ms | 38250 ms |
+| VAD 無音待ち | 797 ms | 828 ms |
+| STT (Whisper large-v3) | 578 ms | 11766 ms (初回ロード) |
+| LLM (`opencode-go/claude-haiku-5-5`) | 1031 ms | 1297 ms |
+| TTS (speech.cpp Irodori-TTS v4.1-Small-MF) | 94 ms | 1672 ms (ワーカー起動+モデルロード) |
+| 発話終了→say イベント (`total_ms`) | 1703 ms | 14735 ms |
+| 発話終了→最初の音声 (`first_audio_ms`) | 2500 ms | 15563 ms |
 
-- 短縮済み: Whisper `beam_size=1` / `condition_on_previous_text=False`, 応答プロンプト 1〜2 文, TTS ワーカー常駐 (2回目以降はロードなし), BC は medium で 16〜32ms。
+旧 Irodori Python v4 の実測 (warm TTS 2437 ms / 初回 25203 ms) は `logs/smoke_result_cold_rework.json` に保存。
+
+- 短縮済み: speech.cpp ワーカー常駐で TTS warm 94ms (旧 Irodori Python 2437ms)、Whisper `beam_size=1` / `condition_on_previous_text=False`, 応答プロンプト 1〜2 文, BC は medium で 15〜31ms。
 - 既定 LLM を `opencode-go/claude-haiku-5-5` に変更し、推論トークンで `finish_reason=length` / 空 content になる問題を解消 (以前の `gemini-4-argon` は 4 回中 3 回失敗)。`max_tokens=512`、空/長さ超過時は 1 回だけ再試行し、それでも空なら日本語 fallback 文を返す (ログには status と理由のみ、キーは出さない)。
-- TTS は warm でも 2.4 秒前後、初回はモデルロードで 25 秒前後。**ターン全体を 50ms に収めることは現実的でない**ため、上記の区間実測を報告する。
+- TTS は speech.cpp 常駐で warm 約 0.1 秒、初回はワーカー起動+モデルロード込みで約 1.7 秒。**ターン全体を 50ms に収めることは現実的でない**ため、上記の区間実測を報告する。
 
-## Irodori-TTS 単体確認 (VRAM)
+## VRAM (speech.cpp ワーカー)
 
-`vendor/Irodori-TTS/.venv/Scripts/python.exe scripts/tts_worker.py` を起動し、`こんにちは、いっしょに話そうね。` (seed=42) を合成:
+`nvidia-smi --query-gpu=memory.used --format=csv,noheader` 実測:
 
-- 出力: `audio_out/check_isolated.wav` (48kHz, 3.2s, 307244 bytes)
-- VRAM (`nvidia-smi --query-gpu=memory.used --format=csv`): 起動前 1433 MiB → モデルロード後 **5065 MiB** → 合成後 **5193 MiB** → 終了後 1433 MiB
-- ログ: `logs/tts_worker_check.log`
-- BC クリップ `clips/C1.wav`〜`C8.wav` も Irodori v4 で生成済み。
+- サーバー起動前: **1474 MiB**
+- サーバー + Whisper large-v3 + speech.cpp ワーカー (ヘルタ声) 稼働中: **5781 MiB** (smoke / browser check 後)
+- サーバー・ワーカー停止後: **1520 MiB**
+
+旧 Irodori Python ワーカー常駐 (モデルロード後 5065 MiB / 合成後 5193 MiB、起動前 1433 MiB) から置き換え。BC クリップ `clips/C1.wav`〜`C8.wav` は speech.cpp + ヘルタ声で再生成済み (48kHz、C1 1.04s / C2 1.68s / C3 1.28s / C4 1.08s / C5 1.56s / C6 1.56s / C7 2.68s / C8 0.96s)。
+
+旧 Irodori Python fallback (`TTS_BACKEND=irodori`) の確認手順:
+
+```powershell
+'{"id":"test","text":"こんにちは、いっしょに話そうね。"}' | vendor\Irodori-TTS\.venv\Scripts\python.exe scripts\tts_worker.py
+```
 
 ## テスト
 
@@ -150,7 +177,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-25 passed。内訳:
+33 passed。内訳:
 
 - `tests/test_vad.py` — VAD境界 (無音→発話→無音、ゼロ入力は無視)
 - `tests/test_sentence_split.py` — 文分割 (句点・感嘆・疑問・記号なし)
@@ -158,7 +185,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `tests/test_ws_protocol.py` — WSプロトコル状態遷移 (fake engine/TTS/LLM)
 - `tests/test_server_bc.py` — サーバ BC 経路 (発火・1.2s クールダウン・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・同時接続 4224・範囲外 BC skip)
 - `tests/test_llm.py` — LLM 既定モデル/max_tokens・環境変数上書き・空/長さ超過の1回再試行と fallback (キー非ログ)
-- `tests/test_tts.py` — worker reader が再起動時の新キューに None を入れないこと
+- `tests/test_tts.py` — worker reader のキュー分離、死亡→再起動、`SpeechCppTts` (ready→chunk×2→end→48kHz WAV、連続2回 synth、error 応答で例外、死亡→再起動で2回目成功)
 
 ## Smoke 検証
 
@@ -168,7 +195,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe scripts\smoke_ws.py tests/fixtures/smoke_user.wav --url ws://127.0.0.1:8765/ws
 ```
 
-40ms フレームで音声を送り、`state` 遷移・`bc`/`user_text`/`assistant_text`/`say` イベント・WAV の HTTP 取得・BC クリップ実在を確認して `logs/smoke_result.json` を出力する。最新の warm 実行は全チェック true (bc, user_text, assistant_text, say, state_listening_again, state_idle, say_wav_ok, bc_clip_ok)。BC レイテンシは warm 16ms / cold 31〜32ms、応答は `opencode-go/claude-haiku-5-5` で fallback なし。cold 実行は `logs/smoke_result_cold_rework.json` に保存。指定音声 `jpn_inoue_16k.wav` は環境に存在しなかったため、Irodori で生成した `tests/fixtures/smoke_user.wav` を入力に使った。
+40ms フレームで音声を送り、`state` 遷移・`bc`/`user_text`/`assistant_text`/`say` イベント・WAV の HTTP 取得・BC クリップ実在を確認して `logs/smoke_result.json` を出力する。最新の warm 実行 (speech.cpp + ヘルタ声) は全チェック true (bc, user_text, assistant_text, say, state_listening_again, state_idle, say_wav_ok, bc_clip_ok)。BC レイテンシは warm 15〜31ms、TTS warm 94ms、応答 WAV は 48kHz / 3.88s、応答は `opencode-go/claude-haiku-5-5` で fallback なし。cold 実行は `logs/smoke_result_cold_rework.json` に保存。指定音声 `jpn_inoue_16k.wav` は環境に存在しなかったため、Irodori で生成した `tests/fixtures/smoke_user.wav` を入力に使った。
 
 Irodori ワーカー単体確認:
 
@@ -180,7 +207,7 @@ Irodori ワーカー単体確認:
 
 - UI はヘッドレス Chromium の擬似マイクで 2 回連続検証済み (`logs/browser_check.py`: BC 1 回以上、fallback でない日本語応答、speaking→listening、console error なし。ScriptProcessor の deprecation warning のみ)。実機マイク・スピーカーでの確認は未実施。
 - Barge-in 未実装。speaking 中のマイクはゼロ扱い。
-- Irodori は v5-Small ではなく v4-Small フォールバック (上記理由)。v4 は bf16・watermark なし。
-- 初回ターンは Whisper/Irodori のモデルロードで数十秒かかる (2 回目以降は warm 値)。
+- 既定 TTS は speech.cpp (Irodori-TTS v4.1-Small-MF, ヘルタ声クローン)。旧 Irodori Python (v4-Small, bf16, watermark なし) は `TTS_BACKEND=irodori` fallback として残存。
+- 初回ターンは Whisper のモデルロードで十数秒かかる (2 回目以降は warm 値)。speech.cpp ワーカー初回は起動+ロード込みで約 1.7 秒。
 - MaAI medium は medium+ より BC 判定がやや変わる (レイテンシ優先の既定)。
 - `jpn_inoue_16k.wav` 不在のため smoke 入力は生成音声で代替。
