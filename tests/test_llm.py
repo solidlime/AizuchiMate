@@ -43,7 +43,7 @@ def test_default_model_and_max_tokens(tmp_path, monkeypatch):
     reply = server.generate_reply([], "こんにちは")
     assert reply == "やあ、元気だよ。"
     assert len(calls) == 1
-    assert calls[0]["json"]["model"] == "opencode-go/claude-haiku-5-5"
+    assert calls[0]["json"]["model"] == "opencode-go/deepseek-v4.1-flash-fast"
     assert calls[0]["json"]["max_tokens"] == 512
 
 

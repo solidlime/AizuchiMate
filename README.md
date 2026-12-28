@@ -86,7 +86,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 
 | 変数 | 既定値 | 説明 |
 |---|---|---|
-| `AIZUCHI_LLM_MODEL` / `AZUCHI_LLM_MODEL` | `opencode-go/claude-haiku-5-5` | LiteLLM のモデル名 (`max_tokens=512`、空/長さ超過は1回再試行→fallback) |
+| `AIZUCHI_LLM_MODEL` / `AZUCHI_LLM_MODEL` | `opencode-go/deepseek-v4.1-flash-fast` | LiteLLM のモデル名 (`max_tokens=512`、空/長さ超過は1回再試行→fallback) |
 | `AIZUCHI_LLM_BASE_URL` / `LITELLM_BASE_URL` | `http://nas:4000/v1` | LiteLLM の base_url |
 | `AIZUCHI_AUTH_JSON` | `~/.pi/agent/auth.json` | `litellm.key` を実行時に読む JSON パス |
 | `WHISPER_MODEL` / `WHISPER_DEVICE` / `WHISPER_COMPUTE` | `large-v3` / `cuda` / `int8_float16` | STT 第一候補 |
@@ -144,7 +144,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 |---|---:|---:|
 | VAD 無音待ち | 797 ms | 828 ms |
 | STT (Whisper large-v3) | 578 ms | 11766 ms (初回ロード) |
-| LLM (`opencode-go/claude-haiku-5-5`) | 1031 ms | 1297 ms |
+| LLM (`opencode-go/deepseek-v4.1-flash-fast`) | 844 ms | 1300 ms |
 | TTS (speech.cpp Irodori-TTS v4.1-Small-MF) | 94 ms | 1672 ms (ワーカー起動+モデルロード) |
 | 発話終了→say イベント (`total_ms`) | 1703 ms | 14735 ms |
 | 発話終了→最初の音声 (`first_audio_ms`) | 2500 ms | 15563 ms |
@@ -152,7 +152,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 旧 Irodori Python v4 の実測 (warm TTS 2437 ms / 初回 25203 ms) は `logs/smoke_result_cold_rework.json` に保存。
 
 - 短縮済み: speech.cpp ワーカー常駐で TTS warm 94ms (旧 Irodori Python 2437ms)、Whisper `beam_size=1` / `condition_on_previous_text=False`, 応答プロンプト 1〜2 文, BC は medium で 15〜31ms。
-- 既定 LLM を `opencode-go/claude-haiku-5-5` に変更し、推論トークンで `finish_reason=length` / 空 content になる問題を解消 (以前の `gemini-4-argon` は 4 回中 3 回失敗)。`max_tokens=512`、空/長さ超過時は 1 回だけ再試行し、それでも空なら日本語 fallback 文を返す (ログには status と理由のみ、キーは出さない)。
+- 既定 LLM は `opencode-go/deepseek-v4.1-flash-fast` (2026-12-29 変更; `deepseek-v4.1-flash` ~2.1s / `deepseek-v4-pro` ~8.6s も実測、音声会話には flash-fast が最速)。以前は `opencode-go/claude-haiku-5-5` (推論トークンで `gemini-4-argon` が `finish_reason=length` / 空 content になった問題の回避策)。`max_tokens=512`、空/長さ超過時は 1 回だけ再試行し、それでも空なら日本語 fallback 文を返す (ログには status と理由のみ、キーは出さない)。
 - TTS は speech.cpp 常駐で warm 約 0.1 秒、初回はワーカー起動+モデルロード込みで約 1.7 秒。**ターン全体を 50ms に収めることは現実的でない**ため、上記の区間実測を報告する。
 
 ## VRAM (speech.cpp ワーカー)
@@ -195,7 +195,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe scripts\smoke_ws.py tests/fixtures/smoke_user.wav --url ws://127.0.0.1:8765/ws
 ```
 
-40ms フレームで音声を送り、`state` 遷移・`bc`/`user_text`/`assistant_text`/`say` イベント・WAV の HTTP 取得・BC クリップ実在を確認して `logs/smoke_result.json` を出力する。最新の warm 実行 (speech.cpp + ヘルタ声) は全チェック true (bc, user_text, assistant_text, say, state_listening_again, state_idle, say_wav_ok, bc_clip_ok)。BC レイテンシは warm 15〜31ms、TTS warm 94ms、応答 WAV は 48kHz / 3.88s、応答は `opencode-go/claude-haiku-5-5` で fallback なし。cold 実行は `logs/smoke_result_cold_rework.json` に保存。指定音声 `jpn_inoue_16k.wav` は環境に存在しなかったため、Irodori で生成した `tests/fixtures/smoke_user.wav` を入力に使った。
+40ms フレームで音声を送り、`state` 遷移・`bc`/`user_text`/`assistant_text`/`say` イベント・WAV の HTTP 取得・BC クリップ実在を確認して `logs/smoke_result.json` を出力する。最新の warm 実行 (speech.cpp + ヘルタ声) は全チェック true (bc, user_text, assistant_text, say, state_listening_again, state_idle, say_wav_ok, bc_clip_ok)。BC レイテンシは warm 15〜31ms、TTS warm 94ms、応答 WAV は 48kHz / 3.88s、応答は `opencode-go/deepseek-v4.1-flash-fast` (llm 844ms) で fallback なし。tailnet 経由 `wss://7950x.tail1e4bd.ts.net:8443/ws` (Tailscale serve) でも同様に全チェック true。cold 実行は `logs/smoke_result_cold_rework.json` に保存。指定音声 `jpn_inoue_16k.wav` は環境に存在しなかったため、Irodori で生成した `tests/fixtures/smoke_user.wav` を入力に使った。
 
 Irodori ワーカー単体確認:
 

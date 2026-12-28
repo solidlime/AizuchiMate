@@ -130,7 +130,7 @@ def transcribe(audio: np.ndarray) -> str:
 
 
 # --- LLM (LiteLLM via httpx, key read at runtime) ---
-DEFAULT_LLM_MODEL = "opencode-go/claude-haiku-5-5"
+DEFAULT_LLM_MODEL = "opencode-go/deepseek-v4.1-flash-fast"
 LLM_FALLBACK = "ごめん、うまく答えられなかった。"
 
 
