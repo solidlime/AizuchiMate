@@ -41,6 +41,7 @@ from aizuchi.text_bc import (
     resolve_text_bc,
 )
 from aizuchi.tts import AUDIO_DIR, split_sentences, get_tts
+from aizuchi.subagent import PiSubagent
 
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
@@ -112,6 +113,43 @@ from aizuchi.stt import (
 # --- LLM (LiteLLM via httpx, key read at runtime) ---
 DEFAULT_LLM_MODEL = "opencode-go/deepseek-v4.1-flash-fast"
 LLM_FALLBACK = "ごめん、うまく答えられなかった。"
+DELEGATE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "delegate_task",
+        "description": "調査・検索・PC作業をバックグラウンドのサブエージェント(pi CLI)に依頼する。呼ぶ前に『ちょっと調べてくるね。』のような短い一言を content で言ってから呼ぶ。結果は後で自動的に届き、あなたがユーザーに要約して報告する。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "依頼内容（目的・調べるべき点・制約を具体的に）",
+                }
+            },
+            "required": ["task"],
+        },
+    },
+}
+DELEGATE_PROMPT = (
+    "調べ物・最新情報・PC操作・ツールが必要なら delegate_task を使ってサブエージェントに依頼する。"
+    "使うときはまず「ちょっと調べてくるね。」等の短いセリフだけを言ってから delegate_task を呼ぶ。"
+    "結果が届いたら（システムから通知される）1〜3文で要点を報告する。"
+    "通常の雑談は今まで通り自分で返す。"
+)
+_subagent: PiSubagent | None = None
+_subagent_lock = threading.Lock()
+
+
+def _agent_enabled() -> bool:
+    return os.environ.get("AIZUCHI_AGENT_ENABLED", "1") != "0"
+
+
+def _get_subagent() -> PiSubagent:
+    global _subagent
+    with _subagent_lock:
+        if _subagent is None:
+            _subagent = PiSubagent()
+        return _subagent
 
 
 def _llm_settings() -> tuple[str, str, str]:
@@ -178,7 +216,7 @@ def _llm_attempt(
 
 
 def _system_prompt(user_text: str) -> str:
-    parts = [nous.persona_prompt(), SYSTEM_PROMPT]
+    parts = [nous.persona_prompt(), SYSTEM_PROMPT, DELEGATE_PROMPT]
     context = nous.recall(user_text)
     if context:
         parts.append(context)
@@ -224,9 +262,17 @@ def _llm_attempt_stream(
     temperature: float = 0.7,
     max_tokens: int = 512,
     timeout: float = 60.0,
+    tools: list | None = None,
+    tool_calls: list | None = None,
 ):
     """Yield delta.content strings from an SSE completion stream. Never logs the key."""
     yielded = False
+    acc: dict[int, dict] = {}
+
+    def sync_tool_calls() -> None:
+        if tool_calls is not None:
+            tool_calls[:] = [acc[i] for i in sorted(acc)]
+
     try:
         with httpx.stream(
             "POST",
@@ -238,6 +284,7 @@ def _llm_attempt_stream(
                 "temperature": temperature,
                 "max_tokens": max_tokens,
                 "stream": True,
+                **({"tools": tools, "tool_choice": "auto"} if tools else {}),
             },
             timeout=timeout,
         ) as resp:
@@ -260,18 +307,38 @@ def _llm_attempt_stream(
                 if content:
                     yielded = True
                     yield str(content)
+                for tc in delta.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = int(tc.get("index", 0))
+                    slot = acc.setdefault(
+                        idx, {"index": idx, "id": "", "function": {"name": "", "arguments": ""}}
+                    )
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    fn = tc.get("function") or {}
+                    if isinstance(fn, dict):
+                        if fn.get("name"):
+                            slot["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            slot["function"]["arguments"] += str(fn["arguments"])
+                    sync_tool_calls()
     except Exception as exc:
         if yielded:
             LOG.warning("LLM stream broke: %s", type(exc).__name__)
+            sync_tool_calls()
             return
         raise
+    sync_tool_calls()
 
 
-def generate_reply_stream(history: list[dict], user_text: str):
+def generate_reply_stream(history: list[dict], user_text: str, delegations: list | None = None):
     """Yield sentence chunks; falls back to non-stream generate_reply after 2 empty attempts."""
     if generate_reply is not _ORIGINAL_GENERATE_REPLY:
         yield generate_reply(history, user_text)
         return
+    use_tools = delegations is not None and _agent_enabled()
+    tools = [DELEGATE_TOOL] if use_tools else None
     base_url, key, model = _llm_settings()
     messages = [
         {"role": "system", "content": _system_prompt(user_text)},
@@ -281,11 +348,19 @@ def generate_reply_stream(history: list[dict], user_text: str):
     for attempt in range(2):
         buf = ""
         yielded: list[str] = []
+        collected: list[dict] = []
         got_content = False
         try:
-            stream = _llm_attempt_stream(base_url, key, model, messages)
+            if use_tools:
+                stream = _llm_attempt_stream(
+                    base_url, key, model, messages, tools=tools, tool_calls=collected
+                )
+            else:
+                stream = _llm_attempt_stream(base_url, key, model, messages)
             try:
                 for delta in stream:
+                    if collected:
+                        continue
                     if delta.strip():
                         got_content = True
                     buf += delta
@@ -303,12 +378,34 @@ def generate_reply_stream(history: list[dict], user_text: str):
                         if sentence:
                             yielded.append(sentence)
                             yield sentence
-                    if len(yielded) >= 3:
+                    if len(yielded) >= 3 and not use_tools:
                         return
             finally:
                 close = getattr(stream, "close", None)
                 if close:
                     close()
+            if collected:
+                appended = 0
+                if delegations is not None:
+                    before = len(delegations)
+                    for tc in collected:
+                        fn = tc.get("function") or {}
+                        if fn.get("name") != "delegate_task":
+                            LOG.warning("unknown tool_call ignored")
+                            continue
+                        try:
+                            args = json.loads(fn.get("arguments") or "{}")
+                            task = args.get("task") if isinstance(args, dict) else None
+                        except Exception:
+                            task = None
+                        if not isinstance(task, str) or not task.strip():
+                            LOG.warning("delegate_task arguments invalid")
+                            continue
+                        delegations.append({"name": "delegate_task", "task": task.strip()})
+                    appended = len(delegations) - before
+                if appended == 0 and not yielded:
+                    yield LLM_FALLBACK
+                return
             rest = buf.strip()
             if rest and len(yielded) < 3:
                 yielded.append(rest)
@@ -327,6 +424,9 @@ def generate_reply_stream(history: list[dict], user_text: str):
             )
     LOG.warning("LLM stream fallback: model=%s", model)
     yield generate_reply(history, user_text)
+
+
+_ORIGINAL_GENERATE_REPLY_STREAM = generate_reply_stream
 
 
 # --- TTS ---
@@ -631,6 +731,7 @@ class Session:
         self._stop = threading.Event()
         self.mic_q: queue.Queue = queue.Queue()
         self.turn_q: queue.Queue = queue.Queue()
+        self.report_q: queue.Queue = queue.Queue()
         self.out_q: asyncio.Queue = asyncio.Queue()
         self.history: list[dict] = []
         self.engine = None
@@ -674,8 +775,9 @@ class Session:
                 self._log_warned = True
                 LOG.warning("session log write failed: %s", type(exc).__name__)
 
-    def emit(self, msg: dict) -> None:
-        self._log_event(msg)
+    def emit(self, msg: dict, log: bool = True) -> None:
+        if log:
+            self._log_event(msg)
         loop = self.loop
         if loop is None or loop.is_closed():
             return
@@ -794,6 +896,7 @@ class Session:
                 self.mic_q.put(("playback_stop", None))
                 self._reset_partial_locked()
                 changed = self._apply_state_locked("idle")
+            self._discard_reports()
             if changed:
                 self.emit({"type": "state", "value": "idle"})
         elif kind == "playback_start":
@@ -903,6 +1006,7 @@ class Session:
                                     recent.clear()
                                     barge_run = []
                                     if triggered:
+                                        self._discard_reports()
                                         self._clear_partial()
                                         aec.stop_reference()
                                         deadtime_until = frame_ts + deadtime_sec
@@ -1094,11 +1198,154 @@ class Session:
                 time.sleep(0.01)
         aec.stop_reference()
 
+    def _discard_reports(self) -> None:
+        while True:
+            try:
+                self.report_q.get_nowait()
+            except queue.Empty:
+                return
+
+    def _handle_report(self, rep: dict) -> None:
+        with self._state_lock:
+            if not self.active or self._stop.is_set():
+                return
+            gen = self._gen
+            rep_gen = rep.get("gen")
+            if rep_gen is not None and rep_gen != gen:
+                return
+            if self.state != "listening" or not self.turn_q.empty():
+                self.report_q.put(rep)
+                return
+            history_snapshot = list(self.history)
+        ok = bool(rep.get("ok"))
+        goal = str(rep.get("goal") or "")
+        result = str(rep.get("result") or "")
+        error = str(rep.get("error") or "")
+        if ok:
+            result_text = result
+            tail = "これをユーザーに簡潔に報告して。前置き不要、音声で読み上げるので1〜3文。"
+        else:
+            result_text = f"失敗（{error}）"
+            tail = "これをユーザーに簡潔に報告して。失敗したことを自分の言葉で短く詫びて。前置き不要、音声で読み上げるので1〜3文。"
+        report_text = (
+            f"（システム通知：サブエージェントの調査が終わった）\n依頼: {goal}\n"
+            f"結果:\n{result_text}\n\n{tail}"
+        )
+        if not rep.get("_agent_done_emitted"):
+            rep["_agent_done_emitted"] = True
+            self.emit(
+                {
+                    "type": "agent_task",
+                    "id": rep.get("id"),
+                    "status": "done",
+                    "goal": goal,
+                    "result": result_text[:2000],
+                }
+            )
+        spoken: list[str] = []
+        stream = None
+        requeued = False
+        t_stream0 = time.monotonic()
+        t_llm = t_stream0
+        try:
+            stream = generate_reply_stream(history_snapshot, report_text)
+            try:
+                for chunk in stream:
+                    with self._state_lock:
+                        if not self.active or self._gen != gen or self._stop.is_set():
+                            break
+                        first = not spoken
+                        if first:
+                            if self.state != "listening" or not self.turn_q.empty():
+                                requeued = True
+                                break
+                            t_llm = time.monotonic()
+                            self.emit({"type": "assistant_text", "text": chunk})
+                            if self._apply_state_locked("speaking"):
+                                self.emit({"type": "state", "value": "speaking"})
+                        else:
+                            self.emit(
+                                {"type": "assistant_text", "text": chunk, "append": True}
+                            )
+                    t_synth0 = time.monotonic()
+                    path = Path(synthesize_speech(chunk))
+                    t_tts = time.monotonic()
+                    with self._state_lock:
+                        if not self.active or self._gen != gen or self._stop.is_set():
+                            break
+                        if first:
+                            timings = {
+                                "llm_ms": round((t_llm - t_stream0) * 1000.0, 1),
+                                "tts_ms": round((t_tts - t_synth0) * 1000.0, 1),
+                                "total_ms": round((t_tts - t_stream0) * 1000.0, 1),
+                            }
+                        else:
+                            timings = {"tts_ms": round((t_tts - t_synth0) * 1000.0, 1)}
+                        self.emit(
+                            {
+                                "type": "say",
+                                "id": path.stem,
+                                "text": chunk,
+                                "url": f"/audio/{path.name}",
+                                "timings": timings,
+                            }
+                        )
+                        spoken.append(chunk)
+            finally:
+                close = getattr(stream, "close", None)
+                if close:
+                    close()
+            if requeued:
+                with self._state_lock:
+                    if (
+                        self.active
+                        and not self._stop.is_set()
+                        and self._gen == gen
+                        and (rep.get("gen") is None or rep.get("gen") == gen)
+                    ):
+                        self.report_q.put(rep)
+                return
+            if spoken:
+                with self._state_lock:
+                    if self.active and self._gen == gen:
+                        self.history.extend(
+                            [
+                                {
+                                    "role": "user",
+                                    "content": "（システム通知：サブエージェントの結果が届いた）",
+                                },
+                                {"role": "assistant", "content": "".join(spoken)},
+                            ]
+                        )
+                        self.history = self.history[-10:]
+        except Exception as exc:
+            LOG.warning("report turn failed: %s", type(exc).__name__)
+            with self._state_lock:
+                if self.active and self._gen == gen:
+                    self.emit({"type": "error", "message": "応答の生成に失敗した"})
+                    if self._apply_state_locked("listening"):
+                        self.emit({"type": "state", "value": "listening"})
+
     def _turn_loop(self) -> None:
         while not self._stop.is_set():
+            item = None
             try:
                 item = self.turn_q.get(timeout=0.1)
             except queue.Empty:
+                with self._state_lock:
+                    ready = (
+                        self.active
+                        and not self._stop.is_set()
+                        and self.state == "listening"
+                        and self.turn_q.empty()
+                    )
+                if ready:
+                    try:
+                        report = self.report_q.get_nowait()
+                    except queue.Empty:
+                        report = None
+                    if report is not None:
+                        self._handle_report(report)
                 continue
             if item is None:
                 break
@@ -1143,7 +1390,11 @@ class Session:
                     history_snapshot = list(self.history)
                 speech_end = float(turn_ctx.get("t_speech_end", t_stt0))
                 spoken: list[str] = []
-                stream = generate_reply_stream(history_snapshot, user_text)
+                delegations: list[dict] = []
+                if generate_reply_stream is _ORIGINAL_GENERATE_REPLY_STREAM:
+                    stream = generate_reply_stream(history_snapshot, user_text, delegations)
+                else:
+                    stream = generate_reply_stream(history_snapshot, user_text)
                 try:
                     for chunk in stream:
                         with self._state_lock:
@@ -1198,6 +1449,40 @@ class Session:
                     close = getattr(stream, "close", None)
                     if close:
                         close()
+                if delegations:
+                    with self._state_lock:
+                        still = (
+                            self.active
+                            and (gen is None or self._gen == gen)
+                            and not self._stop.is_set()
+                        )
+                    if still and not spoken:
+                        fallback = "ちょっと調べてくるね。"
+                        with self._state_lock:
+                            if self.active and (gen is None or self._gen == gen):
+                                self.emit({"type": "assistant_text", "text": fallback})
+                                if self._apply_state_locked("speaking"):
+                                    self.emit({"type": "state", "value": "speaking"})
+                        t_f0 = time.monotonic()
+                        fpath = Path(synthesize_speech(fallback))
+                        t_f1 = time.monotonic()
+                        with self._state_lock:
+                            if not self.active or (gen is not None and self._gen != gen):
+                                pass
+                            else:
+                                self.emit(
+                                    {
+                                        "type": "say",
+                                        "id": fpath.stem,
+                                        "text": fallback,
+                                        "url": f"/audio/{fpath.name}",
+                                        "timings": {
+                                            "tts_ms": round((t_f1 - t_f0) * 1000.0, 1),
+                                            "total_ms": round((t_f1 - t_f0) * 1000.0, 1),
+                                        },
+                                    }
+                                )
+                                spoken.append(fallback)
                 if spoken:
                     with self._state_lock:
                         if self.active and (gen is None or self._gen == gen):
@@ -1208,6 +1493,86 @@ class Session:
                                 ]
                             )
                             self.history = self.history[-10:]
+                if delegations:
+                    with self._state_lock:
+                        still = (
+                            self.active
+                            and (gen is None or self._gen == gen)
+                            and not self._stop.is_set()
+                        )
+                    if still:
+                        for delegation in delegations:
+                            task = str(delegation.get("task") or "").strip()
+                            if not task:
+                                continue
+                            with self._state_lock:
+                                captured_gen = self._gen
+                                still = (
+                                    self.active
+                                    and (gen is None or self._gen == gen)
+                                    and not self._stop.is_set()
+                                )
+                            if not still:
+                                break
+                            holder = {"id": None, "gen": captured_gen}
+
+                            def on_event(ev, holder=holder):
+                                with self._state_lock:
+                                    allowed = (
+                                        self.active
+                                        and not self._stop.is_set()
+                                        and self._gen == holder["gen"]
+                                    )
+                                if allowed:
+                                    self.emit(
+                                        {"type": "agent_log", "id": holder["id"], **ev},
+                                        log=False,
+                                    )
+
+                            def on_done(res, task=task, holder=holder):
+                                with self._state_lock:
+                                    allowed = (
+                                        self.active
+                                        and not self._stop.is_set()
+                                        and self._gen == holder["gen"]
+                                    )
+                                if not allowed:
+                                    return
+                                self.report_q.put(
+                                    {
+                                        "id": res.get("id") or holder["id"],
+                                        "goal": task,
+                                        "ok": bool(res.get("ok")),
+                                        "result": str(res.get("result") or ""),
+                                        "error": str(res.get("error") or ""),
+                                        "task": str(res.get("task") or task),
+                                        "gen": holder["gen"],
+                                    }
+                                )
+
+                            try:
+                                task_id = _get_subagent().submit(
+                                    task, on_event=on_event, on_done=on_done
+                                )
+                            except Exception as exc:
+                                LOG.warning("agent submit failed: %s", type(exc).__name__)
+                                continue
+                            holder["id"] = task_id
+                            with self._state_lock:
+                                allowed = (
+                                    self.active
+                                    and not self._stop.is_set()
+                                    and self._gen == captured_gen
+                                )
+                            if allowed:
+                                self.emit(
+                                    {
+                                        "type": "agent_task",
+                                        "id": task_id,
+                                        "status": "started",
+                                        "goal": task,
+                                    }
+                                )
             except Exception as exc:
                 LOG.warning("turn failed: %s", type(exc).__name__)
                 with self._state_lock:
@@ -1363,6 +1728,7 @@ class Session:
             with self._state_lock:
                 self.active = False
                 self._gen += 1
+            self._discard_reports()
             self.turn_q.put(None)
             threads = (self.analysis_thread, self.turn_thread, self._partial_thread)
             cancelled = False
@@ -1487,6 +1853,24 @@ def _preload_stt() -> None:
 
 
 @app.on_event("startup")
+def _preload_subagent() -> None:
+    if (
+        os.environ.get("PYTEST_CURRENT_TEST")
+        or os.environ.get("AIZUCHI_AGENT_PRELOAD", "1") == "0"
+        or not _agent_enabled()
+    ):
+        return
+
+    def run() -> None:
+        try:
+            _get_subagent().prewarm()
+        except Exception as exc:
+            LOG.warning("subagent preload failed: %s", type(exc).__name__)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+@app.on_event("startup")
 def _preload_models() -> None:
     # Load the shared BC engine and TTS worker in the background so uvicorn
     # listens immediately and the first session skips the cold loads.
@@ -1513,7 +1897,15 @@ def _signal_tts_closing(tts) -> None:
 def _shutdown_workers() -> None:
     # Else the speech workers outlive uvicorn when it is stopped.
     global _tts, _shared_bc_engine, _shared_bc_engine_fresh, _shared_bc_owner, _preload_thread
+    global _subagent
     _shutting_down.set()
+    with _subagent_lock:
+        subagent, _subagent = _subagent, None
+    if subagent is not None:
+        try:
+            subagent.close()
+        except Exception:
+            pass
     with _shared_bc_engine_cond:
         _shared_bc_engine_cond.notify_all()
     with _tts_lock:

@@ -25,6 +25,18 @@
   .bc { background: transparent; color: #8fb4cc; font-size: .85rem; padding: 0 4px; }
   .error { background: #4a1f1f; color: #ffb4b4; }
   #hint { color: #8fa6b8; font-size: .85rem; margin-top: 12px; }
+  #agentPanel { margin-top: 16px; border: 1px solid #263a48; border-radius: 8px; background: #0b1015; overflow: hidden; font-family: "Cascadia Mono", Consolas, "Courier New", monospace; }
+  #agentHeader { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #0f1a22; border-bottom: 1px solid #263a48; font-size: .85rem; color: #cfe3f2; }
+  #agentHeader .agent-title { font-weight: 600; }
+  #agentStatus { padding: 1px 8px; border-radius: 999px; background: #1c3040; color: #8fb4cc; font-size: .75rem; }
+  #agentStatus[data-busy="1"] { background: #7a5a16; color: #fff; }
+  #agentToggle { margin-left: auto; padding: 2px 8px; font-size: .8rem; border-radius: 4px; background: #1c3040; }
+  #agentLog { padding: 8px 10px; max-height: 240px; overflow-y: auto; font-size: .8rem; line-height: 1.5; white-space: pre-wrap; color: #c8d8e4; }
+  .agent-line { white-space: pre-wrap; word-break: break-word; }
+  .agent-line.agent-text { color: #e8f0f7; }
+  .agent-ok { color: #7ee2a8; }
+  .agent-fail { color: #ff9b9b; }
+  .agent-result { color: #8fb4cc; }
 </style>
 </head>
 <body>
@@ -39,6 +51,14 @@
     </label>
   </div>
   <div id="log"></div>
+  <section id="agentPanel" hidden>
+    <div id="agentHeader">
+      <span class="agent-title">エージェント（pi）</span>
+      <span id="agentStatus" data-busy="0">待機</span>
+      <button id="agentToggle" type="button" aria-label="エージェントログを折りたたむ">−</button>
+    </div>
+    <div id="agentLog"></div>
+  </section>
   <div id="hint">マイク使用を許可すると、声に合わせてあいづちと返答が返ります。</div>
 </main>
 <script>
@@ -48,6 +68,13 @@
   const $log = document.getElementById("log");
   const $volume = document.getElementById("volume");
   const $volumeVal = document.getElementById("volumeVal");
+  const $agentPanel = document.getElementById("agentPanel");
+  const $agentLog = document.getElementById("agentLog");
+  const $agentStatus = document.getElementById("agentStatus");
+  const $agentToggle = document.getElementById("agentToggle");
+  let agentCollapsed = false;
+  let agentTextRow = null;
+  const agentActive = new Set();
   const active = () => ws && ws.readyState === WebSocket.OPEN && capturing;
 
   let ws = null;
@@ -159,6 +186,68 @@
     $state.textContent = s;
     $state.dataset.state = s;
   }
+
+  function setAgentBusy(busy) {
+    $agentStatus.textContent = busy ? "作業中" : "待機";
+    $agentStatus.dataset.busy = busy ? "1" : "0";
+  }
+  function setAgentCollapsed(v) {
+    agentCollapsed = v;
+    $agentLog.hidden = v;
+    $agentToggle.textContent = v ? "+" : "−";
+    $agentToggle.setAttribute("aria-label", v ? "エージェントログを開く" : "エージェントログを折りたたむ");
+  }
+  function agentLine(text, cls) {
+    const div = document.createElement("div");
+    div.className = "agent-line" + (cls ? " " + cls : "");
+    div.textContent = text;
+    $agentLog.appendChild(div);
+    $agentLog.scrollTop = $agentLog.scrollHeight;
+    return div;
+  }
+  function agentText(delta) {
+    const parts = String(delta || "").split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      if (!agentTextRow || i > 0) agentTextRow = agentLine("", "agent-text");
+      agentTextRow.textContent += parts[i];
+    }
+    $agentLog.scrollTop = $agentLog.scrollHeight;
+  }
+  function handleAgentTask(msg) {
+    const id = String(msg.id ?? "");
+    if (msg.status === "started") {
+      agentActive.add(id);
+      $agentPanel.hidden = false;
+      if (agentCollapsed) setAgentCollapsed(false);
+      agentTextRow = null;
+      agentLine("▶ エージェントに依頼: " + (msg.goal || ""));
+      setAgentBusy(agentActive.size > 0);
+    } else if (msg.status === "done") {
+      agentActive.delete(id);
+      agentTextRow = null;
+      const result = String(msg.result || "");
+      const failed = result.startsWith("失敗（");
+      agentLine(failed ? "✖ 失敗" : "✔ 完了", failed ? "agent-fail" : "agent-ok");
+      if (result) agentLine(result.slice(0, 500), "agent-result");
+      setAgentBusy(agentActive.size > 0);
+    }
+  }
+  function handleAgentLog(msg) {
+    if (msg.kind === "text") {
+      agentText(msg.delta || "");
+    } else if (msg.kind === "tool_start") {
+      agentTextRow = null;
+      agentLine("▶ " + (msg.name || "") + (msg.args ? " " + msg.args : ""));
+    } else if (msg.kind === "tool_end") {
+      agentTextRow = null;
+      agentLine(
+        "  " + (msg.ok ? "✔" : "✖") + " " + (msg.name || "") +
+        " (" + (msg.duration_ms ?? 0) + "ms)" +
+        (msg.summary ? " " + msg.summary : "")
+      );
+    }
+  }
+  $agentToggle.addEventListener("click", () => setAgentCollapsed(!agentCollapsed));
 
   function resampleBlock(input, inRate) {
     if (inRate === TARGET_RATE) return input;
@@ -295,6 +384,10 @@
           if (msg.clip) enqueue(msg.clip, "bc");
         } else if (msg.type === "say") {
           if (msg.url) enqueue(msg.url, "say");
+        } else if (msg.type === "agent_task") {
+          handleAgentTask(msg);
+        } else if (msg.type === "agent_log") {
+          handleAgentLog(msg);
         } else if (msg.type === "error") {
           addLine("error", "エラー: " + msg.message);
         }
@@ -304,6 +397,8 @@
         if (sock === ws) {
           cleanupAudio();
           ws = null;
+          agentActive.clear();
+          setAgentBusy(false);
           setState("idle");
           $toggle.textContent = "会話を始める";
           $toggle.classList.remove("stop");

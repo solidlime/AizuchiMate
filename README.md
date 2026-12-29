@@ -337,6 +337,40 @@ Irodori ワーカー単体確認:
 - エコー除去はブラウザの AEC + `suppressLocalAudioPlayback: true` に加え、サーバ側で再生信号参照の `EchoCanceller` (遅延推定 + NLMS) を行う。barge-in 直後は `BARGEIN_DEADTIME_SEC` (既定 0.4s) のデッドタイムで残留エコーを無視する。
 - 限界: AEC は単一参照・1024 タップの軽量 NLMS (numpy のみ) で、実機マイク・スピーカーでの検証は未実施。
 
+## サブエージェント委譲（pi CLI）
+
+会話用 LLM は会話だけを担当し、調べ物・最新情報の検索・PC 操作などはバックグラウンドの pi CLI サブエージェントに `delegate_task` ツールで委譲する。会話用 LLM は「ちょっと調べてくるね。」と短く言ってツールを呼び、サブエージェントの結果が届いたらシステム通知として自動でターンを起こし、1〜3 文で要約して報告する。
+
+- サブエージェントは常駐 1 プロセス（pi CLI の `--mode rpc`、JSONL）で、タスクは FIFO に 1 件ずつ実行（同時実行 1）。
+- ツールは全開放（MCP を含む）。破壊的・不可逆な操作はしないようシステムプロンプトで指示する。
+- 子プロセスの設定はホームの `~/.pi/agent` から隔離した `data/pi-agent` を使う。起動時に `models.json` / `mcp.json` をコピーし、`auth.json` は litellm エントリだけをコピーする。セッションは `data/agent_sessions`、タスクごとに `new_session` で新規化する。この隔離は設定読み込みの範囲に限られ、全ツール開放のため bash 経由で `~/.pi/agent/auth.json` を技術的には読める（信頼済みローカル環境前提）。
+- 進捗（worker のテキスト断片、ツール開始/終了）は WS の `agent_log`、依頼開始/完了は `agent_task` として UI の「エージェント（pi）」パネルに表示される。レポートはユーザー発話を優先し、`listening` かつ入力待ちが無いときに自発発話する。barge-in・切断・close で残ったレポートは破棄する。
+- worker が最終テキストを返さない空応答は失敗扱い（ツール実行のみで終わるタスクも失敗になる）。
+
+### 必要環境
+
+- Node.js（`node` が PATH にあること）
+- pi-web 同梱の pi CLI（`~/.pi/pi-web/current.txt` から `dist/bundle/cli.js` を解決。無ければ `pi` コマンド）
+
+### 環境変数
+
+| 変数 | 既定値 | 説明 |
+|------|--------|------|
+| `AIZUCHI_AGENT_ENABLED` | `1` | `0` で委譲を無効化（ツール定義を付けず delegate しない） |
+| `AIZUCHI_AGENT_NODE` | `node` | 子プロセスの node 実行ファイル |
+| `AIZUCHI_AGENT_CLI` | 自動解決 | pi CLI のパス。指定時はこれを優先 |
+| `AIZUCHI_AGENT_PROVIDER` | `litellm` | サブエージェントの provider |
+| `AIZUCHI_AGENT_MODEL` | `General` | サブエージェントのモデル |
+| `AIZUCHI_AGENT_THINKING` | `off` | thinking level |
+| `AIZUCHI_AGENT_CWD` | `C:\Users\Owner` | 子プロセスの作業ディレクトリ |
+| `AIZUCHI_AGENT_TIMEOUT_SEC` | `180` | 1 タスクのタイムアウト秒（超過で abort） |
+| `AIZUCHI_AGENT_PRELOAD` | `1` | `0` で起動時 prewarm を無効化（pytest 中は自動でスキップ） |
+| `AIZUCHI_AGENT_CMD` | なし | 子プロセスをカスタムコマンドに差し替え（テスト用。標準引数の前に付く） |
+
+### UI パネル
+
+初回の `agent_task` 受信で「エージェント（pi）」パネルが開く。依頼内容、worker のテキスト（`agent_log` の `text`）、ツール開始/終了行をターミナル風に表示し、完了で `✔ 完了` / `✖ 失敗` と結果先頭を出す。ヘッダのボタンで折りたためる。既存の会話ログはそのまま。
+
 ## 既知の制限・妥協点
 
 - UI はヘッドレス Chromium の擬似マイクで 2 回連続検証済み (`logs/browser_check.py`: BC 1 回以上、fallback でない日本語応答、speaking→listening、console error なし。ScriptProcessor の deprecation warning のみ)。実機マイク・スピーカーでの確認は未実施。
