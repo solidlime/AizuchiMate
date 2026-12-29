@@ -449,10 +449,13 @@ class _SpeechCppSttWorker:
         if err:
             raise _SttWorkerRetryable(f"STT worker write failed: {err[0]}") from err[0]
 
-    def _transcribe_once(self, audio: np.ndarray, deadline: float, timeout: float) -> str:
-        self._start(deadline)
+    def _transcribe_once(
+        self, audio: np.ndarray, deadline: float, timeout: float, allow_start: bool = True
+    ) -> str:
+        if allow_start:
+            self._start(deadline)
         proc = self.proc
-        if proc is None or proc.stdin is None:
+        if proc is None or proc.stdin is None or proc.poll() is not None:
             raise _SttWorkerRetryable("STT worker exited")
         req_id = uuid.uuid4().hex
         pcm = base64.b64encode(
@@ -523,6 +526,25 @@ class _SpeechCppSttWorker:
                 _record_speech_stt_start_failure()
             raise last_exc
 
+    def transcribe_partial(self, audio: np.ndarray, timeout_sec: float = 2.0) -> str:
+        """Lightweight partial-STT path: no lock wait, no restart, no retry, no fallback."""
+        if not self._lock.acquire(blocking=False):
+            return ""
+        try:
+            if self._closed:
+                return ""
+            proc = self.proc
+            if proc is None or proc.poll() is not None:
+                return ""
+            deadline = time.monotonic() + timeout_sec
+            try:
+                return self._transcribe_once(audio, deadline, timeout_sec, allow_start=False)
+            except Exception as exc:
+                LOG.debug("partial speechcpp transcribe failed: %s: %s", type(exc).__name__, exc)
+                return ""
+        finally:
+            self._lock.release()
+
     def close(self) -> None:
         # Never wait on the worker lock to kill: a transcribe stuck on a silent
         # worker holds it, and close must still finish and reap the process.
@@ -588,6 +610,35 @@ def _transcribe_speechcpp(audio: np.ndarray) -> SttResult:
     if _is_hallucination_text(text):
         return SttResult("", dropped_reason="hallucination", dropped_text=text)
     return SttResult(text)
+
+
+def _partial_timeout(timeout_sec: float) -> float:
+    try:
+        value = float(timeout_sec)
+    except (TypeError, ValueError):
+        return 2.0
+    return value if math.isfinite(value) and value > 0 else 2.0
+
+
+def transcribe_partial(audio: np.ndarray, timeout_sec: float = 2.0) -> str:
+    """Partial STT over the existing speech.cpp worker, without side effects."""
+    backend = (os.environ.get("STT_BACKEND") or DEFAULT_STT_BACKEND).strip().lower()
+    if backend != "speechcpp":
+        return ""
+    if _speech_stt_circuit_open():
+        return ""
+    with _speech_stt_worker_lock:
+        worker = _speech_stt_worker
+    if worker is None:
+        return ""
+    try:
+        text = worker.transcribe_partial(audio, timeout_sec=_partial_timeout(timeout_sec))
+    except Exception:
+        return ""
+    text = str(text or "").strip()
+    if not text or _is_hallucination_text(text):
+        return ""
+    return text
 
 
 def transcribe(audio: np.ndarray) -> SttResult:

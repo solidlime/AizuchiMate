@@ -32,6 +32,14 @@ from aizuchi.audio import (
 )
 from aizuchi import nous
 from aizuchi.maai_bc import BcGate, MaaiBcEngine, interpret_to_bc
+from aizuchi.text_bc import (
+    PartialAudioBuffer,
+    env_float_guarded,
+    get_text_bc_model,
+    model_files_present,
+    partial_stt_loop,
+    resolve_text_bc,
+)
 from aizuchi.tts import AUDIO_DIR, split_sentences, get_tts
 
 ROOT = Path(__file__).resolve().parent
@@ -88,7 +96,14 @@ async def get_audio(name: str):
     return FileResponse(path, media_type="audio/wav")
 
 
-from aizuchi.stt import SttResult, _env_float, close_stt, preload_stt, transcribe  # noqa: F401  (re-exported)
+from aizuchi.stt import (
+    SttResult,
+    _env_float,
+    close_stt,
+    preload_stt,
+    transcribe,
+    transcribe_partial,
+)  # noqa: F401  (re-exported)
 
 
 # --- LLM (LiteLLM via httpx, key read at runtime) ---
@@ -213,6 +228,10 @@ def create_bc_engine():
     return MaaiBcEngine(timing_threshold=float(os.environ.get("BC_TIMING_THRESHOLD", "0.5")))
 
 
+def create_text_bc_model():
+    return get_text_bc_model()
+
+
 def _load_reference(url: str) -> np.ndarray | None:
     try:
         path = urlsplit(url).path
@@ -259,6 +278,15 @@ class Session:
         self.engine = None
         self.analysis_thread: threading.Thread | None = None
         self.turn_thread: threading.Thread | None = None
+        self._partial_thread: threading.Thread | None = None
+        self._partial_enabled = False
+        self._partial_epoch = 0
+        self._partial_buf = PartialAudioBuffer()
+        self._partial_text: str | None = None
+        self._partial_ts: float | None = None
+        self._text_bc_model = None
+        self._text_bc_tried = False
+        self._text_bc_preload_started = False
         self.sender_task: asyncio.Task | None = None
         self.done = threading.Event()
         self._evict_event: asyncio.Event | None = None
@@ -299,12 +327,86 @@ class Session:
         with self._state_lock:
             return self.state
 
+    def _partial_thread_enabled(self) -> bool:
+        if os.environ.get("BC_TEXT", "1") == "0":
+            return False
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return False
+        backend = (os.environ.get("STT_BACKEND") or "speechcpp").strip().lower()
+        if backend != "speechcpp":
+            return False
+        return model_files_present()
+
+    def _reset_partial_locked(self) -> None:
+        self._partial_epoch += 1
+        self._partial_text = None
+        self._partial_ts = None
+        self._partial_buf.clear()
+
+    def _clear_partial(self) -> None:
+        with self._state_lock:
+            self._reset_partial_locked()
+
+    def _set_partial_text(self, text: str, ts: float, epoch: int) -> None:
+        with self._state_lock:
+            if self._stop.is_set() or self.state != "listening":
+                return
+            if epoch != self._partial_epoch:
+                return
+            self._partial_text = text
+            self._partial_ts = ts
+
+    def _fresh_partial_text(self, now: float) -> str | None:
+        max_age = env_float_guarded("BC_TEXT_MAX_AGE_SEC", 2.5, min_value=0.0)
+        with self._state_lock:
+            if self.state != "listening":
+                return None
+            text = self._partial_text
+            ts = self._partial_ts
+        if not text or ts is None or (now - ts) > max_age:
+            return None
+        return text
+
+    def _last_assistant_text(self) -> str | None:
+        with self._state_lock:
+            for msg in reversed(self.history):
+                if msg.get("role") == "assistant" and msg.get("content"):
+                    return str(msg["content"])
+        return None
+
+    def _get_text_bc_model(self):
+        if self._text_bc_model is not None:
+            return self._text_bc_model
+        if self._text_bc_preload_started or self._text_bc_tried:
+            return self._text_bc_model
+        if os.environ.get("BC_TEXT", "1") == "0":
+            return None
+        self._text_bc_tried = True
+        try:
+            self._text_bc_model = create_text_bc_model()
+        except Exception as exc:
+            LOG.warning("text BC model unavailable: %s: %s", type(exc).__name__, exc)
+            self._text_bc_model = None
+        return self._text_bc_model
+
+    def _preload_text_bc(self) -> None:
+        try:
+            self._text_bc_model = create_text_bc_model()
+        except Exception as exc:
+            LOG.warning("text BC preload failed: %s: %s", type(exc).__name__, exc)
+            self._text_bc_model = None
+        finally:
+            self._text_bc_tried = True
+
     def _apply_state_locked(self, new_state: str) -> bool:
         if self.state == new_state:
             return False
+        old_state = self.state
         self.state = new_state
         if new_state == "listening":
             self._vad_reset.set()
+        elif old_state == "listening":
+            self._reset_partial_locked()
         return True
 
     def _handle_json(self, text: str) -> None:
@@ -320,6 +422,7 @@ class Session:
                 mic_q = queue.Queue()
                 mic_q.put(("playback_stop", None))
                 self.mic_q = mic_q
+                self._reset_partial_locked()
                 changed = self._apply_state_locked("listening")
             if changed:
                 self.emit({"type": "state", "value": "listening"})
@@ -328,6 +431,7 @@ class Session:
                 self._gen += 1
                 self.active = False
                 self.mic_q.put(("playback_stop", None))
+                self._reset_partial_locked()
                 changed = self._apply_state_locked("idle")
             if changed:
                 self.emit({"type": "state", "value": "idle"})
@@ -397,6 +501,8 @@ class Session:
                         interruptible = not blocked and state in ("thinking", "speaking") and active
                         audio = clean if listening else np.zeros(len(clean), dtype=np.float32)
                         frame = clean
+                        if listening and self._partial_enabled:
+                            self._partial_buf.push(clean)
                         if engine is not None:
                             try:
                                 engine.feed(audio)
@@ -428,6 +534,7 @@ class Session:
                                     recent.clear()
                                     barge_run = []
                                     if triggered:
+                                        self._clear_partial()
                                         aec.stop_reference()
                                         deadtime_until = frame_ts + deadtime_sec
                                         blocked = True
@@ -446,6 +553,7 @@ class Session:
                             if rms(frame) > threshold:
                                 last_voice = frame_ts
                             if detector.push(frame):
+                                self._clear_partial()
                                 utt = detector.take_utterance()
                                 with self._state_lock:
                                     if self.active and self._gen == gen and self.state == "listening":
@@ -530,19 +638,69 @@ class Session:
                                 last_voice_time=last_voice,
                                 should_backchannel=should,
                             ):
+                                resolved = resolve_text_bc(code, None)
+                                text_info = None
+                                partial_text = self._fresh_partial_text(now)
+                                if partial_text:
+                                    model = self._get_text_bc_model()
+                                    if model is not None:
+                                        try:
+                                            result = model.classify(
+                                                partial_text, prev=self._last_assistant_text()
+                                            )
+                                        except Exception as exc:
+                                            LOG.warning(
+                                                "text BC classify failed: %s", type(exc).__name__
+                                            )
+                                            result = None
+                                        if result is not None:
+                                            resolved = resolve_text_bc(code, result)
+                                            text_info = resolved
+                                emit_code = resolved["code"]
+                                if emit_code is None:
+                                    LOG.debug(
+                                        "BC suppressed by text model: class=%s prob=%s",
+                                        resolved["class"],
+                                        resolved["prob"],
+                                    )
+                                    continue
+                                if not (CLIPS_DIR / f"{emit_code}.wav").is_file():
+                                    LOG.warning("BC clip missing after text resolve: %s", emit_code)
+                                    continue
                                 last_bc = now
-                                self.emit(
-                                    {
-                                        "type": "bc",
-                                        "code": code,
-                                        "name": bc["name"],
-                                        "text": BC_TEXTS.get(code, ""),
-                                        "role": bc["role"],
-                                        "clip": f"/clips/{code}.wav",
-                                        "p_bc": bc["p_bc"],
-                                        "_t_arrival": anchor,
-                                    }
-                                )
+                                is_text = resolved["source"] == "text"
+                                if is_text:
+                                    name = str(resolved["class"])
+                                    role = name
+                                    p_bc = round(float(resolved["prob"]), 4)
+                                else:
+                                    name = bc["name"]
+                                    role = bc["role"]
+                                    p_bc = bc["p_bc"]
+                                msg = {
+                                    "type": "bc",
+                                    "code": emit_code,
+                                    "name": name,
+                                    "text": BC_TEXTS.get(emit_code, ""),
+                                    "role": role,
+                                    "clip": f"/clips/{emit_code}.wav",
+                                    "p_bc": p_bc,
+                                    "bc_source": "text" if is_text else "acoustic",
+                                    "_t_arrival": anchor,
+                                }
+                                if is_text:
+                                    msg["acoustic_code"] = code
+                                    msg["acoustic_name"] = bc["name"]
+                                    msg["acoustic_role"] = bc["role"]
+                                    msg["acoustic_p_bc"] = bc["p_bc"]
+                                if text_info is not None:
+                                    msg["text_class"] = text_info["class"]
+                                    msg["text_prob"] = round(float(text_info["prob"]), 4)
+                                    if text_info["complete"] is not None:
+                                        msg["text_complete"] = round(
+                                            float(text_info["complete"]), 4
+                                        )
+                                self.emit(msg)
                         except Exception as exc:
                             LOG.warning("BC info failed: %s", type(exc).__name__)
                             continue
@@ -705,10 +863,33 @@ class Session:
         except Exception as exc:
             LOG.warning("BC engine unavailable: %s", type(exc).__name__)
             self.engine = None
+        self._partial_enabled = self._partial_thread_enabled()
+        if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("BC_TEXT", "1") != "0":
+            self._text_bc_preload_started = True
+            threading.Thread(target=self._preload_text_bc, daemon=True).start()
         self.analysis_thread = threading.Thread(target=self._analysis_loop, daemon=True)
         self.turn_thread = threading.Thread(target=self._turn_loop, daemon=True)
         self.analysis_thread.start()
         self.turn_thread.start()
+        if self._partial_enabled:
+            timeout_sec = env_float_guarded(
+                "BC_TEXT_PARTIAL_TIMEOUT_SEC", 2.0, min_value=0.0, exclusive_min=True
+            )
+            self._partial_thread = threading.Thread(
+                target=partial_stt_loop,
+                kwargs={
+                    "buffer": self._partial_buf,
+                    "stop_event": self._stop,
+                    "is_listening": lambda: self.active and self.get_state() == "listening",
+                    "transcribe_fn": lambda audio: transcribe_partial(
+                        audio, timeout_sec=timeout_sec
+                    ),
+                    "on_text": self._set_partial_text,
+                    "get_epoch": lambda: self._partial_epoch,
+                },
+                daemon=True,
+            )
+            self._partial_thread.start()
         evict_event = self._evict_event
         assert evict_event is not None
         evict_task = asyncio.create_task(evict_event.wait())
@@ -754,7 +935,7 @@ class Session:
             self.active = False
             self._gen += 1
         self.turn_q.put(None)
-        for thread in (self.analysis_thread, self.turn_thread):
+        for thread in (self.analysis_thread, self.turn_thread, self._partial_thread):
             if thread is not None and thread.is_alive():
                 await asyncio.to_thread(thread.join, 2.0)
         if self.engine is not None:

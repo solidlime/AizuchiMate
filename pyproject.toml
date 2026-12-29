@@ -11,6 +11,8 @@ dependencies = [
   "soundfile",
   "faster-whisper",
   "maai",
+  "onnxruntime",
+  "tokenizers",
   "pytest",
 ]
 

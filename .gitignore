@@ -14,3 +14,4 @@ vendor/Irodori-TTS-v4/
 vendor/maai_models/
 vendor/*.log
 data/
+vendor/modernbert_aizuchi/

@@ -568,3 +568,50 @@ def test_server_shutdown_closes_stt_worker(monkeypatch):
 def test_server_reexports():
     assert server.SttResult is stt.SttResult
     assert server.transcribe is stt.transcribe
+
+
+def test_transcribe_partial_does_not_start_worker(tmp_path, monkeypatch):
+    cmd, log = _make_worker(tmp_path, "echo")
+    _use_cmd(monkeypatch, cmd)
+    assert stt.transcribe_partial(np.full(200, 0.5, dtype=np.float32)) == ""
+    assert _starts(log) == 0
+    assert stt.transcribe(np.full(20, 0.1, dtype=np.float32)) == "n=20"
+    assert stt.transcribe_partial(np.full(64, 0.5, dtype=np.float32)) == "n=64"
+    assert _starts(log) == 1
+
+
+def test_transcribe_partial_busy_lock_returns_empty_without_restart(tmp_path, monkeypatch):
+    cmd, log = _make_worker(tmp_path, "echo")
+    _use_cmd(monkeypatch, cmd)
+    assert stt.transcribe(np.full(20, 0.1, dtype=np.float32)) == "n=20"
+    worker = stt._speech_stt_worker
+    assert worker is not None
+    assert worker._lock.acquire(blocking=False)
+    try:
+        assert stt.transcribe_partial(np.full(64, 0.5, dtype=np.float32)) == ""
+    finally:
+        worker._lock.release()
+    assert _starts(log) == 1
+    assert stt.transcribe_partial(np.full(32, 0.5, dtype=np.float32)) == "n=32"
+
+
+def test_transcribe_partial_timeout_has_no_side_effects(tmp_path, monkeypatch):
+    cmd, log = _make_worker(tmp_path, "timeout")
+    _use_cmd(monkeypatch, cmd)
+    stt.preload_stt()
+    assert _wait_for(lambda: _starts(log) == 1)
+    t0 = time.monotonic()
+    assert stt.transcribe_partial(np.full(64, 0.5, dtype=np.float32), timeout_sec=0.05) == ""
+    assert time.monotonic() - t0 < 2.0
+    assert _starts(log) == 1
+    assert stt._speech_stt_fail_count == 0
+    assert stt._speech_stt_open_until == 0.0
+    assert stt._speech_stt_worker is not None and stt._speech_stt_worker.proc is not None
+
+
+def test_transcribe_partial_disabled_for_faster_whisper_and_open_circuit(monkeypatch):
+    monkeypatch.setenv("STT_BACKEND", "faster-whisper")
+    assert stt.transcribe_partial(np.zeros(320, dtype=np.float32)) == ""
+    monkeypatch.setenv("STT_BACKEND", "speechcpp")
+    monkeypatch.setattr(stt, "_speech_stt_open_until", time.monotonic() + 60.0)
+    assert stt.transcribe_partial(np.zeros(320, dtype=np.float32)) == ""

@@ -855,3 +855,353 @@ def test_signals_not_emitted_when_not_listening(monkeypatch, tmp_path):
         time.sleep(0.15)
         msgs = _drain_until_idle(ws)
     assert not [m for m in msgs if m.get("type") == "signals"]
+
+
+class FakeTextBcModel:
+    def __init__(self, results):
+        self.results = list(results) if isinstance(results, list) else [results]
+        self.calls = []
+        self._idx = 0
+
+    def classify(self, text, prev=None):
+        self.calls.append((text, prev))
+        if len(self.results) == 1:
+            r = self.results[0]
+        else:
+            r = self.results[min(self._idx, len(self.results) - 1)]
+            self._idx += 1
+        return dict(r)
+
+
+def _set_session_partial(text, age=0.0, prev=None):
+    sess = server._current
+    assert sess is not None
+    with sess._state_lock:
+        sess._partial_text = text
+        sess._partial_ts = time.monotonic() - age
+        if prev is not None:
+            sess.history = [{"role": "assistant", "content": prev}]
+
+
+def test_text_bc_replaces_acoustic_code_with_empathy(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.9, "complete": 0.7512, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        assert server._current._partial_thread is None  # pytest guard
+        _set_session_partial("今日の予定を確認して", prev="明日の会議について話すね")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C6"
+        assert bc["text"] == server.BC_TEXTS["C6"]
+        assert bc["clip"] == "/clips/C6.wav"
+        assert bc["bc_source"] == "text"
+        assert bc["name"] == "empathy" and bc["role"] == "empathy"
+        assert bc["p_bc"] == pytest.approx(0.9)
+        assert bc["acoustic_code"] == "C7"
+        assert bc["acoustic_name"] == BC_INFO["short_name_ja"]
+        assert bc["acoustic_role"] == BC_INFO["pragmatic_role_ja"]
+        assert bc["acoustic_p_bc"] == pytest.approx(BC_INFO["p_bc"])
+        assert bc["text_class"] == "empathy"
+        assert bc["text_prob"] == pytest.approx(0.9)
+        assert bc["text_complete"] == pytest.approx(0.7512)
+        _drain_until_idle(ws)
+    assert model.calls == [("今日の予定を確認して", "明日の会議について話すね")]
+
+
+def test_text_bc_none_suppresses_without_consuming_cooldown(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {
+        1: [dict(BC_INFO, predicted_code="C7"), dict(BC_INFO, predicted_code="C7")]
+    }
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel(
+        [
+            {"class": "none", "prob": 0.9, "complete": 0.9, "scores": {}},
+            {"class": "empathy", "prob": 0.95, "complete": 0.8, "scores": {}},
+        ]
+    )
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("いや、そうじゃない")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C6"
+        assert bc["bc_source"] == "text"
+        msgs = _drain_until_idle(ws)
+    bcs = [m for m in msgs if m.get("type") == "bc"]
+    assert bcs == []
+    assert len(model.calls) == 2
+
+
+def test_text_bc_low_confidence_falls_back_to_acoustic(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.3, "complete": 0.2, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("今日の予定を確認して")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C7"
+        assert bc["bc_source"] == "acoustic"
+        assert bc["text_class"] == "empathy"
+        assert bc["text_prob"] == pytest.approx(0.3)
+        _drain_until_idle(ws)
+
+
+def test_text_bc_missing_partial_text_falls_back_to_acoustic(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.9, "complete": 0.9, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C7"
+        assert bc["bc_source"] == "acoustic"
+        assert "text_class" not in bc
+        _drain_until_idle(ws)
+    assert model.calls == []
+
+
+def test_text_bc_stale_partial_text_falls_back_to_acoustic(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    monkeypatch.setenv("BC_TEXT_MAX_AGE_SEC", "2.5")
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.9, "complete": 0.9, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("古い部分テキスト", age=10.0)
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C7"
+        assert bc["bc_source"] == "acoustic"
+        assert "text_class" not in bc
+        _drain_until_idle(ws)
+    assert model.calls == []
+
+
+def test_text_bc_classify_exception_falls_back_to_acoustic(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+
+    class BoomModel:
+        def classify(self, text, prev=None):
+            raise RuntimeError("boom")
+
+    monkeypatch.setenv("BC_TEXT", "1")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: BoomModel())
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("今日の予定を確認して")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C7"
+        assert bc["bc_source"] == "acoustic"
+        assert "text_class" not in bc
+        _drain_until_idle(ws)
+
+
+def test_session_clear_partial_resets_buffer_and_text(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        sess = server._current
+        sess._partial_buf.push(np.ones(160, dtype=np.float32))
+        epoch = sess._partial_epoch
+        sess._set_partial_text("テキスト", time.monotonic(), epoch)
+        assert sess._partial_text == "テキスト"
+        sess._set_partial_text("古い", time.monotonic(), epoch - 1)
+        assert sess._partial_text == "テキスト"
+        sess._clear_partial()
+        assert sess._partial_epoch == epoch + 1
+        assert sess._partial_buf.snapshot().size == 0
+        with sess._state_lock:
+            assert sess._partial_text is None
+            assert sess._partial_ts is None
+        sess._set_partial_text("遅延到着", time.monotonic(), epoch)
+        assert sess._partial_text is None
+        _drain_until_idle(ws)
+
+
+def test_text_bc_emit_skipped_when_replacement_clip_missing(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    (tmp_path / "C6.wav").unlink()
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.9, "complete": 0.9, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("今日の予定を確認して")
+        ws.send_bytes(_loud())
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "bc"]
+
+
+def test_text_bc_model_missing_falls_back_to_acoustic(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("今日の予定を確認して")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C7"
+        assert bc["bc_source"] == "acoustic"
+        assert "acoustic_code" not in bc
+        _drain_until_idle(ws)
+
+
+def test_text_bc_unknown_class_falls_back_to_acoustic(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel({"class": "mystery", "prob": 0.99, "complete": 0.9, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("今日の予定を確認して")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C7"
+        assert bc["bc_source"] == "acoustic"
+        _drain_until_idle(ws)
+
+
+def test_text_bc_suppress_keeps_existing_cooldown(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {
+        1: [dict(BC_INFO, predicted_code="C7"), dict(BC_INFO, predicted_code="C7")]
+    }
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel(
+        [
+            {"class": "empathy", "prob": 0.95, "complete": 0.8, "scores": {}},
+            {"class": "none", "prob": 0.95, "complete": 0.9, "scores": {}},
+        ]
+    )
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("今日の予定を確認して")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc" and bc["code"] == "C6"
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    assert [m for m in msgs if m.get("type") == "bc"] == []
+    assert len(model.calls) == 1
+
+
+def test_text_bc_last_assistant_prev_used(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.9, "complete": 0.8, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        sess = server._current
+        with sess._state_lock:
+            sess.history = [
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "前の発話1"},
+                {"role": "user", "content": "u2"},
+                {"role": "assistant", "content": "直前の発話2"},
+            ]
+        _set_session_partial("今の文字起こし")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc" and bc["code"] == "C6"
+        _drain_until_idle(ws)
+    assert model.calls == [("今の文字起こし", "直前の発話2")]
+
+
+def test_fresh_partial_text_none_when_not_listening(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        sess = server._current
+        sess._set_partial_text("テキスト", time.monotonic(), sess._partial_epoch)
+        assert sess._fresh_partial_text(time.monotonic()) == "テキスト"
+        with sess._state_lock:
+            sess.state = "speaking"
+        assert sess._fresh_partial_text(time.monotonic()) is None
+        _drain_until_idle(ws)
+
+
+def test_partial_epoch_race_discards_stale_transcription(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    sess = server.Session()
+    with sess._state_lock:
+        sess.state = "listening"
+        sess.active = True
+    sess._partial_buf.push(np.ones(8000, dtype=np.float32))
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_transcribe(audio):
+        entered.set()
+        release.wait(2.0)
+        return "古い部分テキスト"
+
+    stop = threading.Event()
+    t = threading.Thread(
+        target=server.partial_stt_loop,
+        kwargs={
+            "buffer": sess._partial_buf,
+            "stop_event": stop,
+            "is_listening": lambda: sess.active and sess.get_state() == "listening",
+            "transcribe_fn": fake_transcribe,
+            "on_text": sess._set_partial_text,
+            "get_epoch": lambda: sess._partial_epoch,
+            "interval": 0.001,
+        },
+        daemon=True,
+    )
+    t.start()
+    assert entered.wait(1.0)
+    sess._clear_partial()
+    release.set()
+    stop.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert sess._fresh_partial_text(time.monotonic()) is None
+    with sess._state_lock:
+        assert sess._partial_text is None
