@@ -156,7 +156,7 @@ class SpeechCppTts:
         binary = os.environ.get("SPEECH_CPP_BIN") or shutil.which("speech") or str(
             local / "Programs/speech.cpp/current/speech.exe"
         )
-        model = os.environ.get("SPEECH_CPP_MODEL") or "irodori-tts-mf"
+        model = os.environ.get("SPEECH_CPP_MODEL") or "irodori-tts-v5-mf:q8_0"
         device = os.environ.get("SPEECH_CPP_DEVICE") or "gpu"
         seed = os.environ.get("SPEECH_CPP_SEED") or "42"
         voice_name = os.environ.get("SPEECH_CPP_VOICE_NAME") or "herta"

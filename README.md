@@ -49,10 +49,10 @@ STT は既定で faster-whisper `large-v3` / CUDA / int8_float16。ロード失�
 
 ### speech.cpp ワーカー (既定 TTS)
 
-`speech` コマンド (v0.8.7, 実体は `%LOCALAPPDATA%\Programs\speech.cpp\current\speech.exe`) の worker プロトコル 3 で Irodori-TTS v4.1-Small-MF (`irodori-tts-mf`, F16, 48kHz 出力) を常駐起動する。参照音声 `%LOCALAPPDATA%\speech.cpp\models\herta.wav` (27s, 44.1kHz stereo) を `--add-voice herta=...` で登録し、応答・BC クリップ共通でヘルタ声にクローンする。既定起動コマンド:
+`speech` コマンド (v0.20.3, 実体は `%LOCALAPPDATA%\Programs\speech.cpp\current\speech.exe`) の worker で Irodori-TTS v5-Small-MF (`irodori-tts-v5-mf:q8_0`, Q8_0 1.65GB, 48kHz 出力) を常駐起動する。参照音声 `%LOCALAPPDATA%\speech.cpp\models\herta.wav` (27s, 44.1kHz stereo) を `--add-voice herta=...` で登録し、応答・BC クリップ共通でヘルタ声にクローンする (v5 は v4.1 と codec hash 同一なので既存 herta.wav がそのまま使える)。既定起動コマンド:
 
 ```
-speech worker irodori-tts-mf --add-voice herta=<herta.wav> --voice herta --device gpu --seed 42
+speech worker irodori-tts-v5-mf:q8_0 --add-voice herta=<herta.wav> --voice herta --device gpu --seed 42
 ```
 
 - プロトコル: 起動時に `{"type":"ready",...}`、リクエスト `{"type":"synthesize","id":..,"text":..}`、応答 `chunk` (base64 int16le mono 48kHz) ×N → `end`。`progress` は無視、`error` / `cancelled` / `fatal` / EOF は例外 (次回 synth で再起動)。
@@ -122,7 +122,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `MAAI_MIMI_THREADS` / `MAAI_NEMOTRON_THREADS` / `MAAI_ALLOW_SPINNING` / `MAAI_NEMOTRON_PRECISION` | 未設定 (maai 既定) | CPU 推論チューニング用 (任意) |
 | `TTS_BACKEND` | `speechcpp` | `speechcpp` (既定) / `irodori` (Python fallback) / `stub` |
 | `SPEECH_CPP_BIN` | `shutil.which("speech")` → `%LOCALAPPDATA%\Programs\speech.cpp\current\speech.exe` | speech.exe |
-| `SPEECH_CPP_MODEL` | `irodori-tts-mf` | speech.cpp モデル名 |
+| `SPEECH_CPP_MODEL` | `irodori-tts-v5-mf:q8_0` | speech.cpp モデル名 (`irodori-tts-mf` = v4.1 F16 も可) |
 | `SPEECH_CPP_DEVICE` | `gpu` | 実行デバイス |
 | `SPEECH_CPP_SEED` | `42` | seed |
 | `SPEECH_CPP_VOICE_NAME` | `herta` | ボイス名 |
@@ -284,7 +284,7 @@ Irodori ワーカー単体確認:
 
 - UI はヘッドレス Chromium の擬似マイクで 2 回連続検証済み (`logs/browser_check.py`: BC 1 回以上、fallback でない日本語応答、speaking→listening、console error なし。ScriptProcessor の deprecation warning のみ)。実機マイク・スピーカーでの確認は未実施。
 - Barge-in はサーバ側は RMS ベースの簡易判定。サーバ側 AEC (再生信号参照の NLMS) とデッドタイムを追加したが、実機マイク・スピーカーでの検証は未実施。
-- 既定 TTS は speech.cpp (Irodori-TTS v4.1-Small-MF, ヘルタ声クローン)。旧 Irodori Python (v4-Small, bf16, watermark なし) は `TTS_BACKEND=irodori` fallback として残存。
+- 既定 TTS は speech.cpp (Irodori-TTS v5-Small-MF q8_0, ヘルタ声クローン)。v5-mf q8_0 は v4.1-mf f16 より軽く速い (1.65GB vs 1.92GB、合成 0.26s vs 0.39s)。旧 Irodori Python (v4-Small, bf16, watermark なし) は `TTS_BACKEND=irodori` fallback として残存。
 - 初回ターンは Whisper のモデルロードで十数秒かかる (2 回目以降は warm 値)。speech.cpp ワーカー初回は起動+ロード込みで約 1.7 秒。
 - MaAI medium は medium+ より BC 判定がやや変わる (レイテンシ優先の既定)。
 - `jpn_inoue_16k.wav` 不在のため smoke 入力は生成音声で代替。
