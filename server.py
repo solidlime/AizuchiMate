@@ -213,19 +213,256 @@ _tts = None
 _tts_lock = threading.Lock()
 
 
-def synthesize_speech(text: str) -> Path:
+_shutting_down = threading.Event()
+
+
+def _get_tts_instance():
     global _tts
+    if _shutting_down.is_set():
+        raise RuntimeError("shutting down")
     tts = _tts
     if tts is None:
         with _tts_lock:
+            if _shutting_down.is_set():
+                raise RuntimeError("shutting down")
             if _tts is None:
                 _tts = get_tts()
             tts = _tts
-    return tts.synth(text)
+    return tts
+
+
+def synthesize_speech(text: str) -> Path:
+    return _get_tts_instance().synth(text)
 
 
 def create_bc_engine():
     return MaaiBcEngine(timing_threshold=float(os.environ.get("BC_TIMING_THRESHOLD", "0.5")))
+
+
+_ORIGINAL_CREATE_BC_ENGINE = create_bc_engine
+_shared_bc_engine = None
+_shared_bc_engine_fresh = False
+_shared_bc_owner = None
+_shared_bc_engine_lock = threading.Lock()
+_shared_bc_engine_cond = threading.Condition(_shared_bc_engine_lock)
+_shared_bc_loading = False
+_preload_started = False
+_preload_lock = threading.Lock()
+_preload_thread: threading.Thread | None = None
+
+
+def _close_quietly(obj) -> None:
+    if obj is None:
+        return
+    try:
+        obj.close()
+    except Exception:
+        pass
+
+
+def _detach_shared_bc_engine(engine) -> bool:
+    global _shared_bc_engine, _shared_bc_engine_fresh, _shared_bc_owner
+    with _shared_bc_engine_cond:
+        if _shared_bc_engine is engine:
+            _shared_bc_engine = None
+            _shared_bc_engine_fresh = False
+            _shared_bc_owner = None
+            _shared_bc_engine_cond.notify_all()
+            return True
+    return False
+
+
+def _retire_bc_engine(engine, thread) -> None:
+    """Close a detached engine only after its old analysis thread exits."""
+    if engine is None:
+        return
+    if thread is not None and thread.is_alive():
+        def retire() -> None:
+            try:
+                thread.join()
+            except Exception:
+                pass
+            _close_quietly(engine)
+
+        threading.Thread(target=retire, daemon=True).start()
+    else:
+        _close_quietly(engine)
+
+
+def _release_bc_engine(engine, healthy: bool, owner) -> None:
+    """Keep the shared engine for reuse only if its owner and session ended healthy."""
+    global _shared_bc_engine, _shared_bc_engine_fresh, _shared_bc_owner
+    if engine is None:
+        return
+    thread = None
+    with _shared_bc_engine_cond:
+        if _shared_bc_engine is not engine or _shared_bc_owner is not owner:
+            return
+        if healthy:
+            _shared_bc_owner = None
+            _shared_bc_engine_cond.notify_all()
+            return
+        _shared_bc_engine = None
+        _shared_bc_engine_fresh = False
+        _shared_bc_owner = None
+        thread = getattr(owner, "analysis_thread", None)
+        _shared_bc_engine_cond.notify_all()
+    _retire_bc_engine(engine, thread)
+
+
+def _wait_or_load_shared_bc_engine(claim_owner=None):
+    """Single-flight load: one creator; waiters get the installed engine."""
+    global _shared_bc_engine, _shared_bc_engine_fresh, _shared_bc_owner, _shared_bc_loading
+    if _shutting_down.is_set():
+        raise RuntimeError("shutting down")
+    with _shared_bc_engine_cond:
+        while True:
+            if _shutting_down.is_set():
+                raise RuntimeError("shutting down")
+            if _shared_bc_engine is not None:
+                return _shared_bc_engine, False
+            if _shared_bc_loading:
+                _shared_bc_engine_cond.wait()
+                continue
+            _shared_bc_loading = True
+            break
+    try:
+        engine = create_bc_engine()
+    except BaseException:
+        with _shared_bc_engine_cond:
+            _shared_bc_loading = False
+            _shared_bc_engine_cond.notify_all()
+        raise
+    loser = None
+    result = None
+    claimed = False
+    with _shared_bc_engine_cond:
+        _shared_bc_loading = False
+        if _shutting_down.is_set():
+            loser = engine
+        elif _shared_bc_engine is not None:
+            loser, result = engine, _shared_bc_engine
+        else:
+            _shared_bc_engine = engine
+            if claim_owner is not None:
+                _shared_bc_owner = claim_owner
+                _shared_bc_engine_fresh = False
+                result, claimed = engine, True
+            else:
+                _shared_bc_owner = None
+                _shared_bc_engine_fresh = True
+                result = engine
+        _shared_bc_engine_cond.notify_all()
+    _close_quietly(loser)
+    if result is None:
+        raise RuntimeError("shutting down")
+    return result, claimed
+
+
+def _ensure_shared_bc_engine():
+    engine, _ = _wait_or_load_shared_bc_engine(None)
+    return engine
+
+
+def _acquire_bc_engine(owner=None):
+    global _shared_bc_engine, _shared_bc_engine_fresh, _shared_bc_owner
+    if _shutting_down.is_set():
+        raise RuntimeError("shutting down")
+    if create_bc_engine is not _ORIGINAL_CREATE_BC_ENGINE:
+        return create_bc_engine(), True
+    retire_engine = None
+    retire_thread = None
+    broken = None
+    shutdown_abort = False
+    while True:
+        with _shared_bc_engine_cond:
+            if _shutting_down.is_set():
+                raise RuntimeError("shutting down")
+            engine = _shared_bc_engine
+            if engine is not None:
+                stale_owner = _shared_bc_owner
+                if stale_owner is not None and stale_owner is not owner:
+                    _shared_bc_engine = None
+                    _shared_bc_engine_fresh = False
+                    _shared_bc_owner = None
+                    retire_engine = engine
+                    retire_thread = getattr(stale_owner, "analysis_thread", None)
+                    _shared_bc_engine_cond.notify_all()
+                elif _shared_bc_engine_fresh:
+                    if _shutting_down.is_set():
+                        raise RuntimeError("shutting down")
+                    _shared_bc_engine_fresh = False
+                    _shared_bc_owner = owner
+                    return engine, False
+                else:
+                    if _shutting_down.is_set():
+                        raise RuntimeError("shutting down")
+                    try:
+                        engine.reset()
+                    except Exception:
+                        _shared_bc_engine = None
+                        _shared_bc_engine_fresh = False
+                        _shared_bc_owner = None
+                        broken = engine
+                    else:
+                        if _shutting_down.is_set():
+                            _shared_bc_engine = None
+                            _shared_bc_engine_fresh = False
+                            _shared_bc_owner = None
+                            broken = engine
+                            shutdown_abort = True
+                        else:
+                            _shared_bc_owner = owner
+                            return engine, False
+            need_load = engine is None and retire_engine is None and broken is None
+        if retire_engine is not None:
+            _retire_bc_engine(retire_engine, retire_thread)
+            retire_engine = retire_thread = None
+            continue
+        if broken is not None:
+            _close_quietly(broken)
+            broken = None
+            if shutdown_abort:
+                raise RuntimeError("shutting down")
+            continue
+        if need_load:
+            loaded, claimed = _wait_or_load_shared_bc_engine(owner)
+            if claimed:
+                return loaded, False
+
+
+def preload_workers() -> None:
+    """Preload shared BC engine then TTS worker; idempotent, never raises."""
+    global _preload_started
+    with _preload_lock:
+        if _preload_started:
+            return
+        _preload_started = True
+    if _shutting_down.is_set():
+        return
+    if os.environ.get("AIZUCHI_MAAI_PRELOAD", "1") != "0":
+        try:
+            engine = _ensure_shared_bc_engine()
+            if _shutting_down.is_set():
+                if _detach_shared_bc_engine(engine):
+                    _close_quietly(engine)
+                return
+        except Exception as exc:
+            if not _shutting_down.is_set():
+                LOG.warning("BC preload failed: %s: %s", type(exc).__name__, exc)
+    if _shutting_down.is_set():
+        return
+    if os.environ.get("AIZUCHI_TTS_PRELOAD", "1") != "0":
+        try:
+            tts = _get_tts_instance()
+            if _shutting_down.is_set():
+                return
+            tts.warmup()
+            if _shutting_down.is_set():
+                _close_quietly(tts)
+        except Exception as exc:
+            if not _shutting_down.is_set():
+                LOG.warning("TTS preload failed: %s: %s", type(exc).__name__, exc)
 
 
 def create_text_bc_model():
@@ -276,6 +513,9 @@ class Session:
         self.out_q: asyncio.Queue = asyncio.Queue()
         self.history: list[dict] = []
         self.engine = None
+        self._owns_engine = True
+        self._closed = False
+        self._close_lock: asyncio.Lock | None = None
         self.analysis_thread: threading.Thread | None = None
         self.turn_thread: threading.Thread | None = None
         self._partial_thread: threading.Thread | None = None
@@ -859,104 +1099,149 @@ class Session:
     async def run(self, ws: WebSocket) -> None:
         self.ws = ws
         self.loop = asyncio.get_running_loop()
-        self._evict_event = asyncio.Event()
-        if self._stop.is_set():
-            self._evict_event.set()
-        self.sender_task = asyncio.create_task(self._sender_loop())
+        evict_task = None
         try:
-            self.engine = await asyncio.to_thread(create_bc_engine)
-        except Exception as exc:
-            LOG.warning("BC engine unavailable: %s", type(exc).__name__)
-            self.engine = None
-        self._partial_enabled = self._partial_thread_enabled()
-        if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("BC_TEXT", "1") != "0":
-            self._text_bc_preload_started = True
-            threading.Thread(target=self._preload_text_bc, daemon=True).start()
-        self.analysis_thread = threading.Thread(target=self._analysis_loop, daemon=True)
-        self.turn_thread = threading.Thread(target=self._turn_loop, daemon=True)
-        self.analysis_thread.start()
-        self.turn_thread.start()
-        if self._partial_enabled:
-            timeout_sec = env_float_guarded(
-                "BC_TEXT_PARTIAL_TIMEOUT_SEC", 2.0, min_value=0.0, exclusive_min=True
-            )
-            self._partial_thread = threading.Thread(
-                target=partial_stt_loop,
-                kwargs={
-                    "buffer": self._partial_buf,
-                    "stop_event": self._stop,
-                    "is_listening": lambda: self.active and self.get_state() == "listening",
-                    "transcribe_fn": lambda audio: transcribe_partial(
-                        audio, timeout_sec=timeout_sec
-                    ),
-                    "on_text": self._set_partial_text,
-                    "get_epoch": lambda: self._partial_epoch,
-                },
-                daemon=True,
-            )
-            self._partial_thread.start()
-        evict_event = self._evict_event
-        assert evict_event is not None
-        evict_task = asyncio.create_task(evict_event.wait())
-        try:
-            while True:
-                recv_task = asyncio.create_task(ws.receive())
-                done, _ = await asyncio.wait(
-                    {recv_task, evict_task}, return_when=asyncio.FIRST_COMPLETED
-                )
-                if evict_task in done:
-                    recv_task.cancel()
-                    try:
-                        await recv_task
-                    except BaseException:
-                        pass
-                    break
-                msg = recv_task.result()
-                if msg["type"] == "websocket.disconnect":
-                    break
-                if msg.get("bytes") is not None:
-                    with self._state_lock:
-                        active = self.active
-                    if active:
-                        frame = pcm16_to_float32(msg["bytes"])
-                        if frame.size:
-                            self.mic_q.put((time.monotonic(), frame))
-                elif msg.get("text") is not None:
-                    self._handle_json(msg["text"])
-        except WebSocketDisconnect:
-            pass
-        finally:
-            if not evict_task.done():
-                evict_task.cancel()
+            self._evict_event = asyncio.Event()
+            if self._stop.is_set():
+                self._evict_event.set()
+            self.sender_task = asyncio.create_task(self._sender_loop())
             try:
-                await evict_task
-            except BaseException:
+                self.engine, self._owns_engine = await asyncio.to_thread(_acquire_bc_engine, self)
+            except Exception as exc:
+                if isinstance(exc, RuntimeError) and "shutting down" in str(exc):
+                    LOG.warning("BC engine unavailable: %s", type(exc).__name__)
+                    try:
+                        await ws.close(code=1011)
+                    except Exception:
+                        pass
+                    return
+                LOG.warning("BC engine unavailable: %s", type(exc).__name__)
+                self.engine = None
+            self._partial_enabled = self._partial_thread_enabled()
+            if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("BC_TEXT", "1") != "0":
+                self._text_bc_preload_started = True
+                threading.Thread(target=self._preload_text_bc, daemon=True).start()
+            self.analysis_thread = threading.Thread(target=self._analysis_loop, daemon=True)
+            self.turn_thread = threading.Thread(target=self._turn_loop, daemon=True)
+            self.analysis_thread.start()
+            self.turn_thread.start()
+            if self._partial_enabled:
+                timeout_sec = env_float_guarded(
+                    "BC_TEXT_PARTIAL_TIMEOUT_SEC", 2.0, min_value=0.0, exclusive_min=True
+                )
+                self._partial_thread = threading.Thread(
+                    target=partial_stt_loop,
+                    kwargs={
+                        "buffer": self._partial_buf,
+                        "stop_event": self._stop,
+                        "is_listening": lambda: self.active and self.get_state() == "listening",
+                        "transcribe_fn": lambda audio: transcribe_partial(
+                            audio, timeout_sec=timeout_sec
+                        ),
+                        "on_text": self._set_partial_text,
+                        "get_epoch": lambda: self._partial_epoch,
+                    },
+                    daemon=True,
+                )
+                self._partial_thread.start()
+            evict_event = self._evict_event
+            assert evict_event is not None
+            evict_task = asyncio.create_task(evict_event.wait())
+            try:
+                while True:
+                    recv_task = asyncio.create_task(ws.receive())
+                    done, _ = await asyncio.wait(
+                        {recv_task, evict_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if evict_task in done:
+                        recv_task.cancel()
+                        try:
+                            await recv_task
+                        except BaseException:
+                            pass
+                        break
+                    msg = recv_task.result()
+                    if msg["type"] == "websocket.disconnect":
+                        break
+                    if msg.get("bytes") is not None:
+                        with self._state_lock:
+                            active = self.active
+                        if active:
+                            frame = pcm16_to_float32(msg["bytes"])
+                            if frame.size:
+                                self.mic_q.put((time.monotonic(), frame))
+                    elif msg.get("text") is not None:
+                        self._handle_json(msg["text"])
+            except WebSocketDisconnect:
                 pass
+        finally:
+            if evict_task is not None:
+                if not evict_task.done():
+                    evict_task.cancel()
+                try:
+                    await evict_task
+                except BaseException:
+                    pass
             await self.close()
 
     async def close(self) -> None:
-        self._stop.set()
-        with self._state_lock:
-            self.active = False
-            self._gen += 1
-        self.turn_q.put(None)
-        for thread in (self.analysis_thread, self.turn_thread, self._partial_thread):
-            if thread is not None and thread.is_alive():
-                await asyncio.to_thread(thread.join, 2.0)
-        if self.engine is not None:
+        if self._close_lock is None:
+            self._close_lock = asyncio.Lock()
+        async with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._stop.set()
+            with self._state_lock:
+                self.active = False
+                self._gen += 1
+            self.turn_q.put(None)
+            threads = (self.analysis_thread, self.turn_thread, self._partial_thread)
+            cancelled = False
             try:
-                await asyncio.to_thread(self.engine.close)
-            except Exception:
-                pass
-        try:
-            self.out_q.put_nowait(None)
-        except Exception:
-            pass
-        if self.sender_task is not None:
-            try:
-                await asyncio.wait_for(self.sender_task, timeout=1.0)
-            except Exception:
-                self.sender_task.cancel()
+                for thread in threads:
+                    if thread is not None and thread.is_alive():
+                        await asyncio.to_thread(thread.join, 2.0)
+            except asyncio.CancelledError:
+                cancelled = True
+                for thread in threads:
+                    if thread is not None and thread.is_alive():
+                        try:
+                            thread.join(timeout=2.0)
+                        except Exception:
+                            pass
+            finally:
+                if self.engine is not None:
+                    engine, self.engine = self.engine, None
+                    if self._owns_engine:
+                        if cancelled:
+                            _close_quietly(engine)
+                        else:
+                            try:
+                                await asyncio.to_thread(engine.close)
+                            except asyncio.CancelledError:
+                                cancelled = True
+                                _close_quietly(engine)
+                            except Exception:
+                                pass
+                    else:
+                        healthy = self.analysis_thread is None or not self.analysis_thread.is_alive()
+                        _release_bc_engine(engine, healthy, self)
+                try:
+                    self.out_q.put_nowait(None)
+                except Exception:
+                    pass
+            if cancelled:
+                if self.sender_task is not None:
+                    self.sender_task.cancel()
+                return
+            if self.sender_task is not None:
+                try:
+                    await asyncio.wait_for(self.sender_task, timeout=1.0)
+                except asyncio.CancelledError:
+                    self.sender_task.cancel()
+                except Exception:
+                    self.sender_task.cancel()
 
 
 _LOCAL_ORIGIN_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -1011,10 +1296,14 @@ async def ws_endpoint(ws: WebSocket):
     try:
         await session.run(ws)
     finally:
-        session.done.set()
-        with _session_lock:
-            if _current is session:
-                _current = None
+        try:
+            if not session._closed:
+                await session.close()
+        finally:
+            session.done.set()
+            with _session_lock:
+                if _current is session:
+                    _current = None
 
 
 @app.on_event("startup")
@@ -1029,16 +1318,50 @@ def _preload_stt() -> None:
         LOG.warning("STT preload failed: %s: %s", type(exc).__name__, exc)
 
 
+@app.on_event("startup")
+def _preload_models() -> None:
+    # Load the shared BC engine and TTS worker in the background so uvicorn
+    # listens immediately and the first session skips the cold loads.
+    global _preload_thread
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    thread = threading.Thread(target=preload_workers, daemon=True)
+    _preload_thread = thread
+    thread.start()
+
+
+def _signal_tts_closing(tts) -> None:
+    if tts is None:
+        return
+    closing = getattr(tts, "_closing", None)
+    if closing is not None:
+        try:
+            closing.set()
+        except Exception:
+            pass
+
+
 @app.on_event("shutdown")
 def _shutdown_workers() -> None:
     # Else the speech workers outlive uvicorn when it is stopped.
-    global _tts
-    tts, _tts = _tts, None
-    if tts is not None:
-        try:
-            tts.close()
-        except Exception:
-            pass
+    global _tts, _shared_bc_engine, _shared_bc_engine_fresh, _shared_bc_owner, _preload_thread
+    _shutting_down.set()
+    with _shared_bc_engine_cond:
+        _shared_bc_engine_cond.notify_all()
+    with _tts_lock:
+        tts, _tts = _tts, None
+    _signal_tts_closing(tts)
+    thread = _preload_thread
+    if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+        thread.join(timeout=2.0)
+    _preload_thread = None
+    _close_quietly(tts)
+    with _shared_bc_engine_cond:
+        engine, _shared_bc_engine = _shared_bc_engine, None
+        _shared_bc_engine_fresh = False
+        _shared_bc_owner = None
+        _shared_bc_engine_cond.notify_all()
+    _close_quietly(engine)
     try:
         close_stt()
     except Exception:

@@ -186,6 +186,10 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `SPEECH_STT_STARTUP_FAIL_THRESHOLD` | `2` | 起動失敗が続いたら speechcpp を一時スキップする回数 |
 | `SPEECH_STT_STARTUP_COOLDOWN_SEC` | `30` | speechcpp 起動失敗後に faster-whisper 直行する秒数 |
 | `AIZUCHI_STT_PRELOAD` | `1` | `0` でサーバ startup 時の STT ワーカー preload を無効化 |
+| `AIZUCHI_MAAI_PRELOAD` | `1` | `0` でサーバ startup 時の共有 MaAI BC エンジン preload を無効化 |
+| `AIZUCHI_TTS_PRELOAD` | `1` | `0` でサーバ startup 時の TTS ワーカー preload を無効化 |
+
+サーバ startup 時は STT に加え、共有 MaAI BC エンジンと TTS ワーカーがバックグラウンドで先読みされる (uvicorn は即座に listen し、初回セッションのロード待ちを避ける)。BC エンジンはプロセス全体で 1 個をセッション間で `reset()` して使い回す。
 
 API キーは `auth.json` から実行時に読み、コード・ログ・README には書かない。
 

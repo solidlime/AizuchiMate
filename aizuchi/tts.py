@@ -41,6 +41,9 @@ class StubTts:
         sf.write(str(path), wav, sr)
         return path
 
+    def warmup(self) -> None:
+        pass
+
     def close(self) -> None:
         pass
 
@@ -56,6 +59,7 @@ class IrodoriTts:
         self.proc: subprocess.Popen | None = None
         self._lines: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
+        self._closing = threading.Event()
 
     def _reader(self, proc: subprocess.Popen, lines: queue.Queue) -> None:
         try:
@@ -65,13 +69,15 @@ class IrodoriTts:
             lines.put(None)
 
     def _start(self) -> None:
+        if self._closing.is_set():
+            raise RuntimeError("TTS worker closing")
         if self.proc is not None and self.proc.poll() is None:
             return
         if not self.python.exists():
             raise RuntimeError(f"TTS worker python not found: {self.python}")
         lines = queue.Queue()
         self._lines = lines
-        self.proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [str(self.python), "-u", str(self.script)],
             cwd=str(ROOT),
             stdin=subprocess.PIPE,
@@ -81,7 +87,24 @@ class IrodoriTts:
             encoding="utf-8",
             bufsize=1,
         )
-        threading.Thread(target=self._reader, args=(self.proc, lines), daemon=True).start()
+        self.proc = proc
+        if self._closing.is_set():
+            self.proc = None
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            raise RuntimeError("TTS worker closing")
+        threading.Thread(target=self._reader, args=(proc, lines), daemon=True).start()
+
+    def warmup(self) -> None:
+        with self._lock:
+            self._start()
 
     def synth(self, text: str) -> Path:
         with self._lock:
@@ -128,13 +151,16 @@ class IrodoriTts:
                 return path
 
     def close(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
+        self._closing.set()
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.poll() is None:
             try:
-                self.proc.terminate()
-                self.proc.wait(timeout=5)
+                proc.terminate()
+                proc.wait(timeout=5)
             except Exception:
                 try:
-                    self.proc.kill()
+                    proc.kill()
                 except Exception:
                     pass
 
@@ -149,6 +175,7 @@ class SpeechCppTts:
         self.proc: subprocess.Popen | None = None
         self._lines: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
+        self._closing = threading.Event()
 
     @staticmethod
     def _default_cmd() -> list[str]:
@@ -183,11 +210,13 @@ class SpeechCppTts:
             lines.put(None)
 
     def _start(self) -> None:
+        if self._closing.is_set():
+            raise RuntimeError("TTS worker closing")
         if self.proc is not None and self.proc.poll() is None:
             return
         lines = queue.Queue()
         self._lines = lines
-        self.proc = subprocess.Popen(
+        proc = subprocess.Popen(
             self._cmd,
             cwd=str(ROOT),
             stdin=subprocess.PIPE,
@@ -197,11 +226,25 @@ class SpeechCppTts:
             encoding="utf-8",
             bufsize=1,
         )
-        threading.Thread(target=self._reader, args=(self.proc, lines), daemon=True).start()
+        self.proc = proc
+        if self._closing.is_set():
+            self._reset_proc()
+            raise RuntimeError("TTS worker closing")
+        threading.Thread(target=self._reader, args=(proc, lines), daemon=True).start()
         deadline = time.monotonic() + float(os.environ.get("TTS_TIMEOUT_SEC", "600"))
         try:
+            if self._closing.is_set():
+                raise RuntimeError("TTS worker closing")
             while True:
-                line = self._get_line(deadline)
+                if self._closing.is_set():
+                    raise RuntimeError("TTS worker closing")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("TTS worker timeout")
+                try:
+                    line = self._lines.get(timeout=min(remaining, 0.1))
+                except queue.Empty:
+                    continue
                 if line is None:
                     raise RuntimeError("TTS worker exited")
                 obj = self._parse(line)
@@ -251,6 +294,10 @@ class SpeechCppTts:
         sf.write(str(path), data, SpeechCppTts.SAMPLE_RATE, subtype="PCM_16")
         return path
 
+    def warmup(self) -> None:
+        with self._lock:
+            self._start()
+
     @staticmethod
     def _parse(line: str):
         line = line.strip()
@@ -299,6 +346,7 @@ class SpeechCppTts:
                 raise
 
     def close(self) -> None:
+        self._closing.set()
         # Terminate without the lock: a synth blocked on a silent worker holds it,
         # and closing its stdout is what unblocks that synth.
         proc = self.proc
@@ -312,6 +360,20 @@ class SpeechCppTts:
                 self._reset_proc()
             finally:
                 self._lock.release()
+        else:
+            proc = self.proc or proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
 
 def get_tts(backend: str | None = None):

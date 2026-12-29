@@ -27,6 +27,14 @@ class FakeBcEngine:
         self.infos_by_feed = {}
         self.every: int | None = None
         self._count = 0
+        self.resets = 0
+        self.closed = False
+
+    def reset(self):
+        self.resets += 1
+        self.feeds.clear()
+        self._infos.clear()
+        self._count = 0
 
     def feed(self, samples):
         self._count += 1
@@ -42,7 +50,7 @@ class FakeBcEngine:
         return out
 
     def close(self):
-        pass
+        self.closed = True
 
 
 def _setup(monkeypatch, tmp_path, engine=None):
@@ -936,7 +944,9 @@ def test_text_bc_replaces_acoustic_code_with_empathy(monkeypatch, tmp_path):
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         _start(ws)
-        assert server._current._partial_thread is None  # pytest guard
+        sess = server._current
+        assert sess is not None
+        assert sess._partial_thread is None  # pytest guard
         _set_session_partial("今日の予定を確認して", prev="明日の会議について話すね")
         ws.send_bytes(_loud())
         bc = ws.receive_json()
@@ -1075,6 +1085,7 @@ def test_session_clear_partial_resets_buffer_and_text(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         sess = server._current
+        assert sess is not None
         sess._partial_buf.push(np.ones(160, dtype=np.float32))
         epoch = sess._partial_epoch
         sess._set_partial_text("テキスト", time.monotonic(), epoch)
@@ -1181,6 +1192,7 @@ def test_text_bc_last_assistant_prev_used(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         sess = server._current
+        assert sess is not None
         with sess._state_lock:
             sess.history = [
                 {"role": "user", "content": "u1"},
@@ -1202,6 +1214,7 @@ def test_fresh_partial_text_none_when_not_listening(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         sess = server._current
+        assert sess is not None
         sess._set_partial_text("テキスト", time.monotonic(), sess._partial_epoch)
         assert sess._fresh_partial_text(time.monotonic()) == "テキスト"
         with sess._state_lock:
@@ -1249,3 +1262,559 @@ def test_partial_epoch_race_discards_stale_transcription(monkeypatch, tmp_path):
     assert sess._fresh_partial_text(time.monotonic()) is None
     with sess._state_lock:
         assert sess._partial_text is None
+
+
+def test_production_engine_shared_across_sessions_without_close(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    created = []
+
+    def make_engine():
+        created.append(1)
+        return engine
+
+    monkeypatch.setattr(server, "create_bc_engine", make_engine)
+    monkeypatch.setattr(server, "_ORIGINAL_CREATE_BC_ENGINE", make_engine)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws1:
+        _start(ws1)
+    assert engine.resets == 0
+    with client.websocket_connect("/ws") as ws2:
+        _start(ws2)
+    assert len(created) == 1
+    assert engine.resets == 1
+    assert engine.closed is False
+
+
+def test_preload_workers_idempotent_bc_then_tts(monkeypatch):
+    calls = []
+
+    class FakeEngine:
+        pass
+
+    class FakeTts:
+        def warmup(self):
+            calls.append("tts")
+
+    monkeypatch.setattr(server, "_preload_started", False)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    monkeypatch.delenv("AIZUCHI_MAAI_PRELOAD", raising=False)
+    monkeypatch.delenv("AIZUCHI_TTS_PRELOAD", raising=False)
+    monkeypatch.setattr(server, "create_bc_engine", lambda: (calls.append("bc"), FakeEngine())[1])
+    monkeypatch.setattr(server, "get_tts", lambda backend=None: FakeTts())
+    monkeypatch.setattr(server, "_tts", None)
+    server.preload_workers()
+    server.preload_workers()
+    assert calls == ["bc", "tts"]
+    assert server._shared_bc_engine is not None
+    assert server._shared_bc_engine_fresh is True
+    assert server._shared_bc_owner is None
+    assert server._shared_bc_loading is False
+
+
+def test_preload_workers_swallows_errors(monkeypatch):
+    monkeypatch.setattr(server, "_preload_started", False)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    monkeypatch.setattr(server, "_tts", None)
+    monkeypatch.delenv("AIZUCHI_MAAI_PRELOAD", raising=False)
+    monkeypatch.delenv("AIZUCHI_TTS_PRELOAD", raising=False)
+
+    def bc_boom():
+        raise RuntimeError("bc boom")
+
+    def tts_boom(backend=None):
+        raise RuntimeError("tts boom")
+
+    monkeypatch.setattr(server, "create_bc_engine", bc_boom)
+    monkeypatch.setattr(server, "get_tts", tts_boom)
+    server.preload_workers()
+    assert server._shared_bc_engine is None
+    assert server._shared_bc_loading is False
+    assert server._tts is None
+
+
+def test_preload_models_hook_skips_under_pytest(monkeypatch):
+    calls = []
+    monkeypatch.setattr(server, "preload_workers", lambda: calls.append(1))
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_server_bc.py::test_x")
+    server._preload_models()
+    assert calls == []
+
+
+def test_reset_failure_falls_back_to_fresh_engine(monkeypatch):
+    engine1, engine2 = FakeBcEngine(), FakeBcEngine()
+    engines = iter([engine1, engine2])
+
+    def make_engine():
+        return next(engines)
+
+    monkeypatch.setattr(server, "create_bc_engine", make_engine)
+    monkeypatch.setattr(server, "_ORIGINAL_CREATE_BC_ENGINE", make_engine)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    owner1, owner2 = object(), object()
+    eng, owns = server._acquire_bc_engine(owner1)
+    assert eng is engine1 and owns is False
+    assert server._shared_bc_owner is owner1
+    server._release_bc_engine(engine1, True, owner1)
+    assert server._shared_bc_owner is None
+
+    def fail_reset():
+        raise RuntimeError("reset failed")
+
+    engine1.reset = fail_reset
+    eng2, owns2 = server._acquire_bc_engine(owner2)
+    assert eng2 is engine2 and owns2 is False
+    assert engine1.closed is True
+    assert server._shared_bc_engine is engine2
+    assert server._shared_bc_owner is owner2
+
+
+def test_unhealthy_session_detaches_shared_engine(monkeypatch):
+    engine1, engine2 = FakeBcEngine(), FakeBcEngine()
+
+    class AliveThread:
+        def __init__(self):
+            self.release = threading.Event()
+            self.dead = False
+
+        def join(self, timeout=None):
+            if timeout is not None:
+                return
+            self.release.wait(1.0)
+            self.dead = True
+
+        def is_alive(self):
+            return not self.dead
+
+    monkeypatch.setattr(server, "create_bc_engine", lambda: engine2)
+    monkeypatch.setattr(server, "_ORIGINAL_CREATE_BC_ENGINE", server.create_bc_engine)
+    monkeypatch.setattr(server, "_shared_bc_engine", engine1)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    sess = server.Session()
+    monkeypatch.setattr(server, "_shared_bc_owner", sess)
+    setattr(sess, "engine", engine1)
+    sess._owns_engine = False
+    alive = AliveThread()
+    setattr(sess, "analysis_thread", alive)
+    asyncio.run(sess.close())
+    assert server._shared_bc_engine is None
+    assert server._shared_bc_owner is None
+    assert engine1.closed is False
+    assert engine1.resets == 0
+    alive.release.set()
+    deadline = time.monotonic() + 2.0
+    while not engine1.closed and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert engine1.closed is True
+    eng, owns = server._acquire_bc_engine(object())
+    assert eng is engine2 and owns is False
+    assert server._shared_bc_engine is engine2
+
+
+def test_preload_workers_skips_when_shutting_down(monkeypatch):
+    calls = []
+    ev = threading.Event()
+    ev.set()
+    monkeypatch.setattr(server, "_shutting_down", ev)
+    monkeypatch.setattr(server, "_preload_started", False)
+    monkeypatch.setattr(server, "create_bc_engine", lambda: calls.append("bc"))
+    monkeypatch.setattr(server, "get_tts", lambda backend=None: calls.append("tts"))
+    server.preload_workers()
+    assert calls == []
+
+
+def test_preload_discards_engine_if_shutdown_during_load(monkeypatch):
+    ev = threading.Event()
+    calls = []
+    engine = FakeBcEngine()
+
+    def slow_create():
+        ev.set()
+        return engine
+
+    monkeypatch.setattr(server, "_shutting_down", ev)
+    monkeypatch.setattr(server, "_preload_started", False)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "create_bc_engine", slow_create)
+    monkeypatch.setattr(server, "get_tts", lambda backend=None: calls.append("tts"))
+    server.preload_workers()
+    assert engine.closed is True
+    assert server._shared_bc_engine is None
+    assert calls == []
+
+
+def test_shutdown_not_blocked_by_slow_engine_load(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    engine = FakeBcEngine()
+
+    def slow_create():
+        started.set()
+        release.wait(2.0)
+        return engine
+
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_preload_thread", None)
+    monkeypatch.setattr(server, "_tts", None)
+    monkeypatch.setattr(server, "create_bc_engine", slow_create)
+    monkeypatch.setattr(server, "close_stt", lambda: None)
+
+    def run():
+        try:
+            server._ensure_shared_bc_engine()
+        except RuntimeError:
+            pass
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert started.wait(1.0)
+    t0 = time.monotonic()
+    server._shutdown_workers()
+    assert time.monotonic() - t0 < 1.0
+    release.set()
+    t.join(2.0)
+    assert engine.closed is True
+    assert server._shared_bc_engine is None
+
+
+def test_maai_reset_propagates_stop_error_and_checks_worker():
+    import queue
+    from aizuchi.maai_bc import MaaiBcEngine
+
+    class Model:
+        def __init__(self, fail_stop=False, alive=False):
+            self.result_dict_queue = queue.Queue()
+            self._worker_thread = type("W", (), {"is_alive": lambda self: alive})()
+            self.fail_stop = fail_stop
+            self.started = 0
+
+        def stop(self, wait=True):
+            if self.fail_stop:
+                raise RuntimeError("stop boom")
+
+        def start(self):
+            self.started += 1
+
+    def make(model):
+        eng = object.__new__(MaaiBcEngine)
+        eng._lock = threading.RLock()
+        eng.model = model
+        setattr(eng, "_bc_buf", [{"a": 1}])
+        setattr(eng, "_sig_buf", [{"b": 2}])
+        return eng
+
+    with pytest.raises(RuntimeError, match="stop boom"):
+        make(Model(fail_stop=True)).reset()
+    with pytest.raises(RuntimeError, match="did not stop"):
+        make(Model(alive=True)).reset()
+    model = Model()
+    model.result_dict_queue.put({"stale": 1})
+    eng = make(model)
+    eng.reset()
+    assert model.started == 1
+    assert model.result_dict_queue.empty()
+    assert eng._bc_buf == [] and eng._sig_buf == []
+
+
+def test_preload_failure_then_acquire_creates_new_engine(monkeypatch):
+    calls = []
+    engine = FakeBcEngine()
+
+    def make_engine():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("load boom")
+        return engine
+
+    monkeypatch.setattr(server, "create_bc_engine", make_engine)
+    monkeypatch.setattr(server, "_ORIGINAL_CREATE_BC_ENGINE", make_engine)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_preload_started", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    monkeypatch.setenv("AIZUCHI_TTS_PRELOAD", "0")
+    server.preload_workers()
+    assert len(calls) == 1
+    assert server._shared_bc_engine is None
+    assert server._shared_bc_loading is False
+    owner = object()
+    eng, owns = server._acquire_bc_engine(owner)
+    assert eng is engine and owns is False
+    assert len(calls) == 2
+    assert server._shared_bc_owner is owner
+
+
+def test_concurrent_ensure_creates_engine_once(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    engine = FakeBcEngine()
+    calls = []
+
+    def slow_create():
+        calls.append(1)
+        started.set()
+        release.wait(2.0)
+        return engine
+
+    monkeypatch.setattr(server, "create_bc_engine", slow_create)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    results = []
+
+    def ensure():
+        results.append(server._ensure_shared_bc_engine())
+
+    t1 = threading.Thread(target=ensure, daemon=True)
+    t1.start()
+    assert started.wait(1.0)
+    t2 = threading.Thread(target=ensure, daemon=True)
+    t2.start()
+    time.sleep(0.05)
+    assert calls == [1]
+    assert t2.is_alive()
+    release.set()
+    t1.join(2.0)
+    t2.join(2.0)
+    assert results == [engine, engine]
+    assert calls == [1]
+    assert engine.closed is False
+    assert server._shared_bc_loading is False
+
+
+class _BoomThread:
+    def __init__(self, target=None, daemon=None, kwargs=None):
+        self.target = target
+
+    def start(self):
+        raise RuntimeError("thread start boom")
+
+    def is_alive(self):
+        return False
+
+
+class _DummyWs:
+    async def receive(self):
+        return {"type": "websocket.disconnect"}
+
+    async def close(self, code=1000):
+        pass
+
+
+def test_thread_start_failure_releases_shared_owner(monkeypatch):
+    engine = FakeBcEngine()
+    sess = server.Session()
+    monkeypatch.setattr(server, "threading", type("T", (), {"Thread": _BoomThread}))
+    monkeypatch.setattr(server, "_shared_bc_engine", engine)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", True)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "1")
+    with pytest.raises(RuntimeError, match="thread start boom"):
+        asyncio.run(sess.run(_DummyWs()))  # type: ignore[arg-type]
+    assert sess._closed is True
+    assert sess._owns_engine is False
+    assert server._shared_bc_engine is engine
+    assert server._shared_bc_owner is None
+    assert engine.closed is False
+    asyncio.run(sess.close())
+    assert server._shared_bc_owner is None
+    assert engine.closed is False
+
+
+def test_thread_start_failure_closes_owned_engine_once(monkeypatch):
+    class OwnedEngine(FakeBcEngine):
+        def __init__(self):
+            super().__init__()
+            self.close_calls = 0
+
+        def close(self):
+            self.close_calls += 1
+            super().close()
+
+    engine = OwnedEngine()
+    sess = server.Session()
+    monkeypatch.setattr(server, "create_bc_engine", lambda: engine)
+    monkeypatch.setattr(server, "threading", type("T", (), {"Thread": _BoomThread}))
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "1")
+    with pytest.raises(RuntimeError, match="thread start boom"):
+        asyncio.run(sess.run(_DummyWs()))  # type: ignore[arg-type]
+    assert sess._owns_engine is True
+    assert engine.closed is True
+    assert engine.close_calls == 1
+    asyncio.run(sess.close())
+    assert engine.close_calls == 1
+
+
+def test_stale_owner_engine_is_retired_before_new_create(monkeypatch):
+    engine1, engine2 = FakeBcEngine(), FakeBcEngine()
+    stale_owner = type("StaleOwner", (), {"analysis_thread": None})()
+    created = []
+
+    def make_engine():
+        created.append(1)
+        return engine2
+
+    monkeypatch.setattr(server, "create_bc_engine", make_engine)
+    monkeypatch.setattr(server, "_ORIGINAL_CREATE_BC_ENGINE", make_engine)
+    monkeypatch.setattr(server, "_shared_bc_engine", engine1)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", stale_owner)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    owner = object()
+    eng, owns = server._acquire_bc_engine(owner)
+    assert eng is engine2 and owns is False
+    assert engine1.closed is True
+    assert created == [1]
+    assert server._shared_bc_owner is owner
+
+
+def test_shutdown_during_reset_raises_and_closes_engine(monkeypatch):
+    ev = threading.Event()
+    engine = FakeBcEngine()
+
+    def reset_and_shutdown():
+        ev.set()
+
+    engine.reset = reset_and_shutdown
+    monkeypatch.setattr(server, "_shared_bc_engine", engine)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", ev)
+    with pytest.raises(RuntimeError, match="shutting down"):
+        server._acquire_bc_engine(object())
+    assert engine.closed is True
+    assert server._shared_bc_engine is None
+    assert server._shared_bc_owner is None
+
+
+def test_shutdown_wakes_single_flight_waiter(monkeypatch):
+    ev = threading.Event()
+    started, release = threading.Event(), threading.Event()
+    engine = FakeBcEngine()
+
+    def slow_create():
+        started.set()
+        release.wait(2.0)
+        return engine
+
+    monkeypatch.setattr(server, "create_bc_engine", slow_create)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", ev)
+    errors = []
+
+    def ensure():
+        try:
+            server._ensure_shared_bc_engine()
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=ensure, daemon=True)
+    t1.start()
+    assert started.wait(1.0)
+    t2 = threading.Thread(target=ensure, daemon=True)
+    t2.start()
+    time.sleep(0.05)
+    ev.set()
+    with server._shared_bc_engine_cond:
+        server._shared_bc_engine_cond.notify_all()
+    release.set()
+    t1.join(2.0)
+    t2.join(2.0)
+    assert len(errors) == 2
+    assert all("shutting down" in str(exc) for exc in errors)
+    assert engine.closed is True
+    assert server._shared_bc_engine is None
+    assert server._shared_bc_loading is False
+
+
+def test_shutdown_workers_interrupts_preload_warmup(monkeypatch):
+    entered = threading.Event()
+    closed = []
+
+    class FakeTts:
+        def __init__(self):
+            self._closing = threading.Event()
+
+        def warmup(self):
+            entered.set()
+            if not self._closing.wait(2.0):
+                raise RuntimeError("warmup timeout")
+            raise RuntimeError("TTS worker closing")
+
+        def close(self):
+            closed.append(1)
+
+    fake_tts = FakeTts()
+    monkeypatch.setattr(server, "_preload_started", False)
+    monkeypatch.setattr(server, "_preload_thread", None)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_engine_fresh", False)
+    monkeypatch.setattr(server, "_shared_bc_owner", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    monkeypatch.setattr(server, "_tts", None)
+    monkeypatch.setenv("AIZUCHI_MAAI_PRELOAD", "0")
+    monkeypatch.setenv("AIZUCHI_TTS_PRELOAD", "1")
+    monkeypatch.setattr(server, "get_tts", lambda backend=None: fake_tts)
+    monkeypatch.setattr(server, "close_stt", lambda: None)
+    t = threading.Thread(target=server.preload_workers, daemon=True)
+    monkeypatch.setattr(server, "_preload_thread", t)
+    t.start()
+    assert entered.wait(1.0)
+    t0 = time.monotonic()
+    server._shutdown_workers()
+    assert time.monotonic() - t0 < 1.0
+    t.join(1.0)
+    assert not t.is_alive()
+    assert closed == [1]
+    assert server._tts is None
+
+
+def test_shutdown_rejects_ws(monkeypatch):
+    ev = threading.Event()
+    ev.set()
+    monkeypatch.setattr(server, "_shutting_down", ev)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
+    monkeypatch.setattr(server, "_shared_bc_loading", False)
+    monkeypatch.setattr(server, "_current", None)
+    client = TestClient(server.app)
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "start"})
+            ws.receive_json()
+    assert exc.value.code == 1011
+    assert server._current is None

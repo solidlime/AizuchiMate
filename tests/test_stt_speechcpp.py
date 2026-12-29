@@ -566,6 +566,9 @@ def test_server_startup_preload_skipped_under_pytest(monkeypatch):
 def test_server_shutdown_closes_stt_worker(monkeypatch):
     calls = []
     monkeypatch.setattr(server, "close_stt", lambda: calls.append(1))
+    monkeypatch.setattr(server, "_shutting_down", threading.Event())
+    monkeypatch.setattr(server, "_tts", None)
+    monkeypatch.setattr(server, "_shared_bc_engine", None)
     server._shutdown_workers()
     assert calls == [1]
 

@@ -14,7 +14,7 @@ def test_reader_puts_none_into_its_own_queue_not_new_one():
     new_q = queue.Queue()
     tts._lines = new_q
     proc = SimpleNamespace(stdout=iter(["hello\n"]))
-    tts._reader(proc, old_q)
+    tts._reader(proc, old_q)  # type: ignore[arg-type]
     assert old_q.get_nowait() == "hello\n"
     assert old_q.get_nowait() is None
     assert new_q.empty()
@@ -189,3 +189,67 @@ def test_speechcpp_close_unblocks_when_worker_is_silent(tmp_path, monkeypatch):
     assert dt < 5.0
     thread.join(timeout=5)
     assert err and "exited" in str(err[0])
+
+
+def test_speechcpp_warmup_aborts_and_kills_spawned_proc_when_closing(monkeypatch):
+    import threading
+    import time
+
+    import aizuchi.tts as tts_mod
+    from aizuchi.tts import SpeechCppTts
+
+    class FakeProc:
+        def __init__(self):
+            self.returncode = None
+            self.terminated = False
+            self.killed = False
+            self.stdin = None
+            self.stdout = self
+            self._release = threading.Event()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self._release.wait(5)
+            raise StopIteration
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = 0
+            self._release.set()
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            self._release.set()
+
+    fake_proc = FakeProc()
+    monkeypatch.setattr(tts_mod.subprocess, "Popen", lambda *a, **k: fake_proc)
+    tts = SpeechCppTts(cmd=["fake"])
+    err: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            tts.warmup()
+        except BaseException as exc:  # noqa: BLE001
+            err.append(exc)
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 2
+    while tts.proc is not fake_proc and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert tts.proc is fake_proc
+    tts._closing.set()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert err and "closing" in str(err[0])
+    assert fake_proc.terminated or fake_proc.killed
+    assert tts.proc is None

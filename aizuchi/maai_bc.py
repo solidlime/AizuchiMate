@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,7 @@ class MaaiBcEngine:
 
         self._top_k = int(top_k)
         self._timing_threshold = float(timing_threshold)
+        self._lock = threading.RLock()
         # Local copy of the Nemotron ONNX folder avoids ONNX Runtime's external-data
         # validation failure on Hugging Face cache symlinks on Windows.
         nemotron_dir = Path(
@@ -207,9 +209,10 @@ class MaaiBcEngine:
     def feed(self, samples) -> None:
         import numpy as np
 
-        a = np.asarray(samples, dtype=np.float32)
-        self.chunk_user.put_chunk(a)
-        self.chunk_system.put_chunk(np.zeros_like(a))
+        with self._lock:
+            a = np.asarray(samples, dtype=np.float32)
+            self.chunk_user.put_chunk(a)
+            self.chunk_system.put_chunk(np.zeros_like(a))
 
     def _drain(self) -> None:
         while True:
@@ -234,22 +237,42 @@ class MaaiBcEngine:
                 continue
 
     def poll(self) -> list[dict[str, Any]]:
-        self._drain()
-        out = self._bc_buf
-        self._bc_buf = []
-        return out
+        with self._lock:
+            self._drain()
+            out = self._bc_buf
+            self._bc_buf = []
+            return out
 
     def poll_signals(self) -> list[dict[str, Any]]:
         if not self._combined:
             return []
-        self._drain()
-        out = self._sig_buf
-        self._sig_buf = []
-        return out
+        with self._lock:
+            self._drain()
+            out = self._sig_buf
+            self._sig_buf = []
+            return out
+
+    def reset(self) -> None:
+        # Reuse the loaded model across sessions: stop the worker, drop stale
+        # results/buffers, then start() reinitializes threads and runtime state.
+        with self._lock:
+            self.model.stop(wait=True)
+            worker = getattr(self.model, "_worker_thread", None)
+            if worker is not None and worker.is_alive():
+                raise RuntimeError("MaAI worker did not stop")
+            while True:
+                try:
+                    self.model.result_dict_queue.get_nowait()
+                except queue.Empty:
+                    break
+            self._bc_buf.clear()
+            self._sig_buf.clear()
+            self.model.start()
 
     def close(self) -> None:
-        try:
-            self.model.stop(wait=False)
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                self.model.stop(wait=False)
+            except Exception:
+                pass
 
