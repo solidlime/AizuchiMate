@@ -126,8 +126,34 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `AIZUCHI_NOUS_URL` | nous.json の `url` | Nous URL 上書き |
 | `AIZUCHI_NOUS_PERSONA` | nous.json の `persona` | Nous persona 上書き |
 | `AIZUCHI_NOUS_TIMEOUT` | config 2.0s / search 2.5s | Nous HTTP タイムアウト秒の上書き |
+| `STT_BACKEND` | `faster-whisper` | STT バックエンド (`faster-whisper` / `speechcpp`) |
+| `STT_MODEL` | `parakeet-tdt_ctc-0.6b-ja-dialogue:q8_0` | `speechcpp` バックエンドのモデル (`speech asr` に渡す) |
+| `STT_DEVICE` | 未設定 | `speechcpp` バックエンドで `--device NAME` を渡す (未設定なら渡さない) |
+| `SPEECH_ASR_TIMEOUT_SEC` | `30` | `speech asr` 1 回のタイムアウト秒 |
 
 API キーは `auth.json` から実行時に読み、コード・ログ・README には書かない。
+
+## STT 切り替え / 比較
+
+`STT_BACKEND=speechcpp` で speech.cpp CLI (`speech asr`) バックエンドに切り替わる。既定は従来の faster-whisper。
+
+- `STT_BACKEND`: `faster-whisper` (既定) / `speechcpp`
+- `STT_MODEL`: speechcpp のモデル名 (既定 `parakeet-tdt_ctc-0.6b-ja-dialogue:q8_0`)
+- `STT_DEVICE`: 指定時のみ `speech asr --device NAME` を渡す
+- `SPEECH_ASR_TIMEOUT_SEC`: `speech asr` 1 回のタイムアウト (既定 30 秒)
+
+注意: `speechcpp` バックエンドは発話ごとに `speech asr` を起動してモデルをロードする (比較用。レイテンシにはモデルロードが含まれる)。常用するなら faster-whisper か、将来的にはワーカー化を検討。
+
+評価セット生成とバトル:
+
+```powershell
+.venv\Scripts\python.exe scripts\make_stt_eval.py          # data/stt_eval/u01..u24.wav + refs.json (herta 声 TTS, --force で再生成)
+.venv\Scripts\python.exe scripts\stt_battle.py           # CER + レイテンシ比較 -> logs/stt_battle_<unixtime>.json / logs/stt_battle_report.md
+.venv\Scripts\python.exe scripts\stt_battle.py --models haas-ja-v1.5:q8_0,qwen3-asr-0.6b:q8_0
+```
+
+未 fetch の speech.cpp モデルはスキップされる (`speech pull` は自動実行しない)。
+
 
 ## 状態遷移と制御
 
