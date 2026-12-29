@@ -66,6 +66,7 @@
   }
   function detachAudio(audio) {
     if (!audio) return;
+    audio.onplaying = null;
     audio.onended = null;
     audio.onerror = null;
     try { audio.pause(); } catch (_) {}
@@ -96,10 +97,17 @@
       done = true;
       if (token !== sessionToken) return;
       if (currentAudio === audio) currentAudio = null;
+      audio.onplaying = null;
       audio.onended = null;
       audio.onerror = null;
       lastPlayedKind = item.kind;
       playNext();
+    };
+    audio.onplaying = () => {
+      if (token !== sessionToken) return;
+      if (ws && ws.readyState === WebSocket.OPEN && capturing) {
+        ws.send(JSON.stringify({ type: "playback_start", url: item.url, kind: item.kind }));
+      }
     };
     audio.onended = finish;
     audio.onerror = () => { console.warn("audio error", item.url); finish(); };
@@ -247,7 +255,7 @@
         else if (msg.type === "user_text") addLine("user", "あなた: " + msg.text);
         else if (msg.type === "assistant_text") addLine("assistant", "AI: " + msg.text);
         else if (msg.type === "bc") {
-          addLine("bc", "（あいづち: " + (msg.name || msg.code || "") + "）");
+          addLine("bc", "（あいづち: " + (msg.text || msg.name || msg.code || "") + "）");
           if (msg.clip) enqueue(msg.clip, "bc");
         } else if (msg.type === "say") {
           if (msg.url) enqueue(msg.url, "say");

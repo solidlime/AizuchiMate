@@ -21,7 +21,7 @@ CLIPS = {
     "C1": "うん。",            # 短め・静か (うん) / 控えめな継続促し
     "C2": "うん、はい。",      # 下降調・抑揚大 (うん/はい) / 明確な了解
     "C3": "へえ。",            # 長め・上昇調 (ああ/へえ) / 感心・驚き
-    "C4": "はいっ。",          # 短め・明瞭 (はい/あ) / てきぱき応答
+    "C4": "はい。",            # 短め・明瞭 (はい/あ) / てきぱき応答
     "C5": "うーん。",          # 標準・平坦 (うん/うーん) / しっかり同意
     "C6": "うんうん。",        # 反復 (うんうん) / 積極的共感
     "C7": "うーん、そうだね。",  # 長め・低め (うーん) / 熟考・傾聴
@@ -32,9 +32,12 @@ CLIPS = {
 def main() -> int:
     out_dir = ROOT / "clips"
     out_dir.mkdir(parents=True, exist_ok=True)
+    wanted = set(sys.argv[1:])
     tts = get_tts()
     try:
         for code, text in CLIPS.items():
+            if wanted and code not in wanted:
+                continue
             path = tts.synth(text)
             dst = out_dir / f"{code}.wav"
             shutil.copyfile(path, dst)

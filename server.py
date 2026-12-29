@@ -9,6 +9,8 @@ import queue
 import re
 import threading
 import time
+import unicodedata
+import wave
 from datetime import datetime
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -19,12 +21,14 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from aizuchi.aec import EchoCanceller
 from aizuchi.audio import (
     DEFAULT_VAD_THRESHOLD,
     FRAME_SEC,
     SAMPLE_RATE,
     TurnDetector,
     pcm16_to_float32,
+    resample_to_16k,
     rms,
 )
 from aizuchi import nous
@@ -41,6 +45,11 @@ AUTH_PATH = Path(
 )
 CLIP_RE = re.compile(r"^C[1-8]\.wav$")
 VALID_BC_CODES = {f'C{i}' for i in range(1, 9)}
+# Spoken text of clips/C1..C8.wav (keep in sync with scripts/make_bc_clips.py).
+BC_TEXTS = {
+    "C1": "うん。", "C2": "うん、はい。", "C3": "へえ。", "C4": "はい。",
+    "C5": "うーん。", "C6": "うんうん。", "C7": "うーん、そうだね。", "C8": "あっ。",
+}
 AUDIO_RE = re.compile(r"^[A-Za-z0-9_.-]+\.wav$")
 SYSTEM_PROMPT = (
     "音声会話。返答は1〜2文の口語。箇条書き・Markdown・絵文字・括弧の補足は禁止。"
@@ -105,6 +114,121 @@ def _load_stt():
     return _stt_model
 
 
+class SttResult(str):
+    no_speech_prob: float | None
+    avg_logprob: float | None
+    dropped_reason: str | None
+    dropped_text: str | None
+
+    def __new__(
+        cls,
+        text: str,
+        no_speech_prob: float | None = None,
+        avg_logprob: float | None = None,
+        dropped_reason: str | None = None,
+        dropped_text: str | None = None,
+    ):
+        obj = super().__new__(cls, text)
+        obj.no_speech_prob = no_speech_prob
+        obj.avg_logprob = avg_logprob
+        obj.dropped_reason = dropped_reason
+        obj.dropped_text = dropped_text
+        return obj
+
+
+_LONG_HALLUCINATION_PATTERNS = (
+    "ご視聴ありがとうございました",
+    "ご視聴いただきありがとうございました",
+    "最後までご視聴",
+    "最後までご覧いただき",
+    "次回もお楽しみに",
+)
+_SHORT_HALLUCINATION_PATTERNS = ("チャンネル登録", "高評価")
+_NON_WORD_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+
+
+def _normalize_stt_text(text: str) -> str:
+    return _NON_WORD_RE.sub("", unicodedata.normalize("NFKC", text))
+
+
+def _is_hallucination_text(text: str) -> bool:
+    norm = _normalize_stt_text(text)
+    if not norm:
+        return False
+    if any(p in norm for p in _LONG_HALLUCINATION_PATTERNS):
+        return True
+    if len(norm) > 30:
+        return False
+    if "登録者" in norm or "評価者" in norm:
+        return False
+    rest = norm
+    matched = False
+    for p in _SHORT_HALLUCINATION_PATTERNS:
+        if p in rest:
+            matched = True
+            rest = rest.replace(p, "")
+    if not matched:
+        return False
+    for filler in ("よろしくお願いします", "お願いいたします", "お願いします", "してください", "してね", "登録", "評価"):
+        rest = rest.replace(filler, "")
+    return rest == ""
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        LOG.warning("Invalid %s=%r; using default %s", name, raw, default)
+        return default
+
+
+def _filter_segments(segments) -> SttResult:
+    no_speech_th = _env_float("WHISPER_NO_SPEECH_THRESHOLD", 0.6)
+    logprob_th = _env_float("WHISPER_LOGPROB_THRESHOLD", -1.0)
+    ratio_th = _env_float("WHISPER_COMPRESSION_RATIO", 2.4)
+    kept: list[str] = []
+    kept_nsp: list[float] = []
+    kept_lp: list[float] = []
+    dropped_reason: str | None = None
+    dropped_texts: list[str] = []
+    dropped_nsp: float | None = None
+    dropped_lp: float | None = None
+    for seg in segments:
+        text = (getattr(seg, "text", "") or "").strip()
+        if not text:
+            continue
+        nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+        lp = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+        cr = float(getattr(seg, "compression_ratio", 0.0) or 0.0)
+        reason = None
+        if nsp > no_speech_th:
+            reason = "no_speech"
+        elif lp < logprob_th:
+            reason = "logprob"
+        elif cr > ratio_th:
+            reason = "compression_ratio"
+        elif _is_hallucination_text(text):
+            reason = "hallucination"
+        if reason is not None:
+            if dropped_reason is None:
+                dropped_reason = reason
+                dropped_nsp = nsp
+                dropped_lp = lp
+            dropped_texts.append(text)
+            continue
+        kept.append(text)
+        kept_nsp.append(nsp)
+        kept_lp.append(lp)
+    if kept:
+        return SttResult("".join(kept), max(kept_nsp), min(kept_lp))
+    if dropped_reason is not None:
+        return SttResult("", dropped_nsp, dropped_lp, dropped_reason, "".join(dropped_texts))
+    return SttResult("")
+
+
 def transcribe(audio: np.ndarray) -> str:
     global _stt_model, _stt_idx
     with _stt_lock:
@@ -120,7 +244,7 @@ def transcribe(audio: np.ndarray) -> str:
                     condition_on_previous_text=False,
                     without_timestamps=True,
                 )
-                return "".join(seg.text for seg in segments).strip()
+                return _filter_segments(segments)
             except Exception as exc:
                 last_exc = exc
                 LOG.warning(
@@ -256,6 +380,35 @@ def create_bc_engine():
     return MaaiBcEngine(timing_threshold=float(os.environ.get("BC_TIMING_THRESHOLD", "0.5")))
 
 
+def _load_reference(url: str) -> np.ndarray | None:
+    try:
+        path = urlsplit(url).path
+        if path.startswith("/clips/"):
+            folder, name = CLIPS_DIR, path[len("/clips/") :]
+        elif path.startswith("/audio/"):
+            folder, name = AUDIO_DIR, path[len("/audio/") :]
+        else:
+            return None
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
+            return None
+        file_path = folder / name
+        if not file_path.is_file():
+            return None
+        with wave.open(str(file_path), "rb") as w:
+            if w.getsampwidth() != 2:
+                return None
+            sr = w.getframerate()
+            channels = w.getnchannels()
+            raw = w.readframes(w.getnframes())
+        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        if channels > 1:
+            data = data.reshape(-1, channels).mean(axis=1)
+        return np.asarray(resample_to_16k(data, sr, SAMPLE_RATE), dtype=np.float32)
+    except Exception as exc:
+        LOG.warning("playback reference load failed: %s", type(exc).__name__)
+        return None
+
+
 class Session:
     def __init__(self):
         self.ws: WebSocket | None = None
@@ -331,7 +484,9 @@ class Session:
             with self._state_lock:
                 self._gen += 1
                 self.active = True
-                self.mic_q = queue.Queue()
+                mic_q = queue.Queue()
+                mic_q.put(("playback_stop", None))
+                self.mic_q = mic_q
                 changed = self._apply_state_locked("listening")
             if changed:
                 self.emit({"type": "state", "value": "listening"})
@@ -339,9 +494,14 @@ class Session:
             with self._state_lock:
                 self._gen += 1
                 self.active = False
+                self.mic_q.put(("playback_stop", None))
                 changed = self._apply_state_locked("idle")
             if changed:
                 self.emit({"type": "state", "value": "idle"})
+        elif kind == "playback_start":
+            url = str(obj.get("url") or "")
+            if url:
+                self.mic_q.put(("playback", url))
         elif kind == "playback_done":
             with self._state_lock:
                 changed = self.state == "speaking" and self._apply_state_locked("listening")
@@ -357,12 +517,16 @@ class Session:
         )
         bargein_threshold = float(os.environ.get("BARGEIN_THRESHOLD", "0.03"))
         bargein_min_samples = float(os.environ.get("BARGEIN_MIN_SPEECH_SEC", "0.4")) * SAMPLE_RATE
+        deadtime_sec = _env_float("BARGEIN_DEADTIME_SEC", 0.4)
+        deadtime_until = 0.0
+        aec = EchoCanceller()
         engine = self.engine
         last_bc: float | None = None
         last_voice: float | None = None
         pending_ts: deque[float] = deque(maxlen=128)
         recent: deque[tuple[float, np.ndarray]] = deque(maxlen=int(round(2.0 / FRAME_SEC)))
         barge_run: list[tuple[float, np.ndarray]] = []
+        blocked = False
         while not self._stop.is_set():
             try:
                 item = None
@@ -371,84 +535,100 @@ class Session:
                 except queue.Empty:
                     pass
                 if item is not None:
-                    if isinstance(item, tuple):
-                        frame_ts, frame = item
-                    else:
-                        frame_ts, frame = time.monotonic(), item
-                    if self._vad_reset.is_set():
-                        detector.reset()
-                        self._vad_reset.clear()
-                    with self._state_lock:
-                        state = self.state
-                        active = self.active
-                        gen = self._gen
-                    listening = state == "listening" and active
-                    interruptible = state in ("thinking", "speaking") and active
-                    audio = frame if listening else np.zeros(len(frame), dtype=np.float32)
-                    if engine is not None:
-                        try:
-                            engine.feed(audio)
-                        except Exception:
-                            LOG.debug("BC feed failed", exc_info=True)
-                        pending_ts.append(frame_ts)
-                    if interruptible:
-                        recent.append((frame_ts, frame))
-                        if rms(frame) > bargein_threshold:
-                            barge_run.append((frame_ts, frame))
-                            if len(barge_run) * len(frame) >= bargein_min_samples:
-                                run_start_ts = barge_run[0][0]
-                                frames_to_push = [f for ts, f in recent if ts >= run_start_ts]
-                                last_run_ts = barge_run[-1][0]
-                                barge_frames = frames_to_push
-                                triggered = False
-                                with self._state_lock:
-                                    if (
-                                        self.active
-                                        and self._gen == gen
-                                        and self.state in ("thinking", "speaking")
-                                    ):
-                                        self._gen += 1
-                                        self._apply_state_locked("listening")
-                                        self.emit({"type": "flush"})
-                                        self.emit({"type": "state", "value": "listening"})
-                                        gen = self._gen
-                                        triggered = True
-                                recent.clear()
-                                barge_run = []
-                                if triggered:
-                                    if self._vad_reset.is_set():
-                                        detector.reset()
-                                        self._vad_reset.clear()
-                                    for f in barge_frames:
-                                        detector.push(f)
-                                    last_voice = last_run_ts
+                    if isinstance(item, tuple) and item and isinstance(item[0], str):
+                        tag, payload = item
+                        if tag == "playback":
+                            samples = _load_reference(str(payload))
+                            if samples is not None:
+                                aec.start_reference(samples)
                         else:
-                            barge_run = []
+                            aec.stop_reference()
+                        blocked = blocked or aec.suppress_detection
                     else:
-                        recent.clear()
-                        barge_run = []
-                    if listening:
-                        if rms(frame) > threshold:
-                            last_voice = frame_ts
-                        if detector.push(frame):
-                            utt = detector.take_utterance()
-                            with self._state_lock:
-                                if self.active and self._gen == gen and self.state == "listening":
-                                    if utt is not None and len(utt) > 0:
-                                        self.turn_id = (self.turn_id or 0) + 1
-                                    self._apply_state_locked("thinking")
-                                    self.emit({"type": "state", "value": "thinking"})
-                                    if utt is not None and len(utt) > 0:
-                                        self.turn_q.put(
-                                            (
-                                                utt,
-                                                {
-                                                    "t_speech_end": last_voice if last_voice is not None else frame_ts,
-                                                    "t_trigger": time.monotonic(),
-                                                },
-                                                gen,
+                        if isinstance(item, tuple):
+                            frame_ts, frame = item
+                        else:
+                            frame_ts, frame = time.monotonic(), item
+                        if self._vad_reset.is_set():
+                            detector.reset()
+                            self._vad_reset.clear()
+                        clean = aec.process(frame)
+                        with self._state_lock:
+                            state = self.state
+                            active = self.active
+                            gen = self._gen
+                        blocked = frame_ts < deadtime_until or aec.suppress_detection
+                        listening = not blocked and state == "listening" and active
+                        interruptible = not blocked and state in ("thinking", "speaking") and active
+                        audio = clean if listening else np.zeros(len(clean), dtype=np.float32)
+                        frame = clean
+                        if engine is not None:
+                            try:
+                                engine.feed(audio)
+                            except Exception:
+                                LOG.debug("BC feed failed", exc_info=True)
+                            pending_ts.append(frame_ts)
+                        if interruptible:
+                            recent.append((frame_ts, frame))
+                            if rms(frame) > bargein_threshold:
+                                barge_run.append((frame_ts, frame))
+                                if len(barge_run) * len(frame) >= bargein_min_samples:
+                                    run_start_ts = barge_run[0][0]
+                                    frames_to_push = [f for ts, f in recent if ts >= run_start_ts]
+                                    last_run_ts = barge_run[-1][0]
+                                    barge_frames = frames_to_push
+                                    triggered = False
+                                    with self._state_lock:
+                                        if (
+                                            self.active
+                                            and self._gen == gen
+                                            and self.state in ("thinking", "speaking")
+                                        ):
+                                            self._gen += 1
+                                            self._apply_state_locked("listening")
+                                            self.emit({"type": "flush"})
+                                            self.emit({"type": "state", "value": "listening"})
+                                            gen = self._gen
+                                            triggered = True
+                                    recent.clear()
+                                    barge_run = []
+                                    if triggered:
+                                        aec.stop_reference()
+                                        deadtime_until = frame_ts + deadtime_sec
+                                        blocked = True
+                                        if self._vad_reset.is_set():
+                                            detector.reset()
+                                            self._vad_reset.clear()
+                                        for f in barge_frames:
+                                            detector.push(f)
+                                        last_voice = last_run_ts
+                            else:
+                                barge_run = []
+                        else:
+                            recent.clear()
+                            barge_run = []
+                        if listening:
+                            if rms(frame) > threshold:
+                                last_voice = frame_ts
+                            if detector.push(frame):
+                                utt = detector.take_utterance()
+                                with self._state_lock:
+                                    if self.active and self._gen == gen and self.state == "listening":
+                                        if utt is not None and len(utt) > 0:
+                                            self.turn_id = (self.turn_id or 0) + 1
+                                        self._apply_state_locked("thinking")
+                                        self.emit({"type": "state", "value": "thinking"})
+                                        if utt is not None and len(utt) > 0:
+                                            self.turn_q.put(
+                                                (
+                                                    utt,
+                                                    {
+                                                        "t_speech_end": last_voice if last_voice is not None else frame_ts,
+                                                        "t_trigger": time.monotonic(),
+                                                    },
+                                                    gen,
+                                                )
                                             )
-                                        )
                 infos = []
                 if engine is not None:
                     try:
@@ -456,6 +636,9 @@ class Session:
                     except Exception as exc:
                         LOG.warning("BC poll failed: %s", type(exc).__name__)
                         infos = []
+                if blocked or aec.suppress_detection:
+                    infos = []
+                    pending_ts.clear()
                 if item is None and not infos:
                     with self._state_lock:
                         hot = self.active and self.state == "listening"
@@ -493,6 +676,7 @@ class Session:
                                         "type": "bc",
                                         "code": code,
                                         "name": bc["name"],
+                                        "text": BC_TEXTS.get(code, ""),
                                         "role": bc["role"],
                                         "clip": f"/clips/{code}.wav",
                                         "p_bc": bc["p_bc"],
@@ -505,6 +689,7 @@ class Session:
             except Exception as exc:
                 LOG.warning("analysis loop error: %s", type(exc).__name__)
                 time.sleep(0.01)
+        aec.stop_reference()
 
     def _turn_loop(self) -> None:
         while not self._stop.is_set():
@@ -530,10 +715,28 @@ class Session:
                     if not self.active or (gen is not None and self._gen != gen):
                         continue
                     if not user_text:
+                        dropped_reason = getattr(user_text, "dropped_reason", None)
+                        if dropped_reason:
+                            self.emit(
+                                {
+                                    "type": "stt_dropped",
+                                    "reason": dropped_reason,
+                                    "text": getattr(user_text, "dropped_text", "") or "",
+                                    "no_speech_prob": getattr(user_text, "no_speech_prob", None),
+                                    "avg_logprob": getattr(user_text, "avg_logprob", None),
+                                }
+                            )
                         if self._apply_state_locked("listening"):
                             self.emit({"type": "state", "value": "listening"})
                         continue
-                    self.emit({"type": "user_text", "text": user_text})
+                    user_msg = {"type": "user_text", "text": user_text}
+                    nsp = getattr(user_text, "no_speech_prob", None)
+                    lp = getattr(user_text, "avg_logprob", None)
+                    if nsp is not None:
+                        user_msg["no_speech_prob"] = nsp
+                    if lp is not None:
+                        user_msg["avg_logprob"] = lp
+                    self.emit(user_msg)
                     history_snapshot = list(self.history)
                 reply = generate_reply(history_snapshot, user_text)
                 t_llm = time.monotonic()

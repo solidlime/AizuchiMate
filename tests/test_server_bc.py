@@ -356,6 +356,7 @@ def test_session_log_failure_does_not_break_conversation(monkeypatch, tmp_path):
 def test_bargein_during_speaking_flushes_and_processes_new_turn(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path)
     monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("BARGEIN_DEADTIME_SEC", "0")
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         _reach_speaking(ws)
@@ -463,3 +464,290 @@ def test_origin_allowed_env_override(monkeypatch):
     assert server._origin_allowed("https://other.example", "127.0.0.1:8765")
     assert not server._origin_allowed("http://localhost:8765", "127.0.0.1:8765")
     assert not server._origin_allowed("http://evil.example", "127.0.0.1:8765")
+
+
+def test_deadtime_after_bargein_blocks_vad_until_expires(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("BARGEIN_DEADTIME_SEC", "0.5")
+    calls = []
+
+    def rec(audio):
+        calls.append(time.monotonic())
+        return "こんにちは"
+
+    monkeypatch.setattr(server, "transcribe", rec)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _reach_speaking(ws)
+        for _ in range(11):
+            ws.send_bytes(_loud())
+        msgs = []
+        flush_idx = listen_idx = None
+        while flush_idx is None or listen_idx is None:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "flush" and flush_idx is None:
+                flush_idx = len(msgs) - 1
+            elif m == {"type": "state", "value": "listening"} and flush_idx is not None and listen_idx is None:
+                listen_idx = len(msgs) - 1
+        engine.feeds.clear()
+        calls.clear()
+        # deadtime frames: loud + silence that would complete a turn if VAD ran
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(0.2)
+        assert calls == []
+        assert engine.feeds
+        assert all(not np.any(f) for f in engine.feeds)
+        time.sleep(0.4)
+        t_send = time.monotonic()
+        _send_turn(ws)
+        while True:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "user_text":
+                break
+        assert len(calls) == 1
+        assert calls[0] >= t_send
+        msgs += _drain_until_idle(ws)
+    assert [m for m in msgs if m.get("type") == "user_text"][0]["text"] == "こんにちは"
+
+
+def test_playback_start_sets_reference_and_uses_aec_output(monkeypatch, tmp_path):
+    import wave
+
+    _setup(monkeypatch, tmp_path)
+    wav_path = tmp_path / "C1.wav"
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(float32_to_pcm16(np.full(16000, 0.2, dtype=np.float32)))
+    refs = []
+    processed = []
+
+    class FakeAec:
+        ready = True
+        suppress_detection = False
+
+        def start_reference(self, samples):
+            refs.append(np.asarray(samples, dtype=np.float32).copy())
+
+        def stop_reference(self):
+            pass
+
+        def process(self, frame):
+            processed.append(frame.size)
+            return np.zeros(len(frame), dtype=np.float32)
+
+    monkeypatch.setattr(server, "EchoCanceller", FakeAec)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_json({"type": "playback_start", "url": "/clips/C1.wav", "kind": "bc"})
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(0.2)
+        msgs = _drain_until_idle(ws)
+    assert len(refs) == 1
+    assert refs[0].size == 16000
+    assert np.any(refs[0])
+    assert processed
+    assert not [
+        m
+        for m in msgs
+        if m.get("type") in ("user_text", "stt_dropped")
+        or m == {"type": "state", "value": "thinking"}
+    ]
+
+
+def test_turn_loop_emits_stt_dropped_and_user_text_fields(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    dropped = server.SttResult(
+        "",
+        no_speech_prob=0.9,
+        avg_logprob=-0.3,
+        dropped_reason="no_speech",
+        dropped_text="ご視聴ありがとうございました",
+    )
+    kept = server.SttResult("こんにちは", no_speech_prob=0.1, avg_logprob=-0.2)
+    results = [dropped, kept]
+    monkeypatch.setattr(server, "transcribe", lambda audio: results.pop(0))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _send_turn(ws)
+        seen = []
+        while True:
+            m = ws.receive_json()
+            seen.append(m)
+            if m.get("type") == "stt_dropped":
+                break
+        assert m["reason"] == "no_speech"
+        assert m["text"] == "ご視聴ありがとうございました"
+        assert m["no_speech_prob"] == pytest.approx(0.9)
+        assert m["avg_logprob"] == pytest.approx(-0.3)
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        assert not [x for x in seen if x.get("type") == "user_text"]
+        _send_turn(ws)
+        while True:
+            m = ws.receive_json()
+            seen.append(m)
+            if m.get("type") == "user_text":
+                break
+        assert m["text"] == "こんにちは"
+        assert m["no_speech_prob"] == pytest.approx(0.1)
+        assert m["avg_logprob"] == pytest.approx(-0.2)
+        _drain_until_idle(ws)
+
+
+def test_deadtime_uses_frame_timestamp_not_processing_time(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("BARGEIN_DEADTIME_SEC", "0.4")
+    calls = []
+
+    def rec(audio):
+        calls.append(audio)
+        return "こんにちは"
+
+    monkeypatch.setattr(server, "transcribe", rec)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _reach_speaking(ws)
+        for _ in range(11):
+            ws.send_bytes(_loud())
+        msgs = []
+        flush_idx = listen_idx = None
+        while flush_idx is None or listen_idx is None:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "flush" and flush_idx is None:
+                flush_idx = len(msgs) - 1
+            elif m == {"type": "state", "value": "listening"} and flush_idx is not None and listen_idx is None:
+                listen_idx = len(msgs) - 1
+        calls.clear()
+        orig_feed = engine.feed
+        slept = {"done": False}
+
+        def slow_feed(samples):
+            if not slept["done"]:
+                slept["done"] = True
+                time.sleep(0.8)
+            orig_feed(samples)
+
+        engine.feed = slow_feed
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(1.0)
+        assert calls == []
+        msgs += _drain_until_idle(ws)
+    assert not [
+        m
+        for m in msgs
+        if m == {"type": "state", "value": "thinking"} or m.get("type") in ("user_text", "stt_dropped")
+    ]
+
+
+def test_bc_poll_dropped_during_deadtime(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("BARGEIN_DEADTIME_SEC", "0.5")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _reach_speaking(ws)
+        for _ in range(11):
+            ws.send_bytes(_loud())
+        msgs = []
+        flush_idx = listen_idx = None
+        while flush_idx is None or listen_idx is None:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "flush" and flush_idx is None:
+                flush_idx = len(msgs) - 1
+            elif m == {"type": "state", "value": "listening"} and flush_idx is not None and listen_idx is None:
+                listen_idx = len(msgs) - 1
+        engine.feeds.clear()
+        engine.every = 1
+        ws.send_bytes(_loud())
+        time.sleep(0.2)
+        msgs += _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "bc"]
+
+
+def test_aec_warmup_suppresses_vad(monkeypatch, tmp_path):
+    import wave
+
+    _setup(monkeypatch, tmp_path)
+    wav_path = tmp_path / "C1.wav"
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(float32_to_pcm16(np.full(32000, 0.2, dtype=np.float32)))
+    calls = []
+    monkeypatch.setattr(server, "transcribe", lambda audio: calls.append(audio) or "こんにちは")
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_json({"type": "playback_start", "url": "/clips/C1.wav", "kind": "say"})
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(0.2)
+        assert calls == []
+        msgs = _drain_until_idle(ws)
+    assert not [
+        m
+        for m in msgs
+        if m == {"type": "state", "value": "thinking"} or m.get("type") in ("user_text", "stt_dropped")
+    ]
+
+
+def test_bc_texts_sync_with_make_bc_clips():
+    import importlib.util
+
+    path = server.ROOT / "scripts" / "make_bc_clips.py"
+    spec = importlib.util.spec_from_file_location("make_bc_clips", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.CLIPS == server.BC_TEXTS
+
+
+def test_bargein_after_bounded_aec_warmup_without_echo(monkeypatch, tmp_path):
+    import wave
+
+    engine = _setup(monkeypatch, tmp_path)
+    wav_path = tmp_path / "C1.wav"
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(float32_to_pcm16(np.full(32000, 0.2, dtype=np.float32)))
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _reach_speaking(ws)
+        ws.send_json({"type": "playback_start", "url": "/clips/C1.wav", "kind": "say"})
+        for _ in range(server.EchoCanceller.SUPPRESS_MAX_FRAMES):
+            ws.send_bytes(_zero())
+        for _ in range(11):
+            ws.send_bytes(_loud())
+        flush = False
+        while not flush:
+            msg = ws.receive_json()
+            if msg.get("type") == "flush":
+                flush = True
+        _drain_until_idle(ws)
+    assert flush
