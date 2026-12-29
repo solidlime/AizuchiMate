@@ -57,7 +57,7 @@ def _setup(monkeypatch, tmp_path, engine=None):
     engine = engine or FakeBcEngine()
     monkeypatch.setattr(server, "create_bc_engine", lambda: engine)
     monkeypatch.setattr(server, "CLIPS_DIR", tmp_path)
-    for i in range(1, 9):
+    for i in range(1, 17):
         (tmp_path / f"C{i}.wav").write_bytes(b"RIFFxxxx")
     monkeypatch.setenv("AIZUCHI_NOUS_JSON", str(tmp_path / "no-nous.json"))
     monkeypatch.setattr(server, "SESSIONS_DIR", tmp_path / "sessions")
@@ -292,7 +292,7 @@ def test_new_connection_evicts_old_with_4001(monkeypatch, tmp_path):
 
 def test_out_of_range_bc_code_skipped(monkeypatch, tmp_path):
     engine = _setup(monkeypatch, tmp_path)
-    bad = dict(BC_INFO, predicted_code="C9")
+    bad = dict(BC_INFO, predicted_code="C17")
     engine.infos_by_feed = {1: [bad]}
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
@@ -767,6 +767,50 @@ def test_aec_warmup_suppresses_vad(monkeypatch, tmp_path):
     ]
 
 
+def test_bc_codes_extended_to_c16_and_clips_exist():
+    assert server.VALID_BC_CODES == {f"C{i}" for i in range(1, 17)}
+    assert set(server.BC_TEXTS) == server.VALID_BC_CODES
+    assert server.CLIP_RE.match("C16.wav") and server.CLIP_RE.match("C9.wav")
+    assert not server.CLIP_RE.match("C0.wav") and not server.CLIP_RE.match("C17.wav")
+    expected = {
+        "C9": "なるほど。", "C10": "そっか。", "C11": "ちょっと見てみるね。",
+        "C12": "たしかに。", "C13": "おー。", "C14": "え、そうなんだ。",
+        "C15": "あ、ごめんね。", "C16": "えっと。",
+    }
+    for code, text in expected.items():
+        assert server.BC_TEXTS[code] == text
+        assert (server.ROOT / "clips" / f"{code}.wav").is_file()
+
+
+def test_clip_route_accepts_c9_to_c16(monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "CLIPS_DIR", tmp_path)
+    for i in range(9, 17):
+        (tmp_path / f"C{i}.wav").write_bytes(b"RIFFxxxx")
+    client = TestClient(server.app)
+    assert client.get("/clips/C16.wav").status_code == 200
+    assert client.get("/clips/C17.wav").status_code == 404
+    assert client.get("/clips/C0.wav").status_code == 404
+
+
+def test_bc_cooldown_default_2_5(monkeypatch, tmp_path):
+    captured = {}
+    orig = server.BcGate
+
+    class SpyGate(orig):
+        def __init__(self, *args, **kwargs):
+            captured["cooldown_sec"] = kwargs.get("cooldown_sec")
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(server, "BcGate", SpyGate)
+    monkeypatch.delenv("BC_COOLDOWN_SEC", raising=False)
+    _setup(monkeypatch, tmp_path)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _drain_until_idle(ws)
+    assert captured["cooldown_sec"] == pytest.approx(2.5)
+
+
 def test_bc_texts_sync_with_make_bc_clips():
     import importlib.util
 
@@ -951,9 +995,9 @@ def test_text_bc_replaces_acoustic_code_with_empathy(monkeypatch, tmp_path):
         ws.send_bytes(_loud())
         bc = ws.receive_json()
         assert bc["type"] == "bc"
-        assert bc["code"] == "C6"
-        assert bc["text"] == server.BC_TEXTS["C6"]
-        assert bc["clip"] == "/clips/C6.wav"
+        assert bc["code"] == "C10"
+        assert bc["text"] == server.BC_TEXTS["C10"]
+        assert bc["clip"] == "/clips/C10.wav"
         assert bc["bc_source"] == "text"
         assert bc["name"] == "empathy" and bc["role"] == "empathy"
         assert bc["p_bc"] == pytest.approx(0.9)
@@ -988,7 +1032,7 @@ def test_text_bc_none_suppresses_without_consuming_cooldown(monkeypatch, tmp_pat
         ws.send_bytes(_loud())
         bc = ws.receive_json()
         assert bc["type"] == "bc"
-        assert bc["code"] == "C6"
+        assert bc["code"] == "C10"
         assert bc["bc_source"] == "text"
         msgs = _drain_until_idle(ws)
     bcs = [m for m in msgs if m.get("type") == "bc"]
@@ -1105,10 +1149,10 @@ def test_session_clear_partial_resets_buffer_and_text(monkeypatch, tmp_path):
 
 def test_text_bc_emit_skipped_when_replacement_clip_missing(monkeypatch, tmp_path):
     engine = _setup(monkeypatch, tmp_path)
-    (tmp_path / "C6.wav").unlink()
+    (tmp_path / "C10.wav").unlink()
     engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
     monkeypatch.setenv("BC_TEXT", "1")
-    model = FakeTextBcModel({"class": "empathy", "prob": 0.9, "complete": 0.9, "scores": {}})
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.9, "complete": 0.8, "scores": {}})
     monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
@@ -1142,7 +1186,7 @@ def test_text_bc_unknown_class_falls_back_to_acoustic(monkeypatch, tmp_path):
     engine = _setup(monkeypatch, tmp_path)
     engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
     monkeypatch.setenv("BC_TEXT", "1")
-    model = FakeTextBcModel({"class": "mystery", "prob": 0.99, "complete": 0.9, "scores": {}})
+    model = FakeTextBcModel({"class": "mystery", "prob": 0.99, "complete": 0.8, "scores": {}})
     monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
@@ -1154,6 +1198,32 @@ def test_text_bc_unknown_class_falls_back_to_acoustic(monkeypatch, tmp_path):
         assert bc["code"] == "C7"
         assert bc["bc_source"] == "acoustic"
         _drain_until_idle(ws)
+
+
+def test_text_bc_complete_suppresses_without_consuming_cooldown(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {
+        1: [dict(BC_INFO, predicted_code="C7"), dict(BC_INFO, predicted_code="C7")]
+    }
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel(
+        [
+            {"class": "empathy", "prob": 0.95, "complete": 0.95, "scores": {}},
+            {"class": "empathy", "prob": 0.95, "complete": 0.8, "scores": {}},
+        ]
+    )
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("今日の予定を確認して")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C10"
+        assert bc["text_complete"] == pytest.approx(0.8)
+        _drain_until_idle(ws)
+    assert len(model.calls) == 2
 
 
 def test_text_bc_suppress_keeps_existing_cooldown(monkeypatch, tmp_path):
@@ -1175,7 +1245,7 @@ def test_text_bc_suppress_keeps_existing_cooldown(monkeypatch, tmp_path):
         _set_session_partial("今日の予定を確認して")
         ws.send_bytes(_loud())
         bc = ws.receive_json()
-        assert bc["type"] == "bc" and bc["code"] == "C6"
+        assert bc["type"] == "bc" and bc["code"] == "C10"
         time.sleep(0.15)
         msgs = _drain_until_idle(ws)
     assert [m for m in msgs if m.get("type") == "bc"] == []
@@ -1203,7 +1273,7 @@ def test_text_bc_last_assistant_prev_used(monkeypatch, tmp_path):
         _set_session_partial("今の文字起こし")
         ws.send_bytes(_loud())
         bc = ws.receive_json()
-        assert bc["type"] == "bc" and bc["code"] == "C6"
+        assert bc["type"] == "bc" and bc["code"] == "C10"
         _drain_until_idle(ws)
     assert model.calls == [("今の文字起こし", "直前の発話2")]
 

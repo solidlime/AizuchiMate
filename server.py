@@ -50,12 +50,15 @@ AUTH_PATH = Path(
     os.environ.get("AIZUCHI_AUTH_JSON")
     or (Path.home() / ".pi" / "agent" / "auth.json")
 )
-CLIP_RE = re.compile(r"^C[1-8]\.wav$")
-VALID_BC_CODES = {f'C{i}' for i in range(1, 9)}
-# Spoken text of clips/C1..C8.wav (keep in sync with scripts/make_bc_clips.py).
+CLIP_RE = re.compile(r"^C([1-9]|1[0-6])\.wav$")
+VALID_BC_CODES = {f'C{i}' for i in range(1, 17)}
+# Spoken text of clips/C1..C16.wav (keep in sync with scripts/make_bc_clips.py).
 BC_TEXTS = {
     "C1": "うん。", "C2": "うん、はい。", "C3": "へえ。", "C4": "はい。",
     "C5": "うーん。", "C6": "うんうん。", "C7": "うーん、そうだね。", "C8": "あっ。",
+    "C9": "なるほど。", "C10": "そっか。", "C11": "ちょっと見てみるね。",
+    "C12": "たしかに。", "C13": "おー。", "C14": "え、そうなんだ。",
+    "C15": "あ、ごめんね。", "C16": "えっと。",
 }
 AUDIO_RE = re.compile(r"^[A-Za-z0-9_.-]+\.wav$")
 SYSTEM_PROMPT = (
@@ -689,7 +692,7 @@ class Session:
         threshold = float(os.environ.get("VAD_THRESHOLD", DEFAULT_VAD_THRESHOLD))
         detector = TurnDetector(threshold=threshold, silence_sec=float(os.environ.get("VAD_SILENCE_SEC", "0.8")))
         gate = BcGate(
-            cooldown_sec=float(os.environ.get("BC_COOLDOWN_SEC", "1.2")),
+            cooldown_sec=float(os.environ.get("BC_COOLDOWN_SEC", "2.5")),
             speech_window_sec=0.3,
         )
         bargein_threshold = float(os.environ.get("BARGEIN_THRESHOLD", "0.03"))
@@ -904,9 +907,11 @@ class Session:
                                 emit_code = resolved["code"]
                                 if emit_code is None:
                                     LOG.debug(
-                                        "BC suppressed by text model: class=%s prob=%s",
+                                        "BC suppressed by text model: source=%s class=%s prob=%s complete=%s",
+                                        resolved["source"],
                                         resolved["class"],
                                         resolved["prob"],
+                                        resolved.get("complete"),
                                     )
                                     continue
                                 if not (CLIPS_DIR / f"{emit_code}.wav").is_file():

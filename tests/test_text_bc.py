@@ -28,7 +28,13 @@ def test_text_bc_clip_covers_all_labels():
     else:
         classes = ["none", "flow", "ack", "work", "think", "check", "understand", "agree", "empathy", "cheer", "surprise", "correct", "hold"]
     assert set(text_bc.TEXT_BC_CLIP) == set(classes)
-    valid = {f"C{i}" for i in range(1, 9)}
+    expected = {
+        "none": None, "flow": "C1", "ack": "C4", "work": "C11", "think": "C7",
+        "check": "C16", "understand": "C9", "agree": "C12", "empathy": "C10",
+        "cheer": "C13", "surprise": "C14", "correct": "C15", "hold": "C1",
+    }
+    assert text_bc.TEXT_BC_CLIP == expected
+    valid = {f"C{i}" for i in range(1, 17)}
     for cls, clip in text_bc.TEXT_BC_CLIP.items():
         if cls == "none":
             assert clip is None
@@ -36,7 +42,7 @@ def test_text_bc_clip_covers_all_labels():
             assert clip in valid
 
 
-def _result(cls="empathy", prob=0.9, complete=0.8):
+def _result(cls="empathy", prob=0.9, complete: float | None = 0.8):
     return {"class": cls, "prob": prob, "complete": complete, "scores": {cls: prob}}
 
 
@@ -48,7 +54,7 @@ def test_resolve_text_bc_branches():
     assert r["code"] is None and r["source"] == "text_suppress"
 
     r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9))
-    assert r["code"] == "C6" and r["source"] == "text"
+    assert r["code"] == "C10" and r["source"] == "text"
     assert r["class"] == "empathy" and r["prob"] == pytest.approx(0.9)
 
     r = text_bc.resolve_text_bc("C7", _result("empathy", 0.3))
@@ -58,12 +64,47 @@ def test_resolve_text_bc_branches():
     assert r["code"] == "C7" and r["source"] == "acoustic"
 
 
+def test_resolve_text_bc_default_min_conf_0_65(monkeypatch):
+    monkeypatch.delenv("BC_TEXT_MIN_CONF", raising=False)
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.64, complete=0.5))
+    assert r["code"] == "C7" and r["source"] == "acoustic"
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.65, complete=0.5))
+    assert r["code"] == "C10" and r["source"] == "text"
+
+
+def test_resolve_text_bc_complete_suppresses(monkeypatch):
+    monkeypatch.delenv("BC_TEXT_MIN_CONF", raising=False)
+    monkeypatch.delenv("BC_TEXT_COMPLETE_MAX", raising=False)
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=0.9))
+    assert r["code"] is None and r["source"] == "text_complete"
+    assert r["class"] == "empathy" and r["prob"] == pytest.approx(0.9)
+    assert r["complete"] == pytest.approx(0.9)
+
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.3, complete=0.95))
+    assert r["code"] is None and r["source"] == "text_complete"
+
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=0.89))
+    assert r["code"] == "C10" and r["source"] == "text"
+
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=None))
+    assert r["code"] == "C10" and r["source"] == "text"
+
+
+def test_resolve_text_bc_complete_max_env(monkeypatch):
+    monkeypatch.setenv("BC_TEXT_MIN_CONF", "0.5")
+    monkeypatch.setenv("BC_TEXT_COMPLETE_MAX", "0.95")
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=0.94))
+    assert r["code"] == "C10" and r["source"] == "text"
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=0.95))
+    assert r["code"] is None and r["source"] == "text_complete"
+
+
 def test_resolve_text_bc_min_conf_env(monkeypatch):
     monkeypatch.setenv("BC_TEXT_MIN_CONF", "0.95")
     r = text_bc.resolve_text_bc("C1", _result("empathy", 0.9))
     assert r["code"] == "C1" and r["source"] == "acoustic"
     r = text_bc.resolve_text_bc("C1", _result("empathy", 0.96))
-    assert r["code"] == "C6" and r["source"] == "text"
+    assert r["code"] == "C10" and r["source"] == "text"
 
 
 def test_partial_audio_buffer_push_snapshot_clear():
@@ -326,6 +367,11 @@ def test_env_float_guarded_invalid_values(monkeypatch):
         ("BC_TEXT_MIN_CONF", "inf", 0.5, 0.0, 1.0),
         ("BC_TEXT_MIN_CONF", "1.5", 0.5, 0.0, 1.0),
         ("BC_TEXT_MIN_CONF", "-0.1", 0.5, 0.0, 1.0),
+        ("BC_TEXT_COMPLETE_MAX", "abc", 0.9, 0.0, 1.0),
+        ("BC_TEXT_COMPLETE_MAX", "nan", 0.9, 0.0, 1.0),
+        ("BC_TEXT_COMPLETE_MAX", "inf", 0.9, 0.0, 1.0),
+        ("BC_TEXT_COMPLETE_MAX", "1.5", 0.9, 0.0, 1.0),
+        ("BC_TEXT_COMPLETE_MAX", "-0.1", 0.9, 0.0, 1.0),
     ]
     for name, raw, default, lo, hi in cases:
         monkeypatch.setenv(name, raw)
@@ -353,7 +399,7 @@ def test_resolve_text_bc_survives_bad_env(monkeypatch):
     for raw in ("abc", "nan", "inf", "-1", "2"):
         monkeypatch.setenv("BC_TEXT_MIN_CONF", raw)
         r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9))
-        assert r["code"] == "C6" and r["source"] == "text"
+        assert r["code"] == "C10" and r["source"] == "text"
         r = text_bc.resolve_text_bc("C7", _result("empathy", 0.3))
         assert r["code"] == "C7" and r["source"] == "acoustic"
         assert text_bc.resolve_text_bc("C7", None)["code"] == "C7"

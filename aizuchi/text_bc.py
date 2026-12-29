@@ -23,15 +23,15 @@ TEXT_BC_CLIP = {
     "none": None,
     "flow": "C1",
     "ack": "C4",
-    "work": "C2",
+    "work": "C11",
     "think": "C7",
-    "check": "C5",
-    "understand": "C5",
-    "agree": "C2",
-    "empathy": "C6",
-    "cheer": "C3",
-    "surprise": "C3",
-    "correct": "C8",
+    "check": "C16",
+    "understand": "C9",
+    "agree": "C12",
+    "empathy": "C10",
+    "cheer": "C13",
+    "surprise": "C14",
+    "correct": "C15",
     "hold": "C1",
 }
 
@@ -167,18 +167,21 @@ def resolve_text_bc(maai_code: str | None, result: dict | None, min_conf: float 
             "complete": None,
         }
     if min_conf is None:
-        min_conf = env_float_guarded("BC_TEXT_MIN_CONF", 0.5, min_value=0.0, max_value=1.0)
+        min_conf = env_float_guarded("BC_TEXT_MIN_CONF", 0.65, min_value=0.0, max_value=1.0)
     else:
         try:
             min_conf = float(min_conf)
         except (TypeError, ValueError):
-            min_conf = 0.5
+            min_conf = 0.65
         if not math.isfinite(min_conf) or not (0.0 <= min_conf <= 1.0):
-            min_conf = 0.5
+            min_conf = 0.65
+    complete_max = env_float_guarded("BC_TEXT_COMPLETE_MAX", 0.9, min_value=0.0, max_value=1.0)
     cls = str(result.get("class") or "")
     prob = float(result.get("prob", 0.0))
     complete = result.get("complete")
     info = {"class": cls, "prob": prob, "complete": complete}
+    if complete is not None and float(complete) >= complete_max:
+        return {"code": None, "source": "text_complete", **info}
     if prob < min_conf:
         return {"code": maai_code, "source": "acoustic", **info}
     if cls == "none":

@@ -1,4 +1,4 @@
-"""Synthesize the 8 backchannel clips (clips/C1.wav .. C8.wav) via get_tts().
+"""Synthesize the 16 backchannel clips (clips/C1.wav .. C16.wav) via get_tts().
 
 Uses the same TTS backend/voice as the server (default speech.cpp with the herta voice).
 Cluster meanings come from the maai v3 medium+ bc_type checkpoint metadata.
@@ -26,6 +26,14 @@ CLIPS = {
     "C6": "うんうん。",        # 反復 (うんうん) / 積極的共感
     "C7": "うーん、そうだね。",  # 長め・低め (うーん) / 熟考・傾聴
     "C8": "あっ。",            # 超短尺 (あ/ん) / 瞬間的気づき
+    "C9": "なるほど。",        # understand / 納得・理解
+    "C10": "そっか。",         # empathy / 共感・受け止め
+    "C11": "ちょっと見てみるね。",  # work / 確認・作業予告
+    "C12": "たしかに。",       # agree / 同意
+    "C13": "おー。",           # cheer / 感心・鼓舞
+    "C14": "え、そうなんだ。",  # surprise / 驚き
+    "C15": "あ、ごめんね。",    # correct / 訂正・謝罪
+    "C16": "えっと。",         # check / 確認・保留
 }
 
 
