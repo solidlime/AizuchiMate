@@ -29,9 +29,9 @@ def test_text_bc_clip_covers_all_labels():
         classes = ["none", "flow", "ack", "work", "think", "check", "understand", "agree", "empathy", "cheer", "surprise", "correct", "hold"]
     assert set(text_bc.TEXT_BC_CLIP) == set(classes)
     expected = {
-        "none": None, "flow": "C1", "ack": "C4", "work": "C1", "think": "C7",
+        "none": None, "flow": "C1", "ack": "C4", "work": "C11", "think": "C7",
         "check": "C16", "understand": "C9", "agree": "C12", "empathy": "C10",
-        "cheer": "C13", "surprise": "C14", "correct": "C8", "hold": "C1",
+        "cheer": "C13", "surprise": "C14", "correct": "C15", "hold": "C1",
     }
     assert text_bc.TEXT_BC_CLIP == expected
     valid = {f"C{i}" for i in range(1, 17)}
@@ -64,11 +64,11 @@ def test_resolve_text_bc_branches():
     assert r["code"] == "C7" and r["source"] == "acoustic"
 
 
-def test_resolve_text_bc_default_min_conf_0_55(monkeypatch):
+def test_resolve_text_bc_default_min_conf_0_40(monkeypatch):
     monkeypatch.delenv("BC_TEXT_MIN_CONF", raising=False)
-    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.54, complete=0.5))
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.39, complete=0.5))
     assert r["code"] == "C7" and r["source"] == "acoustic"
-    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.55, complete=0.5))
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.40, complete=0.5))
     assert r["code"] == "C10" and r["source"] == "text"
 
 

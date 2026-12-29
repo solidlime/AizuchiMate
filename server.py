@@ -54,12 +54,11 @@ CLIP_RE = re.compile(r"^C([1-9]|1[0-6])\.wav$")
 VALID_BC_CODES = {f'C{i}' for i in range(1, 17)}
 # Spoken text of clips/C1..C16.wav (keep in sync with scripts/make_bc_clips.py).
 BC_TEXTS = {
-    "C1": "うん。", "C2": "うん、はい。", "C3": "へえ。", "C4": "はい。",
+    "C1": "うん。", "C2": "うん、はい。", "C3": "へえ。", "C4": "わかった。",
     "C5": "うーん。", "C6": "うんうん。", "C7": "そうだね。", "C8": "あっ。",
-    "C9": "なるほど。", "C10": "そっか。", "C11": "ちょっと見てみるね。",
+    "C9": "なるほど。", "C10": "そっか。", "C11": "任せて。",
     "C12": "たしかに。", "C13": "おー。", "C14": "え、そうなんだ。",
-    "C15": "あ、ごめんね。", "C16": "えっと。",
-    # C11/C15 は未使用（返答寄りのため BC には割り当てない）
+    "C15": "あ、そうだった。", "C16": "えっと。",
 }
 AUDIO_RE = re.compile(r"^[A-Za-z0-9_.-]+\.wav$")
 SYSTEM_PROMPT = (
@@ -811,7 +810,7 @@ class Session:
         threshold = float(os.environ.get("VAD_THRESHOLD", DEFAULT_VAD_THRESHOLD))
         detector = TurnDetector(threshold=threshold, silence_sec=float(os.environ.get("VAD_SILENCE_SEC", "0.8")))
         gate = BcGate(
-            cooldown_sec=float(os.environ.get("BC_COOLDOWN_SEC", "2.0")),
+            cooldown_sec=float(os.environ.get("BC_COOLDOWN_SEC", "1.2")),
             speech_window_sec=0.3,
         )
         bargein_threshold = float(os.environ.get("BARGEIN_THRESHOLD", "0.03"))
@@ -822,7 +821,7 @@ class Session:
         last_signal: float | None = None
         aec = EchoCanceller()
         engine = self.engine
-        same_code_cooldown_sec = _env_float("BC_SAME_CODE_COOLDOWN_SEC", 8.0)
+        same_code_cooldown_sec = _env_float("BC_SAME_CODE_COOLDOWN_SEC", 4.0)
         last_bc: float | None = None
         last_code: str | None = None
         last_code_anchor: float | None = None
@@ -863,7 +862,7 @@ class Session:
                             gen = self._gen
                         blocked = frame_ts < deadtime_until or aec.suppress_detection
                         listening = not blocked and state == "listening" and active
-                        interruptible = not blocked and state in ("thinking", "speaking") and active
+                        interruptible = not blocked and state == "speaking" and active
                         audio = clean if listening else np.zeros(len(clean), dtype=np.float32)
                         frame = clean
                         if (
@@ -893,7 +892,7 @@ class Session:
                                         if (
                                             self.active
                                             and self._gen == gen
-                                            and self.state in ("thinking", "speaking")
+                                            and self.state == "speaking"
                                         ):
                                             self._gen += 1
                                             self._apply_state_locked("listening")

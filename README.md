@@ -7,8 +7,8 @@
 - `server.py` — FastAPI サーバー。`/` (UI)、`/ws` (WebSocket)、`/clips/C1..C16.wav`、`/audio/<id>.wav`
 - `aizuchi/audio.py` — PCM16⇔float32、RMS、発話ターン検出 (VAD境界)
 - `aizuchi/aec.py` — 再生信号参照のエコーキャンセル (バルク遅延推定 + サブブロック NLMS、numpy のみ)
-- `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話中 + クールダウン; サーバ既定は `BC_COOLDOWN_SEC=2.0`)
-- `aizuchi/text_bc.py` — 文脈 BC 判定 (modernbert-ja-70m-aizuchi ONNX)。発話中 0.5s ごとの部分 STT + 直前のアシスタント発話から相槌クラスを判定しクラス専用クリップ C9..C16 等 (mapping は `TEXT_BC_CLIP`: understand=C9, empathy=C10, work=C1, agree=C12, cheer=C13, surprise=C14, correct=C8, check=C16, flow/hold=C1, ack=C4, think=C7) を差し替え (`none` 高確信・`complete >= BC_TEXT_COMPLETE_MAX` は抑制、低確信・部分テキスト無し・モデル不在/例外は MaAI 音響クラスにフォールバック)
+- `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話中 + クールダウン; サーバ既定は `BC_COOLDOWN_SEC=1.2`)
+- `aizuchi/text_bc.py` — 文脈 BC 判定 (modernbert-ja-70m-aizuchi ONNX)。発話中 0.5s ごとの部分 STT + 直前のアシスタント発話から相槌クラスを判定しクラス専用クリップ C9..C16 等 (mapping は `TEXT_BC_CLIP`: understand=C9, empathy=C10, work=C11, agree=C12, cheer=C13, surprise=C14, correct=C15, check=C16, flow/hold=C1, ack=C4, think=C7) を差し替え (`none` 高確信・`complete >= BC_TEXT_COMPLETE_MAX` は抑制、低確信・部分テキスト無し・モデル不在/例外は MaAI 音響クラスにフォールバック)
 - `aizuchi/nous.py` — Nous サーバからヘルタ人格 prompt (TTL 600s キャッシュ) と search injection (recall) を取得。失敗時はローカル fallback / 空文字で会話を止めない
 - `aizuchi/stt.py` — STT バックエンド選択 (speechcpp 常駐ワーカー / faster-whisper、既定 speechcpp)
 - `aizuchi/tts.py` — 文分割、TTS バックエンド選択 (speechcpp / irodori / stub、既定 speechcpp)
@@ -139,12 +139,12 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `BARGEIN_THRESHOLD` | `0.03` | barge-in 判定の RMS 閾値 |
 | `BARGEIN_MIN_SPEECH_SEC` | `0.4` | barge-in とみなす連続音声の長さ |
 | `BARGEIN_DEADTIME_SEC` | `0.4` | barge-in で flush した後、残留エコーが抜けるまで VAD/TurnDetector/BC/barge-in を止める時間 |
-| `BC_COOLDOWN_SEC` | `2.0` | BC の最小間隔 |
-| `BC_SAME_CODE_COOLDOWN_SEC` | `8.0` | 直前と同じ BC コードの連発を抑制する間隔 (0 で無効) |
+| `BC_COOLDOWN_SEC` | `1.2` | BC の最小間隔 |
+| `BC_SAME_CODE_COOLDOWN_SEC` | `4.0` | 直前と同じ BC コードの連発を抑制する間隔 (0 で無効) |
 | `BC_TIMING_THRESHOLD` | `0.5` | `interpret_bc_type` の `timing_threshold` |
 | `BC_TEXT` | `1` | `0` で文脈 BC (modernbert-ja-70m-aizuchi) と部分 STT スレッドを無効化 |
 | `BC_TEXT_MODEL_DIR` | `vendor/modernbert_aizuchi` | 文脈 BC モデルディレクトリ (`aizuchi.int8.onnx` / `tokenizer.json` / `labels.json`) |
-| `BC_TEXT_MIN_CONF` | `0.55` | 文脈 BC 判定の最低確信度 (未満は MaAI 音響クラスにフォールバック) |
+| `BC_TEXT_MIN_CONF` | `0.40` | 文脈 BC 判定の最低確信度 (未満は MaAI 音響クラスにフォールバック) |
 | `BC_TEXT_COMPLETE_MAX` | `0.9` | 文脈 BC の `complete` がこれ以上なら `text_complete` で抑制 (min_conf フォールバックより優先、音響フォールバックもしない) |
 | `BC_TEXT_PARTIAL_INTERVAL_SEC` | `0.5` | 発話中の部分 STT 実行間隔 (秒) |
 | `BC_TEXT_PARTIAL_WINDOW_SEC` | `3.0` | 部分 STT に渡す直近音声バッファの最大長 (秒) |
@@ -223,11 +223,11 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 
 - 受信 (`_recv_loop` / WS)・解析 (`_analysis_loop` = VAD + MaAI)・ターン生成 (`_turn_loop` = STT→LLM→TTS) は並行に動く。
 - `thinking`/`speaking` 中はマイク音声を VAD/MaAI に渡さない (同じ長さのゼロを投入。BC 抑制も兼ねる)。応答再生後、クライアントの `playback_done` で `listening` に戻る。
-- 割り込み会話 (barge-in): `thinking`/`speaking` 中も mic フレームは受信し、直近 ~2 秒を ring buffer に保持する。RMS > `BARGEIN_THRESHOLD` の連続音声が `BARGEIN_MIN_SPEECH_SEC` 以上に達したら、`_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit する。拾った発話フレームは ring buffer から VAD に push し直し、そのまま新しい user turn として処理する。クライアントは `flush` 受信で再生中の音声とキューを破棄し (`playback_done` は送らない)、ログに「（割り込み）」を出す。
+- 割り込み会話 (barge-in): `speaking` 中のみ mic フレームを ring buffer に保持する (`thinking` 中は TTS が鳴っていないため割り込まない)。RMS > `BARGEIN_THRESHOLD` の連続音声が `BARGEIN_MIN_SPEECH_SEC` 以上に達したら、`_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit する。拾った発話フレームは ring buffer から VAD に push し直し、そのまま新しい user turn として処理する。クライアントは `flush` 受信で再生中の音声とキューを破棄し (`playback_done` は送らない)、ログに「（割り込み）」を出す。
 - エコーキャンセル: クライアントは再生開始時に `playback_start` (`url`, `kind`) を送り、サーバは WAV (`/clips/<name>` / `/audio/<name>`) を 16kHz mono float32 で参照として `EchoCanceller` に渡す。解析ループはマイクフレームを常に `EchoCanceller.process` に通した後の音声を VAD / TurnDetector / BC engine / barge-in 判定に使う。参照が無い・終了後はバイパス。barge-in 発火で `stop_reference()` して `BARGEIN_DEADTIME_SEC` のデッドタイムに入り、その間のフレームは VAD/TurnDetector/BC/barge-in に入れない (BC engine にはゼロを feed)。
 - LLM 応答は LiteLLM の SSE (`stream: true`) を文単位で処理し、最初の文が届いた時点で `assistant_text` → `state:speaking` → TTS → `say` を出す。文分割は既存 `split_sentences` と同じ `。！？!?\n` を区切りとし、yield した文の連結は `_limit_llm_text` と等価 (文間の空白・改行は落とす)、最大 3 文でストリームを閉じる。中断チェックは文境界のみ (次の SSE delta 待ちの間は barge-in 後も次ターンを取り出せず read timeout 60s まで待ちうる)。`reasoning_content` は発話に使わない。ストリームで content が 1 文字も得られず 2 回失敗したら既存の非ストリーム `generate_reply` にフォールバックする。`assistant_text` は文単位で複数回 emit され、2 文目以降は `append: true` が付く (クライアントは直前の AI 行に連結)。
 - サーバ→クライアント JSON イベント: `state`, `bc`, `signals`, `user_text`, `assistant_text`, `say`, `flush`, `error`。`signals` は combined モード時のみ、`listening` かつ active の間 `VAP_NOD_EVENT_INTERVAL_SEC` 間隔で最新フレームの vap (`p_now`/`p_future`/`vad` 各2話者) と nod (`p_bc`/`p_nod_short`/`p_nod_long`/`p_nod_long_p`) を載せる。
-- BC は `listening` かつ直近 0.3s にユーザー発話 (RMS>threshold) があり、前回 BC から 2.5s 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms`, `bc_source` (`text`/`acoustic`) を含む。文脈 BC が判定に使われた場合は `text_class`, `text_prob`, `text_complete` も付く。text 差し替え時は `name`/`role`/`p_bc` も差し替え後のクリップに揃え (`name`=`role`=text クラス名、`p_bc`=その確率)、元の MaAI 音響値は `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` に残す。サーバは音声を合成せずパスだけを送る。
+- BC は `listening` かつ直近 0.3s にユーザー発話 (RMS>threshold) があり、前回 BC から `BC_COOLDOWN_SEC` (既定 1.2s) 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms`, `bc_source` (`text`/`acoustic`) を含む。文脈 BC が判定に使われた場合は `text_class`, `text_prob`, `text_complete` も付く。text 差し替え時は `name`/`role`/`p_bc` も差し替え後のクリップに揃え (`name`=`role`=text クラス名、`p_bc`=その確率)、元の MaAI 音響値は `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` に残す。サーバは音声を合成せずパスだけを送る。
 - Nous 連携: system メッセージ = `persona_prompt()` + 音声スタイル指示 + (`recall(user_text)` があれば区切って添付)。ユーザーターンごとに recall を 1 回呼び、失敗・タイムアウトは握りつぶして通常応答を続ける。
 - 解析スレッドはキュー待ちで寝ずに非ブロッキング poll (0.5ms) で MaAI 結果を拾う (Windows のブロッキング timeout による ~15ms 遅延を回避)。`engine` 無し/待機中も必ず sleep し、例外は info 単位・ループ単位でログして継続する。
 - `start`/`stop` は世代カウンタ `_gen` を進め、旧世代のターンは STT/LLM/TTS の各チェックポイントと `speaking` 遷移・`say` emit・history 更新を同じロック下で拒否される。
@@ -280,7 +280,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - サーバー + Whisper large-v3 + speech.cpp ワーカー (ヘルタ声) 稼働中: **5781 MiB** (旧構成の smoke / browser check 後。既定 STT の speech.cpp haas-ja-v1.5:q8_0 は 0.68GB で Whisper large-v3 より軽い)
 - サーバー・ワーカー停止後: **1520 MiB**
 
-旧 Irodori Python ワーカー常駐 (モデルロード後 5065 MiB / 合成後 5193 MiB、起動前 1433 MiB) から置き換え。BC クリップ `clips/C1.wav`〜`C8.wav` は speech.cpp + ヘルタ声で再生成済み (48kHz、C1 1.04s / C2 1.68s / C3 1.28s / C4 1.08s / C5 1.56s / C6 1.56s / C7 1.08s / C8 0.96s)。
+旧 Irodori Python ワーカー常駐 (モデルロード後 5065 MiB / 合成後 5193 MiB、起動前 1433 MiB) から置き換え。BC クリップ `clips/C1.wav`〜`C8.wav` は speech.cpp + ヘルタ声で再生成済み (48kHz、C1 1.04s / C2 1.68s / C3 1.28s / C4 1.12s / C5 1.56s / C6 1.56s / C7 1.08s / C8 0.96s)。
 
 旧 Irodori Python fallback (`TTS_BACKEND=irodori`) の確認手順:
 
@@ -294,7 +294,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-213 passed。内訳:
+214 passed。内訳:
 
 - `tests/test_vad.py` — VAD境界 (無音→発話→無音、ゼロ入力は無視)
 - `tests/test_aec.py` — 遅延エコー除去 (ERLE 10dB 以上)・二重発話の保持・参照なし/停止後バイパス
@@ -303,7 +303,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `tests/test_bc_gate.py` — BCゲート (クールダウン1.2s、speaking中抑制、発話窓)
 - `tests/test_maai_combined.py` — MaaiMultiple 3モデル構成 (config内容、poll/poll_signals の順不同・numpy→float変換、MAAI_COMBINED=0 legacy、モデル欠損フォールバック)
 - `tests/test_ws_protocol.py` — WSプロトコル状態遷移 (fake engine/TTS/LLM)
-- `tests/test_server_bc.py` — サーバ BC 経路 (発火・クールダウン (既定 2.5s)・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・新接続で旧セッション 4001 追い出し・旧後片付け後の新セッション開始・範囲外 BC skip・barge-in 発火/新ターン処理・短い物音では不発火・thinking 中 barge-in で旧応答無効化・filler 非 emit と JSONL 会話ログ・barge-in 後デッドタイム・playback_start の参照ロードと AEC 経由処理・stt_dropped/user_text 追加フィールド・文脈 BC の差し替え/抑制/低確信・鮮度切れ・例外フォールバック・部分テキストクリア・差し替え先クリップ欠損 skip・モデル不在/未知クラス・suppress 後のクールダウン維持・prev 選択・epoch 競合の stale 書き込み破棄)
+- `tests/test_server_bc.py` — サーバ BC 経路 (発火・クールダウン (既定 1.2s)・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・新接続で旧セッション 4001 追い出し・旧後片付け後の新セッション開始・範囲外 BC skip・barge-in 発火/新ターン処理・短い物音では不発火・thinking 中は barge-in せず旧応答を返す・filler 非 emit と JSONL 会話ログ・barge-in 後デッドタイム・playback_start の参照ロードと AEC 経由処理・stt_dropped/user_text 追加フィールド・文脈 BC の差し替え/抑制/低確信・鮮度切れ・例外フォールバック・部分テキストクリア・差し替え先クリップ欠損 skip・モデル不在/未知クラス・suppress 後のクールダウン維持・prev 選択・epoch 競合の stale 書き込み破棄)
 - `tests/test_text_bc.py` — 文脈 BC (テキスト正規化、`TEXT_BC_CLIP` 全クラス網羅、`resolve_text_bc` 4分岐と env ガード、`PartialAudioBuffer` 切り捨てと不正 window、`partial_stt_loop` の listen 判定/例外耐性/停止/epoch・不正 interval、モデル不在・無効化、実モデル smoke と truncation 検証)
 - `tests/test_nous.py` — Nous config キャッシュ・失敗時 fallback と空 recall・nous.json 無し/無効化・generate_reply の persona+injection 注入・Nous 失敗時も通常応答
 - `tests/test_llm.py` — LLM 既定モデル/max_tokens・環境変数上書き・空/長さ超過の1回再試行と fallback (キー非ログ、Nous は hermetic)
@@ -329,9 +329,9 @@ Irodori ワーカー単体確認:
 
 ## 割り込み会話 (barge-in)
 
-`thinking` (AI 思考中) / `speaking` (発話再生中) にユーザーが話し始めると、AI の応答を打ち切って新しい発話を拾う。
+`speaking` (発話再生中) にユーザーが話し始めると、AI の応答を打ち切って新しい発話を拾う。`thinking` 中は割り込まない。
 
-- サーバは `thinking`/`speaking` 中も mic フレームを ring buffer (~2s) に溜め、RMS > `BARGEIN_THRESHOLD` (既定 0.03) の連続音声が `BARGEIN_MIN_SPEECH_SEC` (既定 0.4s) 以上続いたら barge-in と判定する。
+- サーバは `speaking` 中 mic フレームを ring buffer (~2s) に溜め、RMS > `BARGEIN_THRESHOLD` (既定 0.03) の連続音声が `BARGEIN_MIN_SPEECH_SEC` (既定 0.4s) 以上続いたら barge-in と判定する。
 - `_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit。ring buffer の該当フレームを VAD に push し直し、そのまま新しい user turn として処理する。
 - クライアントは `flush` 受信で再生中の Audio を停止、キューを破棄し、ログに「（割り込み）」を出す (`playback_done` は送らない)。
 - エコー除去はブラウザの AEC + `suppressLocalAudioPlayback: true` に加え、サーバ側で再生信号参照の `EchoCanceller` (遅延推定 + NLMS) を行う。barge-in 直後は `BARGEIN_DEADTIME_SEC` (既定 0.4s) のデッドタイムで残留エコーを無視する。

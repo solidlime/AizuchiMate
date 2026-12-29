@@ -451,7 +451,7 @@ def test_short_noise_during_speaking_does_not_barge_in(monkeypatch, tmp_path):
     assert not [m for m in msgs if m == {"type": "state", "value": "listening"}]
 
 
-def test_bargein_during_thinking_invalidates_old_reply(monkeypatch, tmp_path):
+def test_bargein_during_thinking_does_not_interrupt_old_reply(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path)
     entered = threading.Event()
     release = threading.Event()
@@ -478,26 +478,19 @@ def test_bargein_during_thinking_invalidates_old_reply(monkeypatch, tmp_path):
         assert entered.wait(2.0)
         for _ in range(11):
             ws.send_bytes(_loud())
+        time.sleep(0.2)
+        release.set()
         msgs = []
-        flush_idx = listen_idx = None
-        while flush_idx is None or listen_idx is None:
+        while True:
             m = ws.receive_json()
             msgs.append(m)
-            if m.get("type") == "flush" and flush_idx is None:
-                flush_idx = len(msgs) - 1
-            elif m == {"type": "state", "value": "listening"} and flush_idx is not None and listen_idx is None:
-                listen_idx = len(msgs) - 1
-        assert flush_idx < listen_idx
-        release.set()
-        time.sleep(0.3)
+            if m.get("type") == "say":
+                break
         msgs += _drain_until_idle(ws)
-    bad = [
-        m
-        for m in msgs
-        if m.get("type") in ("user_text", "assistant_text", "say")
-        or m == {"type": "state", "value": "speaking"}
-    ]
-    assert bad == []
+    assert not [m for m in msgs if m.get("type") == "flush"]
+    assert not [m for m in msgs if m == {"type": "state", "value": "listening"}]
+    assert [m for m in msgs if m.get("type") == "assistant_text" and m.get("text") == "古い返答"]
+    assert [m for m in msgs if m.get("type") == "say"]
 
 
 def test_origin_allowed_localhost_any_port_host_match_and_external(monkeypatch):
@@ -773,9 +766,9 @@ def test_bc_codes_extended_to_c16_and_clips_exist():
     assert server.CLIP_RE.match("C16.wav") and server.CLIP_RE.match("C9.wav")
     assert not server.CLIP_RE.match("C0.wav") and not server.CLIP_RE.match("C17.wav")
     expected = {
-        "C9": "なるほど。", "C10": "そっか。", "C11": "ちょっと見てみるね。",
-        "C12": "たしかに。", "C13": "おー。", "C14": "え、そうなんだ。",
-        "C15": "あ、ごめんね。", "C16": "えっと。",
+        "C4": "わかった。", "C9": "なるほど。", "C10": "そっか。",
+        "C11": "任せて。", "C12": "たしかに。", "C13": "おー。",
+        "C14": "え、そうなんだ。", "C15": "あ、そうだった。", "C16": "えっと。",
     }
     for code, text in expected.items():
         assert server.BC_TEXTS[code] == text
@@ -793,7 +786,7 @@ def test_clip_route_accepts_c9_to_c16(monkeypatch, tmp_path):
     assert client.get("/clips/C0.wav").status_code == 404
 
 
-def test_bc_cooldown_default_2_0(monkeypatch, tmp_path):
+def test_bc_cooldown_default_1_2(monkeypatch, tmp_path):
     captured = {}
     orig = server.BcGate
 
@@ -809,7 +802,26 @@ def test_bc_cooldown_default_2_0(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
-    assert captured["cooldown_sec"] == pytest.approx(2.0)
+    assert captured["cooldown_sec"] == pytest.approx(1.2)
+
+
+def test_bc_same_code_cooldown_default_4_0(monkeypatch, tmp_path):
+    captured = {}
+    orig = server._env_float
+
+    def spy(name, default, *args, **kwargs):
+        if name == "BC_SAME_CODE_COOLDOWN_SEC":
+            captured["default"] = default
+        return orig(name, default, *args, **kwargs)
+
+    monkeypatch.setattr(server, "_env_float", spy)
+    monkeypatch.delenv("BC_SAME_CODE_COOLDOWN_SEC", raising=False)
+    _setup(monkeypatch, tmp_path)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _drain_until_idle(ws)
+    assert captured["default"] == pytest.approx(4.0)
 
 
 def test_bc_texts_sync_with_make_bc_clips():
