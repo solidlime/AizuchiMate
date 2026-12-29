@@ -1,6 +1,6 @@
 # aizuchi-voice
 
-ローカル環境で動く日本語の音声会話エージェント。ブラウザのマイク音声を WebSocket で送り、VAD + faster-whisper で発話を認識し、LiteLLM 経由で短い口語応答を生成、speech.cpp ワーカー (Irodori-TTS v4.1-Small-MF, ヘルタ声クローン) で音声合成して返す。会話中は MaAI による「声のあいづち」(C1〜C8) を適宜再生し、応答待ち中は発話ごとにリアルタイム生成する「考える間つなぎ」のセリフをヘルタ声で合成して間を埋める。人格は Nous サーバ (persona: herta) の system prompt と記憶コンテキスト (recall) を使う。
+ローカル環境で動く日本語の音声会話エージェント。ブラウザのマイク音声を WebSocket で送り、VAD + speech.cpp ワーカー (haas-ja-v1.5:q8_0) で発話を認識し、LiteLLM 経由で短い口語応答を生成、speech.cpp ワーカー (Irodori-TTS v4.1-Small-MF, ヘルタ声クローン) で音声合成して返す。会話中は MaAI による「声のあいづち」(C1〜C8) を適宜再生し、応答待ち中は発話ごとにリアルタイム生成する「考える間つなぎ」のセリフをヘルタ声で合成して間を埋める。人格は Nous サーバ (persona: herta) の system prompt と記憶コンテキスト (recall) を使う。
 
 ## 構成
 
@@ -9,6 +9,7 @@
 - `aizuchi/aec.py` — 再生信号参照のエコーキャンセル (バルク遅延推定 + サブブロック NLMS、numpy のみ)
 - `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話中 + 1.2s クールダウン)
 - `aizuchi/nous.py` — Nous サーバからヘルタ人格 prompt (TTL 600s キャッシュ) と search injection (recall) を取得。失敗時はローカル fallback / 空文字で会話を止めない
+- `aizuchi/stt.py` — STT バックエンド選択 (speechcpp 常駐ワーカー / faster-whisper、既定 speechcpp)
 - `aizuchi/tts.py` — 文分割、TTS バックエンド選択 (speechcpp / irodori / stub、既定 speechcpp)
 - `static/index.html` — CDN なしの単一HTML UI (16kHz mono PCM16 640sample/40ms 送信、echoCancellation:true、状態表示、直列再生キュー、playback_start/playback_done 送信)
 - `scripts/tts_worker.py` — 別 venv の Irodori-TTS を JSONL (stdin/stdout) で駆動するワーカー
@@ -31,7 +32,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install fastapi uvicorn websockets httpx numpy soundfile faster-whisper maai pytest
 ```
 
-STT は既定で faster-whisper `large-v3` / CUDA / int8_float16。ロード失敗時は `medium` CUDA → `medium` CPU にフォールバックする。初回はモデル DL が走る。
+STT は既定で speech.cpp ワーカーの `haas-ja-v1.5:q8_0` (日本語専用, 0.68GB)。サーバ起動時にワーカーを preload し、発話ごとのモデルロードを避ける。speech.cpp / ワーカーが起動できない環境では faster-whisper `large-v3` / CUDA / int8_float16 にフォールバックし、さらにロード失敗時は `medium` CUDA → `medium` CPU にフォールバックする (初回はモデル DL が走る)。
 
 ### MaAI モデル
 
@@ -57,6 +58,23 @@ speech worker irodori-tts-v5-mf:q8_0 --add-voice herta=<herta.wav> --voice herta
 
 - プロトコル: 起動時に `{"type":"ready",...}`、リクエスト `{"type":"synthesize","id":..,"text":..}`、応答 `chunk` (base64 int16le mono 48kHz) ×N → `end`。`progress` は無視、`error` / `cancelled` / `fatal` / EOF は例外 (次回 synth で再起動)。
 - 常駐ワーカーは1リクエストずつ直列処理 (`SpeechCppTts._lock`)。stderr は破棄。
+
+### speech.cpp STT ワーカー (既定 STT)
+
+同じ `speech` コマンドの worker (protocol 4) で認識モデル `haas-ja-v1.5:q8_0` を常駐起動する。既定起動コマンド:
+
+```
+speech worker haas-ja-v1.5:q8_0 --no-warmup
+```
+
+- `STT_DEVICE` 指定時は `--device NAME` を付ける (未指定なら worker 既定 = auto/Vulkan GPU)。
+- 認識リクエスト: `chunk` (base64 int16le mono 16kHz PCM) → `transcribe` (`sample_rate: 16000`) → `progress` → 終端 `end.text`。stdout の非 JSON 行はプロトコル異常として扱う。
+- 1リクエストずつ直列実行 (`_SpeechCppSttWorker._lock`)。timeout (`SPEECH_ASR_TIMEOUT_SEC`, 既定 30s) は起動+最大2回試行の共有 deadline で、stdin write も deadline 内に収める (超過時は kill)。timeout 時は再試行せず faster-whisper にフォールバックする。
+- 再起動リトライ (`_SttWorkerRetryable`): プロセス死亡、プロトコル異常 (非 JSON 行・id なし `fatal`)、`cancelled` → ワーカーを terminate/kill/wait で終了して1回再起動。それでも失敗なら faster-whisper にフォールバック。
+- 即フォールバック: timeout、`end.stop` が `complete` 以外、`error` 応答 → 再起動せずそのまま faster-whisper へ。stderr は末尾を保持してエラー詳細に使う。
+- 起動失敗 (spawn 失敗 / fatal ready / startup timeout) が `SPEECH_STT_STARTUP_FAIL_THRESHOLD` (既定 2) 回続くと `SPEECH_STT_STARTUP_COOLDOWN_SEC` (既定 30s) は speechcpp を試さず faster-whisper に直行する (成功で解除)。
+- サーバ startup で `preload_stt()` を呼び、shutdown と atexit で `close()` する (`close()` はロック待ちに失敗しても terminate → kill → wait でプロセスを確実に回収する)。pytest 実行中と `AIZUCHI_STT_PRELOAD=0` では preload をスキップする。
+- 実測 (u01.wav, 1.92s): 起動→ready 2.9s、warm 3回平均 0.027s/発話。
 
 ### Irodori-TTS (別 venv, fallback: `TTS_BACKEND=irodori`)
 
@@ -138,23 +156,26 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `AIZUCHI_NOUS_URL` | nous.json の `url` | Nous URL 上書き |
 | `AIZUCHI_NOUS_PERSONA` | nous.json の `persona` | Nous persona 上書き |
 | `AIZUCHI_NOUS_TIMEOUT` | config 2.0s / search 2.5s | Nous HTTP タイムアウト秒の上書き |
-| `STT_BACKEND` | `faster-whisper` | STT バックエンド (`faster-whisper` / `speechcpp`) |
-| `STT_MODEL` | `parakeet-tdt_ctc-0.6b-ja-dialogue:q8_0` | `speechcpp` バックエンドのモデル (`speech asr` に渡す) |
-| `STT_DEVICE` | 未設定 | `speechcpp` バックエンドで `--device NAME` を渡す (未設定なら渡さない) |
-| `SPEECH_ASR_TIMEOUT_SEC` | `30` | `speech asr` 1 回のタイムアウト秒 |
+| `STT_BACKEND` | `speechcpp` | STT バックエンド (`speechcpp` 常駐ワーカー / `faster-whisper`)。speechcpp 失敗時は faster-whisper にフォールバック |
+| `STT_MODEL` | `haas-ja-v1.5:q8_0` | `speechcpp` ワーカーのモデル (0.68GB 日本語専用) |
+| `STT_DEVICE` | 未設定 | `speechcpp` ワーカーで `--device NAME` を渡す (未設定なら worker 既定) |
+| `SPEECH_ASR_TIMEOUT_SEC` | `30` | speechcpp STT の起動+試行全体のタイムアウト秒 |
+| `SPEECH_STT_STARTUP_FAIL_THRESHOLD` | `2` | 起動失敗が続いたら speechcpp を一時スキップする回数 |
+| `SPEECH_STT_STARTUP_COOLDOWN_SEC` | `30` | speechcpp 起動失敗後に faster-whisper 直行する秒数 |
+| `AIZUCHI_STT_PRELOAD` | `1` | `0` でサーバ startup 時の STT ワーカー preload を無効化 |
 
 API キーは `auth.json` から実行時に読み、コード・ログ・README には書かない。
 
 ## STT 切り替え / 比較
 
-`STT_BACKEND=speechcpp` で speech.cpp CLI (`speech asr`) バックエンドに切り替わる。既定は従来の faster-whisper。
+`STT_BACKEND=speechcpp` (既定) は speech.cpp の常駐 worker (protocol 4) で `haas-ja-v1.5:q8_0` を扱う。起動時に ready まで待ち、以降は chunk → transcribe → end の JSONL 往復で発話を認識する (モデルロードは初回のみ)。
 
-- `STT_BACKEND`: `faster-whisper` (既定) / `speechcpp`
-- `STT_MODEL`: speechcpp のモデル名 (既定 `parakeet-tdt_ctc-0.6b-ja-dialogue:q8_0`)
-- `STT_DEVICE`: 指定時のみ `speech asr --device NAME` を渡す
-- `SPEECH_ASR_TIMEOUT_SEC`: `speech asr` 1 回のタイムアウト (既定 30 秒)
+- `STT_BACKEND`: `speechcpp` (既定) / `faster-whisper`
+- `STT_MODEL`: speechcpp ワーカーのモデル名 (既定 `haas-ja-v1.5:q8_0`)
+- `STT_DEVICE`: 指定時のみ `speech worker --device NAME` を渡す (未指定なら worker 既定)
+- `SPEECH_ASR_TIMEOUT_SEC`: 起動+試行全体の共有タイムアウト (既定 30 秒; 0 以下/NaN は既定に丸め)
 
-注意: `speechcpp` バックエンドは発話ごとに `speech asr` を起動してモデルをロードする (比較用。レイテンシにはモデルロードが含まれる)。常用するなら faster-whisper か、将来的にはワーカー化を検討。
+フォールバック: プロセス死亡・プロトコル異常・`cancelled` は terminate/kill/wait → 1回再起動リトライ → それでも失敗なら faster-whisper。timeout は再試行せず即 faster-whisper。`end.stop != complete`・`error` 応答も再起動せず即 faster-whisper。起動失敗 (spawn 失敗 / fatal ready / startup timeout) が続く場合は circuit breaker で一定秒 speechcpp をスキップする。`scripts/stt_battle.py` の比較計測は従来どおり CLI バッチ方式のまま。
 
 評価セット生成とバトル:
 
@@ -206,13 +227,14 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 | 区間 | warm 2回目 (`logs/smoke_result.json`) | 初回 (worker cold, speech.cpp) |
 |---|---:|---:|
 | VAD 無音待ち | 797 ms | 828 ms |
-| STT (Whisper large-v3) | 578 ms | 11766 ms (初回ロード) |
+| STT (旧 Whisper large-v3 時) | 578 ms | 11766 ms (初回ロード) |
+| STT (既定 speech.cpp worker haas-ja-v1.5:q8_0) | 26 ms (u01 実測) | 起動→ready 2.5 s (startup preload 済みなら warm) |
 | LLM (`opencode-go/deepseek-v4.1-flash-fast`) | 844 ms | 1300 ms |
 | TTS (speech.cpp Irodori-TTS v4.1-Small-MF) | 94 ms | 1672 ms (ワーカー起動+モデルロード) |
 | 発話終了→say イベント (`total_ms`) | 1703 ms | 14735 ms |
 | 発話終了→最初の音声 (`first_audio_ms`) | 2500 ms | 15563 ms |
 
-旧 Irodori Python v4 の実測 (warm TTS 2437 ms / 初回 25203 ms) は `logs/smoke_result_cold_rework.json` に保存。
+上表の total_ms / first_audio_ms は Whisper large-v3 時代の smoke 実測 (既定 STT を speech.cpp worker に変更後の合計は未再計測)。旧 Irodori Python v4 の実測 (warm TTS 2437 ms / 初回 25203 ms) は `logs/smoke_result_cold_rework.json` に保存。
 
 - 短縮済み: speech.cpp ワーカー常駐で TTS warm 94ms (旧 Irodori Python 2437ms)、Whisper `beam_size=1` / `condition_on_previous_text=False`, 応答プロンプト 1〜2 文, BC は medium で 15〜31ms。
 - 既定 LLM は `opencode-go/deepseek-v4.1-flash-fast` (2026-12-29 変更; `deepseek-v4.1-flash` ~2.1s / `deepseek-v4-pro` ~8.6s も実測、音声会話には flash-fast が最速)。以前は `opencode-go/claude-haiku-5-5` (推論トークンで `gemini-4-argon` が `finish_reason=length` / 空 content になった問題の回避策)。`max_tokens=512`、空/長さ超過時は 1 回だけ再試行し、それでも空なら日本語 fallback 文を返す (ログには status と理由のみ、キーは出さない)。
@@ -223,7 +245,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 `nvidia-smi --query-gpu=memory.used --format=csv,noheader` 実測:
 
 - サーバー起動前: **1474 MiB**
-- サーバー + Whisper large-v3 + speech.cpp ワーカー (ヘルタ声) 稼働中: **5781 MiB** (smoke / browser check 後)
+- サーバー + Whisper large-v3 + speech.cpp ワーカー (ヘルタ声) 稼働中: **5781 MiB** (旧構成の smoke / browser check 後。既定 STT の speech.cpp haas-ja-v1.5:q8_0 は 0.68GB で Whisper large-v3 より軽い)
 - サーバー・ワーカー停止後: **1520 MiB**
 
 旧 Irodori Python ワーカー常駐 (モデルロード後 5065 MiB / 合成後 5193 MiB、起動前 1433 MiB) から置き換え。BC クリップ `clips/C1.wav`〜`C8.wav` は speech.cpp + ヘルタ声で再生成済み (48kHz、C1 1.04s / C2 1.68s / C3 1.28s / C4 1.08s / C5 1.56s / C6 1.56s / C7 2.68s / C8 0.96s)。
@@ -240,7 +262,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-97 passed。内訳:
+123 passed。内訳:
 
 - `tests/test_vad.py` — VAD境界 (無音→発話→無音、ゼロ入力は無視)
 - `tests/test_aec.py` — 遅延エコー除去 (ERLE 10dB 以上)・二重発話の保持・参照なし/停止後バイパス
@@ -253,6 +275,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `tests/test_nous.py` — Nous config キャッシュ・失敗時 fallback と空 recall・nous.json 無し/無効化・generate_reply の persona+injection 注入・Nous 失敗時も通常応答
 - `tests/test_llm.py` — LLM 既定モデル/max_tokens・環境変数上書き・空/長さ超過の1回再試行と fallback (キー非ログ、Nous は hermetic)
 - `tests/test_tts.py` — worker reader のキュー分離、死亡→再起動、`SpeechCppTts` (ready→chunk×2→end→48kHz WAV、連続2回 synth、error 応答で例外、死亡→再起動で2回目成功)
+- `tests/test_stt_speechcpp.py` — speech.cpp STT 常駐ワーカー (chunk→transcribe→end 往復・再利用、幻聴、error/stop/cancelled/fatal/stale/空text、write/read timeout と deadline 共有、close/起動競合のプロセス回収、同時アクセス直列化、cmd 変更時の旧 worker 破棄、circuit breaker、faster-whisper フォールバックと `_stt_idx` リセット、preload/shutdown フック)
 
 ## Smoke 検証
 
@@ -285,6 +308,6 @@ Irodori ワーカー単体確認:
 - UI はヘッドレス Chromium の擬似マイクで 2 回連続検証済み (`logs/browser_check.py`: BC 1 回以上、fallback でない日本語応答、speaking→listening、console error なし。ScriptProcessor の deprecation warning のみ)。実機マイク・スピーカーでの確認は未実施。
 - Barge-in はサーバ側は RMS ベースの簡易判定。サーバ側 AEC (再生信号参照の NLMS) とデッドタイムを追加したが、実機マイク・スピーカーでの検証は未実施。
 - 既定 TTS は speech.cpp (Irodori-TTS v5-Small-MF q8_0, ヘルタ声クローン)。v5-mf q8_0 は v4.1-mf f16 より軽く速い (1.65GB vs 1.92GB、合成 0.26s vs 0.39s)。旧 Irodori Python (v4-Small, bf16, watermark なし) は `TTS_BACKEND=irodori` fallback として残存。
-- 初回ターンは Whisper のモデルロードで十数秒かかる (2 回目以降は warm 値)。speech.cpp ワーカー初回は起動+ロード込みで約 1.7 秒。
+- 既定 STT ワーカーはサーバ startup で preload するため、初回発話から warm 値 (u01 実測 26ms) で処理できる。startup preload には起動+ロードで約 2.5 秒かかり、pytest 実行中や `AIZUCHI_STT_PRELOAD=0` では初回発話時に cold load が乗る。faster-whisper にフォールバックした場合、初回ターンは Whisper のモデルロードで十数秒かかる。
 - MaAI medium は medium+ より BC 判定がやや変わる (レイテンシ優先の既定)。
 - `jpn_inoue_16k.wav` 不在のため smoke 入力は生成音声で代替。

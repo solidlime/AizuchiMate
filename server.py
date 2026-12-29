@@ -88,7 +88,7 @@ async def get_audio(name: str):
     return FileResponse(path, media_type="audio/wav")
 
 
-from aizuchi.stt import SttResult, _env_float, transcribe  # noqa: F401  (re-exported)
+from aizuchi.stt import SttResult, _env_float, close_stt, preload_stt, transcribe  # noqa: F401  (re-exported)
 
 
 # --- LLM (LiteLLM via httpx, key read at runtime) ---
@@ -831,9 +831,21 @@ async def ws_endpoint(ws: WebSocket):
                 _current = None
 
 
+@app.on_event("startup")
+def _preload_stt() -> None:
+    # Start the ASR worker at boot so the first utterance skips the cold model load.
+    # Skipped under pytest / when disabled so tests never spawn a real worker.
+    if os.environ.get("AIZUCHI_STT_PRELOAD", "1") == "0" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        preload_stt()
+    except Exception as exc:
+        LOG.warning("STT preload failed: %s: %s", type(exc).__name__, exc)
+
+
 @app.on_event("shutdown")
-def _shutdown_tts() -> None:
-    # Else the speech worker outlives uvicorn when it is stopped.
+def _shutdown_workers() -> None:
+    # Else the speech workers outlive uvicorn when it is stopped.
     global _tts
     tts, _tts = _tts, None
     if tts is not None:
@@ -841,6 +853,10 @@ def _shutdown_tts() -> None:
             tts.close()
         except Exception:
             pass
+    try:
+        close_stt()
+    except Exception:
+        pass
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

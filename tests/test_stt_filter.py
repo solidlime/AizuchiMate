@@ -25,7 +25,7 @@ def _seg(text, no_speech_prob=0.1, avg_logprob=-0.2, compression_ratio=1.0):
 
 
 def _transcribe(monkeypatch, segments):
-    monkeypatch.delenv("STT_BACKEND", raising=False)
+    monkeypatch.setenv("STT_BACKEND", "faster-whisper")
     monkeypatch.setattr(stt, "_stt_model", FakeModel(segments))
     monkeypatch.delenv("WHISPER_NO_SPEECH_THRESHOLD", raising=False)
     monkeypatch.delenv("WHISPER_LOGPROB_THRESHOLD", raising=False)
@@ -83,7 +83,7 @@ def test_keeps_normal_segment_and_reports_scores(monkeypatch):
 
 
 def test_threshold_env_override(monkeypatch):
-    monkeypatch.delenv("STT_BACKEND", raising=False)
+    monkeypatch.setenv("STT_BACKEND", "faster-whisper")
     monkeypatch.setattr(stt, "_stt_model", FakeModel([_seg("テスト", no_speech_prob=0.7)]))
     monkeypatch.setenv("WHISPER_NO_SPEECH_THRESHOLD", "0.9")
     out = server.transcribe(np.zeros(1600, dtype=np.float32))
@@ -91,7 +91,7 @@ def test_threshold_env_override(monkeypatch):
 
 
 def test_invalid_env_threshold_falls_back_to_default(monkeypatch, caplog):
-    monkeypatch.delenv("STT_BACKEND", raising=False)
+    monkeypatch.setenv("STT_BACKEND", "faster-whisper")
     import logging
 
     monkeypatch.setattr(stt, "_stt_model", FakeModel([_seg("テスト", no_speech_prob=0.9)]))
@@ -104,7 +104,7 @@ def test_invalid_env_threshold_falls_back_to_default(monkeypatch, caplog):
 
 
 def test_long_composite_hallucination_dropped_even_over_30_chars(monkeypatch):
-    monkeypatch.delenv("STT_BACKEND", raising=False)
+    monkeypatch.setenv("STT_BACKEND", "faster-whisper")
     text = "ご視聴ありがとうございました。チャンネル登録よろしくお願いします。"
     assert len(stt._normalize_stt_text(text)) > 30
     monkeypatch.setattr(stt, "_stt_model", FakeModel([_seg(text)]))
