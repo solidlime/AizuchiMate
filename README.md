@@ -1,10 +1,10 @@
 # aizuchi-voice
 
-ローカル環境で動く日本語の音声会話エージェント。ブラウザのマイク音声を WebSocket で送り、VAD + faster-whisper で発話を認識し、LiteLLM 経由で短い口語応答を生成、speech.cpp ワーカー (Irodori-TTS v4.1-Small-MF, ヘルタ声クローン) で音声合成して返す。会話中は MaAI による「声のあいづち」(C1〜C8) を適宜再生し、応答待ち中は「考える」声 (T1〜T4) で間を埋める。人格は Nous サーバ (persona: herta) の system prompt と記憶コンテキスト (recall) を使う。
+ローカル環境で動く日本語の音声会話エージェント。ブラウザのマイク音声を WebSocket で送り、VAD + faster-whisper で発話を認識し、LiteLLM 経由で短い口語応答を生成、speech.cpp ワーカー (Irodori-TTS v4.1-Small-MF, ヘルタ声クローン) で音声合成して返す。会話中は MaAI による「声のあいづち」(C1〜C8) を適宜再生し、応答待ち中は発話ごとにリアルタイム生成する「考える間つなぎ」のセリフをヘルタ声で合成して間を埋める。人格は Nous サーバ (persona: herta) の system prompt と記憶コンテキスト (recall) を使う。
 
 ## 構成
 
-- `server.py` — FastAPI サーバー。`/` (UI)、`/ws` (WebSocket)、`/clips/C1..C8.wav`・`/clips/T1..T4.wav`、`/audio/<id>.wav`
+- `server.py` — FastAPI サーバー。`/` (UI)、`/ws` (WebSocket)、`/clips/C1..C8.wav`、`/audio/<id>.wav`
 - `aizuchi/audio.py` — PCM16⇔float32、RMS、発話ターン検出 (VAD境界)
 - `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話中 + 1.2s クールダウン)
 - `aizuchi/nous.py` — Nous サーバからヘルタ人格 prompt (TTL 600s キャッシュ) と search injection (recall) を取得。失敗時はローカル fallback / 空文字で会話を止めない
@@ -13,7 +13,6 @@
 - `scripts/tts_worker.py` — 別 venv の Irodori-TTS を JSONL (stdin/stdout) で駆動するワーカー
 - `scripts/smoke_ws.py` — WAV を 40ms フレームで流して WS プロトコルとレイテンシを検証
 - `scripts/make_bc_clips.py` — `get_tts()` (既定 speech.cpp + ヘルタ声) で `clips/C1..C8.wav` を生成
-- `scripts/make_think_clips.py` — 同じ TTS で応答待ち filler `clips/T1..T4.wav` を生成
 - `tests/fixtures/smoke_user.wav` — smoke 用の日本語発話 (Irodori-TTS で生成、48kHz→16k変換は smoke 側で実施)
 - `vendor/Irodori-TTS/` — Irodori-TTS の浅い clone と専用 venv (gitignore)
 - `vendor/Irodori-TTS-v4/` — 実際に使用した v4 フォールバック環境 (gitignore)
@@ -61,14 +60,6 @@ speech worker irodori-tts-mf --add-voice herta=<herta.wav> --voice herta --devic
 ```
 
 `clips/C1.wav`〜`clips/C8.wav` が生成される (speech.cpp + ヘルタ声で生成済み、48kHz、0.96〜2.68s)。
-
-### 考える声クリップ生成
-
-```powershell
-.venv\Scripts\python.exe scripts\make_think_clips.py
-```
-
-`clips/T1.wav`〜`clips/T4.wav` が生成される (T1「うーん…」/ T2「ふうん、ちょっと待ってね」/ T3「そうだね、考えてみるね」/ T4「うん、ちょっと待ってて」)。
 
 ## 起動・停止
 
@@ -130,7 +121,12 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `AIZUCHI_NOUS_URL` | nous.json の `url` | Nous URL 上書き |
 | `AIZUCHI_NOUS_PERSONA` | nous.json の `persona` | Nous persona 上書き |
 | `AIZUCHI_NOUS_TIMEOUT` | config 2.0s / search 2.5s | Nous HTTP タイムアウト秒の上書き |
-| `THINK_FILLER_DELAYS` | `1.2,3.5,7.0` | thinking 中の filler 発火秒 (カンマ区切り、空/0 で無効) |
+| `AIZUCHI_FILLER_MODEL` | `opencode-go/glm-5.3-flash` | filler 生成用の LiteLLM モデル (推論トークンなしで速い。既定の deepseek-v4.1-flash-fast は推論で max_tokens を使い切るため不向き) |
+| `THINK_FILLER_PROB` | `0.75` | thinking filler をこのターンで生成する確率 (0 で無効、1 で毎回) |
+| `THINK_FILLER_MIN_DELAY` | `1.2` | 1個目の filler を出すまでの最短秒 (+0〜0.5s ジッター) |
+| `THINK_FILLER_SECOND_DELAY` | `6.0` | 2個目以降を出すまでの秒 (±20% ジッター) |
+| `THINK_FILLER_MAX` | `2` | 1ターンの filler 最大件数 |
+| `THINK_FILLER_DISABLED` | (未設定) | `1` で filler を無効化 (`THINK_FILLER_PROB=0` と同義) |
 
 API キーは `auth.json` から実行時に読み、コード・ログ・README には書かない。
 
@@ -141,9 +137,9 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - 受信 (`_recv_loop` / WS)・解析 (`_analysis_loop` = VAD + MaAI)・ターン生成 (`_turn_loop` = STT→LLM→TTS) は並行に動く。
 - `thinking`/`speaking` 中はマイク音声を VAD/MaAI に渡さない (同じ長さのゼロを投入。BC 抑制も兼ねる)。応答再生後、クライアントの `playback_done` で `listening` に戻る。
 - 割り込み会話 (barge-in): `thinking`/`speaking` 中も mic フレームは受信し、直近 ~2 秒を ring buffer に保持する。RMS > `BARGEIN_THRESHOLD` の連続音声が `BARGEIN_MIN_SPEECH_SEC` 以上に達したら、`_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit する。拾った発話フレームは ring buffer から VAD に push し直し、そのまま新しい user turn として処理する。クライアントは `flush` 受信で再生中の音声とキューを破棄し (`playback_done` は送らない)、ログに「（割り込み）」を出す。
-- サーバ→クライアント JSON イベント: `state`, `bc`, `filler`, `user_text`, `assistant_text`, `say`, `flush`, `error`。`filler` は `{"type":"filler","url":"/clips/Tn.wav","text":"…"}`。
+- サーバ→クライアント JSON イベント: `state`, `bc`, `filler`, `user_text`, `assistant_text`, `say`, `flush`, `error`。`filler` は `{"type":"filler","url":"/audio/<id>.wav","text":"…"}` (thinking 中にリアルタイム生成→ヘルタ声合成のつなぎセリフ。発話ごとに文面が変わり、確率的に省略される)。
 - BC は `listening` かつ直近 0.3s にユーザー発話 (RMS>threshold) があり、前回 BC から 1.2s 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms` を含む。サーバは音声を合成せずパスだけを送る。
-- 応答待ち filler: `thinking` 状態に入ったらその発話の `last_voice` をアンカーに `THINK_FILLER_DELAYS` を進め、経過ごとに `filler` を送る (T1..T4 を連続同一なしで選択)。`speaking` 遷移・barge-in・エラーでリセットする。クライアントは bc/say と同じ直列キューで再生し、`playback_done` は最後が `say` のときだけ送る。
+- 応答待ち filler: `thinking` 中だけ動く別スレッド (`_think_loop`) が、`THINK_FILLER_PROB` の抽選を通ったターンで `generate_filler` (LLM, 低レイテンシ・1回試行) → `synthesize_filler_speech` (専用 speech.cpp ワーカー、失敗時は共有ワーカーへフォールバック) を実行し、`/audio/<id>.wav` の `filler` を送る。1個目は `THINK_FILLER_MIN_DELAY`+ジッター、2個目以降は `THINK_FILLER_SECOND_DELAY`±20% 後、最大 `THINK_FILLER_MAX` 件。`thinking` を抜けたら (speaking 遷移・barge-in・stop・エラー) 各段階で破棄し、連続同一文面は避ける。think TTS ワーカーは startup 時にバックグラウンド prewarm する。クライアントは bc/say と同じ直列キューで再生し、`playback_done` は最後が `say` のときだけ送る。
 - Nous 連携: system メッセージ = `persona_prompt()` + 音声スタイル指示 + (`recall(user_text)` があれば区切って添付)。ユーザーターンごとに recall を 1 回呼び、失敗・タイムアウトは握りつぶして通常応答を続ける。
 - 解析スレッドはキュー待ちで寝ずに非ブロッキング poll (0.5ms) で MaAI 結果を拾う (Windows のブロッキング timeout による ~15ms 遅延を回避)。`engine` 無し/待機中も必ず sleep し、例外は info 単位・ループ単位でログして継続する。
 - `start`/`stop` は世代カウンタ `_gen` を進め、旧世代のターンは STT/LLM/TTS の各チェックポイントと `speaking` 遷移・`say` emit・history 更新を同じロック下で拒否される。
@@ -199,13 +195,13 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-45 passed。内訳:
+48 passed。内訳:
 
 - `tests/test_vad.py` — VAD境界 (無音→発話→無音、ゼロ入力は無視)
 - `tests/test_sentence_split.py` — 文分割 (句点・感嘆・疑問・記号なし)
 - `tests/test_bc_gate.py` — BCゲート (クールダウン1.2s、speaking中抑制、発話窓)
 - `tests/test_ws_protocol.py` — WSプロトコル状態遷移 (fake engine/TTS/LLM)
-- `tests/test_server_bc.py` — サーバ BC 経路 (発火・1.2s クールダウン・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・新接続で旧セッション 4001 追い出し・旧後片付け後の新セッション開始・範囲外 BC skip・barge-in 発火/新ターン処理・短い物音では不発火・thinking 中 barge-in で旧応答無効化・thinking filler のスケジュール/無効化)
+- `tests/test_server_bc.py` — サーバ BC 経路 (発火・1.2s クールダウン・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・新接続で旧セッション 4001 追い出し・旧後片付け後の新セッション開始・範囲外 BC skip・barge-in 発火/新ターン処理・短い物音では不発火・thinking 中 barge-in で旧応答無効化・thinking filler の realtime 生成/遅延・2件目・確率0・空生成)
 - `tests/test_nous.py` — Nous config キャッシュ・失敗時 fallback と空 recall・nous.json 無し/無効化・generate_reply の persona+injection 注入・Nous 失敗時も通常応答
 - `tests/test_llm.py` — LLM 既定モデル/max_tokens・環境変数上書き・空/長さ超過の1回再試行と fallback (キー非ログ、Nous は hermetic)
 - `tests/test_tts.py` — worker reader のキュー分離、死亡→再起動、`SpeechCppTts` (ready→chunk×2→end→48kHz WAV、連続2回 synth、error 応答で例外、死亡→再起動で2回目成功)

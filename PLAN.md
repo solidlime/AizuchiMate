@@ -94,7 +94,7 @@ aizuchi-voice/
 ### 実装済み (v3)
 - タブ占有率バグ修正: 同時接続 1 本制限 (4224) を廃止し「最後の接続が勝つ」方式へ。新規 `/ws` 接続で既存セッションを `evict` (旧 ws を close code 4001、`_stop` / active=False) し、旧セッションの finally 完了 (`Session.done`) を待ってから新 Session を `_current` に登録する。
 - ヘルタ人格 + Nous 接続 (`aizuchi/nous.py`): `GET /api/chat/{persona}/config` の `system_prompt` を TTL 600s キャッシュ、失敗時はローカル fallback。`GET /api/search/{persona}?q=...&limit=3` の `injection` のみを使用。設定は `~/.pi/agent/nous.json` (`AIZUCHI_NOUS_JSON` で上書き)、鍵はログ・コードに出さない。`generate_reply(history, user_text)` のシグネチャは維持し、system = persona + 音声スタイル + recall。
-- 応答待ち filler: `thinking` 開始時に `last_voice` をアンカーとして `THINK_FILLER_DELAYS` (既定 `1.2,3.5,7.0`) で `filler` イベントを送出。クリップは `scripts/make_think_clips.py` でヘルタ声の `clips/T1..T4.wav` を事前生成。クライアントは bc/say/filler を同じ直列キューで再生。
+- 応答待ち filler: 事前合成クリップを廃止し、thinking 中だけ動く `_think_loop` が発話ごとに `generate_filler` (LLM) → `synthesize_filler_speech` (専用 speech.cpp ワーカー、起動失敗時は共有へフォールバック) でつなぎセリフをリアルタイム生成して `filler` イベント (`/audio/<id>.wav`) を送出。`THINK_FILLER_PROB` (既定 0.75) で抽選、`THINK_FILLER_MIN_DELAY` (1.2s+0〜0.5s ジッター) で1件目、`THINK_FILLER_SECOND_DELAY` (6.0s±20%) で2件目以降、最大 `THINK_FILLER_MAX` (2)。`thinking` を抜けたら破棄、連続同一文面は回避。think TTS ワーカーは startup 時に background prewarm。クライアントは bc/say/filler を同じ直列キューで再生。
 
 ### Nous 記憶処理計画 (書き戻し)
 現ターンは **recall のみ** (読み出しのみで書き込みなし)。会話の応答パスに書き込みを載せず、遅延を出さないため、書き戻しは disconnect 後またはバックグラウンド処理で段階導入する。
