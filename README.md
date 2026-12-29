@@ -225,6 +225,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `thinking`/`speaking` 中はマイク音声を VAD/MaAI に渡さない (同じ長さのゼロを投入。BC 抑制も兼ねる)。応答再生後、クライアントの `playback_done` で `listening` に戻る。
 - 割り込み会話 (barge-in): `thinking`/`speaking` 中も mic フレームは受信し、直近 ~2 秒を ring buffer に保持する。RMS > `BARGEIN_THRESHOLD` の連続音声が `BARGEIN_MIN_SPEECH_SEC` 以上に達したら、`_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit する。拾った発話フレームは ring buffer から VAD に push し直し、そのまま新しい user turn として処理する。クライアントは `flush` 受信で再生中の音声とキューを破棄し (`playback_done` は送らない)、ログに「（割り込み）」を出す。
 - エコーキャンセル: クライアントは再生開始時に `playback_start` (`url`, `kind`) を送り、サーバは WAV (`/clips/<name>` / `/audio/<name>`) を 16kHz mono float32 で参照として `EchoCanceller` に渡す。解析ループはマイクフレームを常に `EchoCanceller.process` に通した後の音声を VAD / TurnDetector / BC engine / barge-in 判定に使う。参照が無い・終了後はバイパス。barge-in 発火で `stop_reference()` して `BARGEIN_DEADTIME_SEC` のデッドタイムに入り、その間のフレームは VAD/TurnDetector/BC/barge-in に入れない (BC engine にはゼロを feed)。
+- LLM 応答は LiteLLM の SSE (`stream: true`) を文単位で処理し、最初の文が届いた時点で `assistant_text` → `state:speaking` → TTS → `say` を出す。文分割は既存 `split_sentences` と同じ `。！？!?\n` を区切りとし、yield した文の連結は `_limit_llm_text` と等価 (文間の空白・改行は落とす)、最大 3 文でストリームを閉じる。中断チェックは文境界のみ (次の SSE delta 待ちの間は barge-in 後も次ターンを取り出せず read timeout 60s まで待ちうる)。`reasoning_content` は発話に使わない。ストリームで content が 1 文字も得られず 2 回失敗したら既存の非ストリーム `generate_reply` にフォールバックする。`assistant_text` は文単位で複数回 emit され、2 文目以降は `append: true` が付く (クライアントは直前の AI 行に連結)。
 - サーバ→クライアント JSON イベント: `state`, `bc`, `signals`, `user_text`, `assistant_text`, `say`, `flush`, `error`。`signals` は combined モード時のみ、`listening` かつ active の間 `VAP_NOD_EVENT_INTERVAL_SEC` 間隔で最新フレームの vap (`p_now`/`p_future`/`vad` 各2話者) と nod (`p_bc`/`p_nod_short`/`p_nod_long`/`p_nod_long_p`) を載せる。
 - BC は `listening` かつ直近 0.3s にユーザー発話 (RMS>threshold) があり、前回 BC から 2.5s 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms`, `bc_source` (`text`/`acoustic`) を含む。文脈 BC が判定に使われた場合は `text_class`, `text_prob`, `text_complete` も付く。text 差し替え時は `name`/`role`/`p_bc` も差し替え後のクリップに揃え (`name`=`role`=text クラス名、`p_bc`=その確率)、元の MaAI 音響値は `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` に残す。サーバは音声を合成せずパスだけを送る。
 - Nous 連携: system メッセージ = `persona_prompt()` + 音声スタイル指示 + (`recall(user_text)` があれば区切って添付)。ユーザーターンごとに recall を 1 回呼び、失敗・タイムアウトは握りつぶして通常応答を続ける。
@@ -236,7 +237,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 
 ## 会話ログ
 
-`data/sessions/<session_id>.jsonl` に全 WS イベントを1行1 JSON で追記する (gitignore 済み)。中身は `user_text` (`no_speech_prob` / `avg_logprob` 付き) / `stt_dropped` (`reason` / `text` / `no_speech_prob` / `avg_logprob`) / `assistant_text` / `say (timings)` / `bc` / `state` / `flush` / `error`。`stt_dropped` は Whisper の `no_speech_prob` / `avg_logprob` / `compression_ratio` 閾値超過や既知の幻聴フレーズ (ご視聴ありがとうございました、チャンネル登録等) を却下したときに出る (`reason` は `no_speech` / `logprob` / `compression_ratio` / `hallucination`)。
+`data/sessions/<session_id>.jsonl` に全 WS イベントを1行1 JSON で追記する (gitignore 済み)。中身は `user_text` (`no_speech_prob` / `avg_logprob` 付き) / `stt_dropped` (`reason` / `text` / `no_speech_prob` / `avg_logprob`) / `assistant_text` (文単位で複数回、2 文目以降は `append: true`) / `say (timings)` / `bc` / `state` / `flush` / `error`。`stt_dropped` は Whisper の `no_speech_prob` / `avg_logprob` / `compression_ratio` 閾値超過や既知の幻聴フレーズ (ご視聴ありがとうございました、チャンネル登録等) を却下したときに出る (`reason` は `no_speech` / `logprob` / `compression_ratio` / `hallucination`)。
 
 - 共通フィールド: `ts`, `t_ms`, `session_id`, `turn_id`, `type`。ts は ISO 8601 ローカル時刻、t_ms は接続からの単調増加 ms、session_id は接続ごとに一意な `voice-YYYYmmdd-HHMMSS-xxxx`。各イベントの元フィールド (`text`, `url`, `p_bc`, `latency_ms`, `_t_arrival` 等) もそのまま残す。
 - `turn_id` はユーザー発話ターンの開始 (listening で発話を検出し `thinking` に遷移する時点) でインクリメント。初回ターン前の `bc` / `state` は `null`、ターン中の `bc` はその時点の `turn_id`。
@@ -268,6 +269,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 
 - 短縮済み: speech.cpp ワーカー常駐で TTS warm 94ms (旧 Irodori Python 2437ms)、Whisper `beam_size=1` / `condition_on_previous_text=False`, 応答プロンプト 1〜2 文, BC は medium で 15〜31ms。
 - 既定 LLM は `opencode-go/deepseek-v4.1-flash-fast` (2026-12-29 変更; `deepseek-v4.1-flash` ~2.1s / `deepseek-v4-pro` ~8.6s も実測、音声会話には flash-fast が最速)。以前は `opencode-go/claude-haiku-5-5` (推論トークンで `gemini-4-argon` が `finish_reason=length` / 空 content になった問題の回避策)。`max_tokens=512`、空/長さ超過時は 1 回だけ再試行し、それでも空なら日本語 fallback 文を返す (ログには status と理由のみ、キーは出さない)。
+- 応答は SSE ストリーミングで文単位に TTS→`say` される (初文到着で発話開始、最大 3 文、`reasoning_content` は無視)。ストリームが空/失敗なら 2 回試行後に非ストリーム経路へフォールバックする。
 - TTS は speech.cpp 常駐で warm 約 0.1 秒、初回はワーカー起動+モデルロード込みで約 1.7 秒。**ターン全体を 50ms に収めることは現実的でない**ため、上記の区間実測を報告する。
 
 ## VRAM (speech.cpp ワーカー)
@@ -292,7 +294,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-163 passed。内訳:
+213 passed。内訳:
 
 - `tests/test_vad.py` — VAD境界 (無音→発話→無音、ゼロ入力は無視)
 - `tests/test_aec.py` — 遅延エコー除去 (ERLE 10dB 以上)・二重発話の保持・参照なし/停止後バイパス
@@ -305,6 +307,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `tests/test_text_bc.py` — 文脈 BC (テキスト正規化、`TEXT_BC_CLIP` 全クラス網羅、`resolve_text_bc` 4分岐と env ガード、`PartialAudioBuffer` 切り捨てと不正 window、`partial_stt_loop` の listen 判定/例外耐性/停止/epoch・不正 interval、モデル不在・無効化、実モデル smoke と truncation 検証)
 - `tests/test_nous.py` — Nous config キャッシュ・失敗時 fallback と空 recall・nous.json 無し/無効化・generate_reply の persona+injection 注入・Nous 失敗時も通常応答
 - `tests/test_llm.py` — LLM 既定モデル/max_tokens・環境変数上書き・空/長さ超過の1回再試行と fallback (キー非ログ、Nous は hermetic)
+- `tests/test_llm_stream.py` — SSE ストリームの content 抽出 (reasoning 無視)・区切り文字単独 delta/先頭句読点・文間空白除去・文単位 yield・3文上限・HTTP/形式/空エラー時の再試行と非ストリーム fallback・generate_reply monkeypatch 時の素通し
 - `tests/test_tts.py` — worker reader のキュー分離、死亡→再起動、`SpeechCppTts` (ready→chunk×2→end→48kHz WAV、連続2回 synth、error 応答で例外、死亡→再起動で2回目成功)
 - `tests/test_stt_speechcpp.py` — speech.cpp STT 常駐ワーカー (chunk→transcribe→end 往復・再利用、幻聴、error/stop/cancelled/fatal/stale/空text、write/read timeout と deadline 共有、close/起動競合のプロセス回収、同時アクセス直列化、cmd 変更時の旧 worker 破棄、circuit breaker、faster-whisper フォールバックと `_stt_idx` リセット、preload/shutdown フック、`transcribe_partial` の非起動/busy/タイムアウト無副作用/無効時)
 

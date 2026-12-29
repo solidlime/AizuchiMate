@@ -212,6 +212,124 @@ def generate_reply(history: list[dict], user_text: str) -> str:
     return LLM_FALLBACK
 
 
+_ORIGINAL_GENERATE_REPLY = generate_reply
+_SENT_STREAM_RE = re.compile(r"[^。！？!?\n]+[。！？!?\n]+")
+_SENT_LEAD_RE = re.compile(r"^[。！？!?\n]+")
+
+
+def _llm_attempt_stream(
+    base_url: str,
+    key: str,
+    model: str,
+    messages: list[dict],
+    temperature: float = 0.7,
+    max_tokens: int = 512,
+    timeout: float = 60.0,
+):
+    """Yield delta.content strings from an SSE completion stream. Never logs the key."""
+    yielded = False
+    try:
+        with httpx.stream(
+            "POST",
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": True,
+            },
+            timeout=timeout,
+        ) as resp:
+            if resp.status_code != 200:
+                raise RuntimeError(f"http:{resp.status_code}")
+            for raw in resp.iter_lines():
+                line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+                line = line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                data = json.loads(payload)
+                choices = data.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                content = delta.get("content")
+                if content:
+                    yielded = True
+                    yield str(content)
+    except Exception as exc:
+        if yielded:
+            LOG.warning("LLM stream broke: %s", type(exc).__name__)
+            return
+        raise
+
+
+def generate_reply_stream(history: list[dict], user_text: str):
+    """Yield sentence chunks; falls back to non-stream generate_reply after 2 empty attempts."""
+    if generate_reply is not _ORIGINAL_GENERATE_REPLY:
+        yield generate_reply(history, user_text)
+        return
+    base_url, key, model = _llm_settings()
+    messages = [
+        {"role": "system", "content": _system_prompt(user_text)},
+        *history,
+        {"role": "user", "content": user_text},
+    ]
+    for attempt in range(2):
+        buf = ""
+        yielded: list[str] = []
+        got_content = False
+        try:
+            stream = _llm_attempt_stream(base_url, key, model, messages)
+            try:
+                for delta in stream:
+                    if delta.strip():
+                        got_content = True
+                    buf += delta
+                    while len(yielded) < 3:
+                        stripped = buf.lstrip()
+                        lead = _SENT_LEAD_RE.match(stripped)
+                        prefix = lead.group() if lead else ""
+                        body = (stripped[lead.end():] if lead else stripped).lstrip()
+                        match = _SENT_STREAM_RE.match(body)
+                        if not match:
+                            buf = stripped
+                            break
+                        sentence = (prefix + match.group()).strip()
+                        buf = body[match.end():]
+                        if sentence:
+                            yielded.append(sentence)
+                            yield sentence
+                    if len(yielded) >= 3:
+                        return
+            finally:
+                close = getattr(stream, "close", None)
+                if close:
+                    close()
+            rest = buf.strip()
+            if rest and len(yielded) < 3:
+                yielded.append(rest)
+                yield rest
+            if got_content or yielded:
+                return
+            LOG.warning("LLM stream attempt %d empty: model=%s", attempt + 1, model)
+        except Exception as exc:
+            if yielded:
+                return
+            LOG.warning(
+                "LLM stream attempt %d failed: model=%s reason=%s",
+                attempt + 1,
+                model,
+                f"{type(exc).__name__}:{exc}" if str(exc) else type(exc).__name__,
+            )
+    LOG.warning("LLM stream fallback: model=%s", model)
+    yield generate_reply(history, user_text)
+
+
 # --- TTS ---
 _tts = None
 _tts_lock = threading.Lock()
@@ -1024,45 +1142,73 @@ class Session:
                         user_msg["avg_logprob"] = lp
                     self.emit(user_msg)
                     history_snapshot = list(self.history)
-                reply = generate_reply(history_snapshot, user_text)
-                t_llm = time.monotonic()
-                with self._state_lock:
-                    if not self.active or (gen is not None and self._gen != gen):
-                        continue
-                    self.emit({"type": "assistant_text", "text": reply})
-                path = Path(synthesize_speech(reply))
-                t_tts = time.monotonic()
                 speech_end = float(turn_ctx.get("t_speech_end", t_stt0))
-                timings = {
-                    "vad_silence_ms": round((t_stt0 - speech_end) * 1000.0, 1),
-                    "stt_ms": round((t_stt - t_stt0) * 1000.0, 1),
-                    "llm_ms": round((t_llm - t_stt) * 1000.0, 1),
-                    "tts_ms": round((t_tts - t_llm) * 1000.0, 1),
-                    "total_ms": round((t_tts - t_stt0) * 1000.0, 1),
-                    "first_audio_ms": round((t_tts - speech_end) * 1000.0, 1),
-                }
-                LOG.info("turn timings %s", timings)
-                with self._state_lock:
-                    if not self.active or (gen is not None and self._gen != gen):
-                        continue
-                    self.history.extend(
-                        [
-                            {"role": "user", "content": user_text},
-                            {"role": "assistant", "content": reply},
-                        ]
-                    )
-                    self.history = self.history[-10:]
-                    if self._apply_state_locked("speaking"):
-                        self.emit({"type": "state", "value": "speaking"})
-                    self.emit(
-                        {
-                            "type": "say",
-                            "id": path.stem,
-                            "text": reply,
-                            "url": f"/audio/{path.name}",
-                            "timings": timings,
-                        }
-                    )
+                spoken: list[str] = []
+                stream = generate_reply_stream(history_snapshot, user_text)
+                try:
+                    for chunk in stream:
+                        with self._state_lock:
+                            if not self.active or (gen is not None and self._gen != gen):
+                                break
+                            first = not spoken
+                            if first:
+                                t_llm = time.monotonic()
+                            if first:
+                                self.emit({"type": "assistant_text", "text": chunk})
+                                if self._apply_state_locked("speaking"):
+                                    self.emit({"type": "state", "value": "speaking"})
+                            else:
+                                self.emit(
+                                    {
+                                        "type": "assistant_text",
+                                        "text": chunk,
+                                        "append": True,
+                                    }
+                                )
+                        t_synth0 = time.monotonic()
+                        path = Path(synthesize_speech(chunk))
+                        t_tts = time.monotonic()
+                        with self._state_lock:
+                            if not self.active or (gen is not None and self._gen != gen):
+                                break
+                            if first:
+                                timings = {
+                                    "vad_silence_ms": round((t_stt0 - speech_end) * 1000.0, 1),
+                                    "stt_ms": round((t_stt - t_stt0) * 1000.0, 1),
+                                    "llm_ms": round((t_llm - t_stt) * 1000.0, 1),
+                                    "tts_ms": round((t_tts - t_synth0) * 1000.0, 1),
+                                    "total_ms": round((t_tts - t_stt0) * 1000.0, 1),
+                                    "first_audio_ms": round((t_tts - speech_end) * 1000.0, 1),
+                                }
+                                LOG.info("turn timings %s", timings)
+                            else:
+                                timings = {
+                                    "tts_ms": round((t_tts - t_synth0) * 1000.0, 1),
+                                }
+                            self.emit(
+                                {
+                                    "type": "say",
+                                    "id": path.stem,
+                                    "text": chunk,
+                                    "url": f"/audio/{path.name}",
+                                    "timings": timings,
+                                }
+                            )
+                            spoken.append(chunk)
+                finally:
+                    close = getattr(stream, "close", None)
+                    if close:
+                        close()
+                if spoken:
+                    with self._state_lock:
+                        if self.active and (gen is None or self._gen == gen):
+                            self.history.extend(
+                                [
+                                    {"role": "user", "content": user_text},
+                                    {"role": "assistant", "content": "".join(spoken)},
+                                ]
+                            )
+                            self.history = self.history[-10:]
             except Exception as exc:
                 LOG.warning("turn failed: %s", type(exc).__name__)
                 with self._state_lock:

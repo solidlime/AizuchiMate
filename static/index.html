@@ -282,7 +282,14 @@
           addLine("bc", "（割り込み）");
         }
         else if (msg.type === "user_text") addLine("user", "あなた: " + msg.text);
-        else if (msg.type === "assistant_text") addLine("assistant", "AI: " + msg.text);
+        else if (msg.type === "assistant_text") {
+          if (msg.append) {
+            const lines = $log.querySelectorAll(".line.assistant");
+            const last = lines[lines.length - 1];
+            if (last) last.textContent += msg.text;
+            else addLine("assistant", "AI: " + msg.text);
+          } else addLine("assistant", "AI: " + msg.text);
+        }
         else if (msg.type === "bc") {
           addLine("bc", "（あいづち: " + (msg.text || msg.name || msg.code || "") + "）");
           if (msg.clip) enqueue(msg.clip, "bc");
