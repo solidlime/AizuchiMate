@@ -145,7 +145,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `BC_TEXT_MODEL_DIR` | `vendor/modernbert_aizuchi` | 文脈 BC モデルディレクトリ (`aizuchi.int8.onnx` / `tokenizer.json` / `labels.json`) |
 | `BC_TEXT_MIN_CONF` | `0.5` | 文脈 BC 判定の最低確信度 (未満は MaAI 音響クラスにフォールバック) |
 | `BC_TEXT_PARTIAL_INTERVAL_SEC` | `0.5` | 発話中の部分 STT 実行間隔 (秒) |
-| `BC_TEXT_PARTIAL_WINDOW_SEC` | `10.0` | 部分 STT に渡す直近音声バッファの最大長 (秒) |
+| `BC_TEXT_PARTIAL_WINDOW_SEC` | `3.0` | 部分 STT に渡す直近音声バッファの最大長 (秒) |
 | `BC_TEXT_MAX_AGE_SEC` | `2.5` | 部分 STT 結果を有効とみなす鮮度 (秒、snapshot 時刻基準) |
 | `BC_TEXT_PARTIAL_TIMEOUT_SEC` | `2.0` | 部分 STT 1回のタイムアウト。超えたらその回はスキップ (再起動・フォールバックなし) |
 | `MAAI_COMBINED` | `1` | `1` で bc_type+vap+nod の 3 モデル同時 (`MaaiMultiple`)、`0` で従来の単一 bc_type |
@@ -220,7 +220,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - Nous 連携: system メッセージ = `persona_prompt()` + 音声スタイル指示 + (`recall(user_text)` があれば区切って添付)。ユーザーターンごとに recall を 1 回呼び、失敗・タイムアウトは握りつぶして通常応答を続ける。
 - 解析スレッドはキュー待ちで寝ずに非ブロッキング poll (0.5ms) で MaAI 結果を拾う (Windows のブロッキング timeout による ~15ms 遅延を回避)。`engine` 無し/待機中も必ず sleep し、例外は info 単位・ループ単位でログして継続する。
 - `start`/`stop` は世代カウンタ `_gen` を進め、旧世代のターンは STT/LLM/TTS の各チェックポイントと `speaking` 遷移・`say` emit・history 更新を同じロック下で拒否される。
-- 文脈 BC: `listening` 中は AEC 済みフレームを `PartialAudioBuffer` に貯め、別スレッドが `BC_TEXT_PARTIAL_INTERVAL_SEC` ごとに `transcribe_partial` (speechcpp ワーカーの非ブロッキング軽量経路、リトライ・再起動・faster-whisper フォールバックなし、最大 `BC_TEXT_PARTIAL_TIMEOUT_SEC`) で部分文字起こしする。BC emit 直前に `TextBcModel.classify(partial_text, prev=直前のassistant発話)` → `resolve_text_bc` でクラスを C1..C8 に差し替え、差し替え後のクリップ実在も確認する。`none` 高確信は emit せずクールダウンも消費しない。部分テキストは発話ごとの世代 `_partial_epoch` で管理し、発話確定・barge-in・非 listening・start/stop 遷移でも世代を進めてクリアする (transcribe 中に clear された古い結果は破棄、鮮度は snapshot 時刻基準)。モデルは `Session.run()` でバックグラウンド先読みし、解析ループをブロックしない。発話確定・barge-in・非 listening・鮮度切れ・低確信・モデル不在/例外・部分テキストの不在は音響フォールバック。部分 STT スレッドは `BC_TEXT=0`・モデル不在・speechcpp 以外・pytest 中 (`PYTEST_CURRENT_TEST`) は起動せず、バッファ push も行わない。env 値が不正 (非数値/NaN/inf/範囲外) のときは既定値に丸める。
+- 文脈 BC: `listening` 中、直近 0.8s 以内に音声がある間だけ AEC 済みフレームを `PartialAudioBuffer` に貯め、別スレッドが `BC_TEXT_PARTIAL_INTERVAL_SEC` ごとにバッファ revision が進んだ時だけ `transcribe_partial` (speechcpp ワーカーの非ブロッキング軽量経路、リトライ・再起動・faster-whisper フォールバックなし、最大 `BC_TEXT_PARTIAL_TIMEOUT_SEC`) で部分文字起こしする。BC emit 直前に `TextBcModel.classify(partial_text, prev=直前のassistant発話)` → `resolve_text_bc` でクラスを C1..C8 に差し替え、差し替え後のクリップ実在も確認する。`none` 高確信は emit せずクールダウンも消費しない。部分テキストは発話ごとの世代 `_partial_epoch` で管理し、発話確定・barge-in・非 listening・start/stop 遷移でも世代を進めてクリアする (transcribe 中に clear された古い結果は破棄、鮮度は snapshot 時刻基準)。モデルは `Session.run()` でバックグラウンド先読みし、解析ループをブロックしない。発話確定・barge-in・非 listening・鮮度切れ・低確信・モデル不在/例外・部分テキストの不在は音響フォールバック。部分 STT スレッドは `BC_TEXT=0`・モデル不在・speechcpp 以外・pytest 中 (`PYTEST_CURRENT_TEST`) は起動せず、バッファ push も行わない。env 値が不正 (非数値/NaN/inf/範囲外) のときは既定値に丸める。
 - BC は `C1..C8` の範囲外やクリップ未存在なら emit しない。`/ws` は Origin が `http://127.0.0.1:8765` / `http://localhost:8765` (ポート込み) 以外なら拒否 (Origin 無しは許可、HTTP は `X-Content-Type-Options: nosniff`)。新しいタブで接続すると既存セッションを追い出して新しい方を採用し、前のタブの WebSocket は close code 4001 で切られる。旧セッションの後片付け (close / engine.close) が終わってから新セッションを開始する。
 - TTS の `_tts_lock` はインスタンス生成のみを保護し、合成の直列化は各バックエンド (`SpeechCppTts` / `IrodoriTts`) の `_lock` が行う。WS の `close()` はスレッド join を `asyncio.to_thread` で行い event loop を止めない。
 

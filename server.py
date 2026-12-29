@@ -501,7 +501,12 @@ class Session:
                         interruptible = not blocked and state in ("thinking", "speaking") and active
                         audio = clean if listening else np.zeros(len(clean), dtype=np.float32)
                         frame = clean
-                        if listening and self._partial_enabled:
+                        if (
+                            listening
+                            and self._partial_enabled
+                            and last_voice is not None
+                            and frame_ts - last_voice <= 0.8
+                        ):
                             self._partial_buf.push(clean)
                         if engine is not None:
                             try:
@@ -633,7 +638,7 @@ class Session:
                                 continue
                             if gate.should_emit(
                                 state=self.get_state(),
-                                now=now,
+                                now=anchor,
                                 last_bc_time=last_bc,
                                 last_voice_time=last_voice,
                                 should_backchannel=should,
@@ -667,7 +672,7 @@ class Session:
                                 if not (CLIPS_DIR / f"{emit_code}.wav").is_file():
                                     LOG.warning("BC clip missing after text resolve: %s", emit_code)
                                     continue
-                                last_bc = now
+                                last_bc = anchor
                                 is_text = resolved["source"] == "text"
                                 if is_text:
                                     name = str(resolved["class"])

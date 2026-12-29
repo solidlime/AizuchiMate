@@ -127,6 +127,50 @@ def test_bc_cooldown_suppresses_second_within_1_2s(monkeypatch, tmp_path):
     assert not [m for m in msgs if m.get("type") == "bc"]
 
 
+def test_bc_gate_uses_audio_timeline_when_analysis_is_delayed(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {2: [dict(BC_INFO)]}
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        orig_feed = engine.feed
+        slept = {"done": False}
+
+        def slow_feed(samples):
+            if not slept["done"]:
+                slept["done"] = True
+                time.sleep(0.8)
+            orig_feed(samples)
+
+        engine.feed = slow_feed
+        ws.send_bytes(_zero())
+        ws.send_bytes(_loud())
+        time.sleep(1.0)
+        msgs = _drain_until_idle(ws)
+    assert [m for m in msgs if m.get("type") == "bc"]
+
+
+def test_partial_buffer_push_only_during_speech(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        sess = server._current
+        assert sess is not None
+        sess._partial_enabled = True
+        r0 = sess._partial_buf.revision
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(0.1)
+        assert sess._partial_buf.revision == r0
+        assert sess._partial_buf.snapshot().size == 0
+        ws.send_bytes(_loud())
+        ws.send_bytes(_loud())
+        time.sleep(0.1)
+        assert sess._partial_buf.revision > r0
+        _drain_until_idle(ws)
+
+
 def test_speaking_feeds_zero_and_no_bc(monkeypatch, tmp_path):
     engine = _setup(monkeypatch, tmp_path)
     monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")

@@ -97,7 +97,23 @@ def test_partial_audio_buffer_trims_oldest_beyond_max():
     assert snap[0] == pytest.approx(160.0)
 
 
+def test_partial_audio_buffer_revision_tracks_changes():
+    buf = text_bc.PartialAudioBuffer(max_sec=1.0)
+    r0 = buf.revision
+    buf.push(np.ones(160, dtype=np.float32))
+    r1 = buf.revision
+    assert r1 > r0
+    buf.snapshot()
+    assert buf.revision == r1
+    buf.push(np.ones(0, dtype=np.float32))
+    assert buf.revision == r1
+    buf.clear()
+    assert buf.revision > r1
+
+
 def test_partial_audio_buffer_env_window(monkeypatch):
+    monkeypatch.delenv("BC_TEXT_PARTIAL_WINDOW_SEC", raising=False)
+    assert text_bc.PartialAudioBuffer()._max_samples == 3 * 16000
     monkeypatch.setenv("BC_TEXT_PARTIAL_WINDOW_SEC", "0.01")
     buf = text_bc.PartialAudioBuffer()
     buf.push(np.ones(320, dtype=np.float32))
@@ -164,6 +180,44 @@ def test_partial_stt_loop_transcribes_and_reports():
     assert got[0][2] == 0
 
 
+def test_partial_stt_loop_skips_without_new_audio():
+    buf = text_bc.PartialAudioBuffer()
+    buf.push(np.ones(8000, dtype=np.float32))
+    calls = []
+    first = threading.Event()
+    second = threading.Event()
+
+    def transcribe(audio):
+        calls.append(audio.size)
+        if len(calls) == 1:
+            first.set()
+        else:
+            second.set()
+        return "テキスト"
+
+    stop = threading.Event()
+    t = threading.Thread(
+        target=text_bc.partial_stt_loop,
+        kwargs=dict(
+            buffer=buf,
+            stop_event=stop,
+            is_listening=lambda: True,
+            transcribe_fn=transcribe,
+            on_text=lambda text, ts, epoch: None,
+            interval=0.005,
+        ),
+        daemon=True,
+    )
+    t.start()
+    assert first.wait(1.0)
+    time.sleep(0.05)
+    assert len(calls) == 1
+    buf.push(np.ones(1600, dtype=np.float32))
+    assert second.wait(1.0)
+    _stop_thread(t, stop)
+    assert len(calls) == 2
+
+
 def test_partial_stt_loop_short_buffer_and_empty_text_ignored():
     buf = text_bc.PartialAudioBuffer()
     buf.push(np.ones(100, dtype=np.float32))
@@ -215,6 +269,7 @@ def test_partial_stt_loop_survives_exceptions():
 
     def boom(audio):
         attempts.append(1)
+        buf.push(np.ones(160, dtype=np.float32))
         raise RuntimeError("stt failed")
 
     stop = threading.Event()
@@ -286,8 +341,8 @@ def test_env_float_guarded_invalid_values(monkeypatch):
     ) == 0.5
     monkeypatch.setenv("BC_TEXT_PARTIAL_WINDOW_SEC", "-1")
     assert text_bc.env_float_guarded(
-        "BC_TEXT_PARTIAL_WINDOW_SEC", 10.0, min_value=0.0, exclusive_min=True
-    ) == 10.0
+        "BC_TEXT_PARTIAL_WINDOW_SEC", 3.0, min_value=0.0, exclusive_min=True
+    ) == 3.0
     monkeypatch.setenv("BC_TEXT_MAX_AGE_SEC", "-0.5")
     assert text_bc.env_float_guarded("BC_TEXT_MAX_AGE_SEC", 2.5, min_value=0.0) == 2.5
     monkeypatch.setenv("BC_TEXT_MAX_AGE_SEC", "inf")
@@ -308,7 +363,7 @@ def test_partial_buffer_survives_bad_window_env(monkeypatch):
     for raw in ("abc", "nan", "inf", "0", "-3"):
         monkeypatch.setenv("BC_TEXT_PARTIAL_WINDOW_SEC", raw)
         buf = text_bc.PartialAudioBuffer()
-        assert buf._max_samples == 10 * 16000
+        assert buf._max_samples == 3 * 16000
 
 
 def test_partial_stt_loop_bad_interval_env_defaults_without_busy_loop(monkeypatch):

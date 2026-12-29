@@ -187,20 +187,26 @@ class PartialAudioBuffer:
     def __init__(self, max_sec: float | None = None, sample_rate: int = SAMPLE_RATE):
         if max_sec is None:
             max_sec = env_float_guarded(
-                "BC_TEXT_PARTIAL_WINDOW_SEC", 10.0, min_value=0.0, exclusive_min=True
+                "BC_TEXT_PARTIAL_WINDOW_SEC", 3.0, min_value=0.0, exclusive_min=True
             )
         else:
             try:
                 max_sec = float(max_sec)
             except (TypeError, ValueError):
-                max_sec = 10.0
+                max_sec = 3.0
             if not math.isfinite(max_sec) or max_sec <= 0:
-                max_sec = 10.0
+                max_sec = 3.0
         self._max_samples = max(1, int(max_sec * sample_rate))
         self._sample_rate = sample_rate
         self._lock = threading.Lock()
         self._chunks: deque[np.ndarray] = deque()
         self._size = 0
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
 
     def push(self, frame) -> None:
         a = np.array(frame, dtype=np.float32, copy=True).ravel()
@@ -220,6 +226,7 @@ class PartialAudioBuffer:
                     self._chunks[0] = first[overflow:]
                     self._size -= overflow
                     overflow = 0
+            self._revision += 1
 
     def snapshot(self) -> np.ndarray:
         with self._lock:
@@ -231,6 +238,7 @@ class PartialAudioBuffer:
         with self._lock:
             self._chunks.clear()
             self._size = 0
+            self._revision += 1
 
 
 def partial_stt_loop(
@@ -256,6 +264,7 @@ def partial_stt_loop(
             interval = 0.5
     min_samples = int(min_sec * SAMPLE_RATE)
     next_t = time.monotonic() + interval
+    last_rev: int | None = None
     while not stop_event.is_set():
         delay = next_t - time.monotonic()
         if delay > 0 and stop_event.wait(delay):
@@ -270,10 +279,14 @@ def partial_stt_loop(
             epoch = int(get_epoch()) if get_epoch is not None else 0
             if not is_listening():
                 continue
+            rev = buffer.revision
+            if rev == last_rev:
+                continue
             audio = buffer.snapshot()
             ts = time.monotonic()
             if audio.size < min_samples:
                 continue
+            last_rev = rev
             text = transcribe_fn(audio)
             if stop_event.is_set():
                 break
