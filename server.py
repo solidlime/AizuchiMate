@@ -6,6 +6,7 @@ from collections import deque
 import logging
 import os
 import queue
+import random
 import re
 import threading
 import time
@@ -26,6 +27,7 @@ from aizuchi.audio import (
     pcm16_to_float32,
     rms,
 )
+from aizuchi import nous
 from aizuchi.maai_bc import BcGate, MaaiBcEngine, interpret_to_bc
 from aizuchi.tts import AUDIO_DIR, split_sentences, get_tts
 
@@ -36,12 +38,19 @@ AUTH_PATH = Path(
     os.environ.get("AIZUCHI_AUTH_JSON")
     or (Path.home() / ".pi" / "agent" / "auth.json")
 )
-CLIP_RE = re.compile(r"^C[1-8]\.wav$")
+CLIP_RE = re.compile(r"^(?:C[1-8]|T[1-4])\.wav$")
 VALID_BC_CODES = {f'C{i}' for i in range(1, 9)}
 AUDIO_RE = re.compile(r"^[A-Za-z0-9_.-]+\.wav$")
 SYSTEM_PROMPT = (
-    "あなたは日本語の音声会話アシスタント。相手の話に自然に短く答える。"
-    "口語で、敬語は使いすぎない。返答は1〜2文、句読点を含め簡潔に。"
+    "音声会話。返答は1〜2文の口語。箇条書き・Markdown・絵文字・括弧の補足は禁止。"
+    "聞き取れない/曖昧なら聞き返す。"
+    "参照コンテキストは自然に必要な分だけ触れ、列挙・読み上げしない。"
+)
+THINK_FILLERS = (
+    ("T1", "うーん…"),
+    ("T2", "ふうん、ちょっと待ってね"),
+    ("T3", "そうだね、考えてみるね"),
+    ("T4", "うん、ちょっと待ってて"),
 )
 
 LOG = logging.getLogger("aizuchi")
@@ -186,9 +195,21 @@ def _llm_attempt(base_url: str, key: str, model: str, messages: list[dict]) -> t
     return content, "", status
 
 
+def _system_prompt(user_text: str) -> str:
+    parts = [nous.persona_prompt(), SYSTEM_PROMPT]
+    context = nous.recall(user_text)
+    if context:
+        parts.append(context)
+    return "\n\n".join(parts)
+
+
 def generate_reply(history: list[dict], user_text: str) -> str:
     base_url, key, model = _llm_settings()
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history, {"role": "user", "content": user_text}]
+    messages = [
+        {"role": "system", "content": _system_prompt(user_text)},
+        *history,
+        {"role": "user", "content": user_text},
+    ]
     last_reason = "unknown"
     for attempt in range(2):
         content, reason, status = _llm_attempt(base_url, key, model, messages)
@@ -236,8 +257,6 @@ class Session:
         self.active = False
         self._gen = 0
         self._state_lock = threading.Lock()
-        self._slot_lock = threading.Lock()
-        self._slot_released = False
         self._vad_reset = threading.Event()
         self._stop = threading.Event()
         self.mic_q: queue.Queue = queue.Queue()
@@ -248,6 +267,8 @@ class Session:
         self.analysis_thread: threading.Thread | None = None
         self.turn_thread: threading.Thread | None = None
         self.sender_task: asyncio.Task | None = None
+        self.done = threading.Event()
+        self._evict_event: asyncio.Event | None = None
 
     def emit(self, msg: dict) -> None:
         loop = self.loop
@@ -312,6 +333,11 @@ class Session:
         pending_ts: deque[float] = deque(maxlen=128)
         recent: deque[tuple[float, np.ndarray]] = deque(maxlen=int(round(2.0 / FRAME_SEC)))
         barge_run: list[tuple[float, np.ndarray]] = []
+        delays = _think_filler_delays()
+        thinking_anchor: float | None = None
+        thinking_gen: int | None = None
+        filler_idx = 0
+        last_filler: str | None = None
         while not self._stop.is_set():
             try:
                 item = None
@@ -365,6 +391,8 @@ class Session:
                                 recent.clear()
                                 barge_run = []
                                 if triggered:
+                                    thinking_anchor = None
+                                    filler_idx = 0
                                     if self._vad_reset.is_set():
                                         detector.reset()
                                         self._vad_reset.clear()
@@ -384,6 +412,10 @@ class Session:
                             with self._state_lock:
                                 if self.active and self._gen == gen and self.state == "listening":
                                     self._apply_state_locked("thinking")
+                                    thinking_anchor = last_voice if last_voice is not None else frame_ts
+                                    thinking_gen = gen
+                                    filler_idx = 0
+                                    last_filler = None
                                     self.emit({"type": "state", "value": "thinking"})
                                     if utt is not None and len(utt) > 0:
                                         self.turn_q.put(
@@ -403,6 +435,26 @@ class Session:
                     except Exception as exc:
                         LOG.warning("BC poll failed: %s", type(exc).__name__)
                         infos = []
+                with self._state_lock:
+                    state_now = self.state
+                    active_now = self.active
+                    gen_now = self._gen
+                if state_now != "thinking" or not active_now or thinking_gen != gen_now:
+                    thinking_anchor = None
+                    filler_idx = 0
+                elif delays and thinking_anchor is not None and filler_idx < len(delays):
+                    if time.monotonic() - thinking_anchor >= delays[filler_idx]:
+                        choices = [(c, t) for c, t in THINK_FILLERS if c != last_filler]
+                        code, text = random.choice(choices)
+                        if not (CLIPS_DIR / f"{code}.wav").is_file():
+                            LOG.warning("filler clip missing: %s", code)
+                            filler_idx += 1
+                        else:
+                            with self._state_lock:
+                                if self.active and self._gen == gen_now and self.state == "thinking":
+                                    self.emit({"type": "filler", "url": f"/clips/{code}.wav", "text": text})
+                                    filler_idx += 1
+                                    last_filler = code
                 if item is None and not infos:
                     with self._state_lock:
                         hot = self.active and self.state == "listening"
@@ -548,16 +600,41 @@ class Session:
         except asyncio.CancelledError:
             pass
 
-    def release_slot(self) -> None:
-        with self._slot_lock:
-            if self._slot_released:
+    async def _close_ws(self, code: int) -> None:
+        ws = self.ws
+        if ws is not None:
+            try:
+                await ws.close(code=code)
+            except Exception:
+                pass
+
+    async def evict(self) -> None:
+        self._stop.set()
+        loop = self.loop
+        event = self._evict_event
+        if loop is not None and event is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+        with self._state_lock:
+            self.active = False
+            self._gen += 1
+        if loop is not None and not loop.is_closed():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self._close_ws(4001), loop)
+                await asyncio.wrap_future(fut)
                 return
-            self._slot_released = True
-        _release_session_slot()
+            except Exception:
+                pass
+        await self._close_ws(4001)
 
     async def run(self, ws: WebSocket) -> None:
         self.ws = ws
         self.loop = asyncio.get_running_loop()
+        self._evict_event = asyncio.Event()
+        if self._stop.is_set():
+            self._evict_event.set()
         self.sender_task = asyncio.create_task(self._sender_loop())
         try:
             self.engine = await asyncio.to_thread(create_bc_engine)
@@ -568,9 +645,23 @@ class Session:
         self.turn_thread = threading.Thread(target=self._turn_loop, daemon=True)
         self.analysis_thread.start()
         self.turn_thread.start()
+        evict_event = self._evict_event
+        assert evict_event is not None
+        evict_task = asyncio.create_task(evict_event.wait())
         try:
             while True:
-                msg = await ws.receive()
+                recv_task = asyncio.create_task(ws.receive())
+                done, _ = await asyncio.wait(
+                    {recv_task, evict_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if evict_task in done:
+                    recv_task.cancel()
+                    try:
+                        await recv_task
+                    except BaseException:
+                        pass
+                    break
+                msg = recv_task.result()
                 if msg["type"] == "websocket.disconnect":
                     break
                 if msg.get("bytes") is not None:
@@ -585,7 +676,12 @@ class Session:
         except WebSocketDisconnect:
             pass
         finally:
-            self.release_slot()
+            if not evict_task.done():
+                evict_task.cancel()
+            try:
+                await evict_task
+            except BaseException:
+                pass
             await self.close()
 
     async def close(self) -> None:
@@ -614,8 +710,24 @@ class Session:
 
 
 _LOCAL_ORIGIN_HOSTS = {"localhost", "127.0.0.1", "::1"}
-_sessions_lock = threading.Lock()
-_active_sessions = 0
+_current: Session | None = None
+_session_lock = threading.Lock()
+
+
+def _think_filler_delays() -> list[float]:
+    raw = os.environ.get("THINK_FILLER_DELAYS", "1.2,3.5,7.0").strip()
+    if not raw:
+        return []
+    out: list[float] = []
+    for part in raw.split(","):
+        try:
+            val = float(part)
+        except ValueError:
+            continue
+        if val > 0:
+            out.append(val)
+    out.sort()
+    return out
 
 
 def _origin_allowed(origin: str | None, host: str | None = None) -> bool:
@@ -636,21 +748,6 @@ def _origin_allowed(origin: str | None, host: str | None = None) -> bool:
     return parts.scheme == "http" and parts.hostname in _LOCAL_ORIGIN_HOSTS
 
 
-def _acquire_session_slot() -> bool:
-    global _active_sessions
-    with _sessions_lock:
-        if _active_sessions >= 1:
-            return False
-        _active_sessions += 1
-        return True
-
-
-def _release_session_slot() -> None:
-    global _active_sessions
-    with _sessions_lock:
-        _active_sessions = max(0, _active_sessions - 1)
-
-
 @app.middleware("http")
 async def _nosniff(request, call_next):
     response = await call_next(request)
@@ -660,19 +757,30 @@ async def _nosniff(request, call_next):
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
+    global _current
     if not _origin_allowed(ws.headers.get("origin"), ws.headers.get("host")):
         await ws.close(code=1008)
         return
-    if not _acquire_session_slot():
-        await ws.accept()
-        await ws.close(code=4224)
-        return
-    session = Session()
+    await ws.accept()
+    while True:
+        with _session_lock:
+            old = _current
+            if old is None:
+                session = Session()
+                _current = session
+                break
+        await old.evict()
+        await asyncio.to_thread(old.done.wait)
+        with _session_lock:
+            if _current is old:
+                _current = None
     try:
-        await ws.accept()
         await session.run(ws)
     finally:
-        session.release_slot()
+        session.done.set()
+        with _session_lock:
+            if _current is session:
+                _current = None
 
 
 @app.on_event("shutdown")

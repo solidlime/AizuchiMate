@@ -24,7 +24,7 @@ class FakeBcEngine:
         self.feeds = []
         self._infos = []
         self.infos_by_feed = {}
-        self.every = None
+        self.every: int | None = None
         self._count = 0
 
     def feed(self, samples):
@@ -50,6 +50,10 @@ def _setup(monkeypatch, tmp_path, engine=None):
     monkeypatch.setattr(server, "CLIPS_DIR", tmp_path)
     for i in range(1, 9):
         (tmp_path / f"C{i}.wav").write_bytes(b"RIFFxxxx")
+    for i in range(1, 5):
+        (tmp_path / f"T{i}.wav").write_bytes(b"RIFFxxxx")
+    monkeypatch.setenv("AIZUCHI_NOUS_JSON", str(tmp_path / "no-nous.json"))
+    monkeypatch.setenv("THINK_FILLER_DELAYS", "")
     monkeypatch.setattr(server, "transcribe", lambda audio: "こんにちは")
     monkeypatch.setattr(server, "generate_reply", lambda history, text: "やあ。")
     say_wav = tmp_path / "say.wav"
@@ -222,17 +226,17 @@ def test_bad_origin_rejected_before_engine_load(monkeypatch, tmp_path):
             ws.receive_json()
 
 
-def test_single_connection_limit_rejects_new_with_4224(monkeypatch, tmp_path):
+def test_new_connection_evicts_old_with_4001(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws1:
         _start(ws1)
         with client.websocket_connect("/ws") as ws2:
+            _start(ws2)
             with pytest.raises(WebSocketDisconnect) as ei:
-                ws2.receive_json()
-            assert ei.value.code == 4224
-        ws1.send_json({"type": "stop"})
-        assert ws1.receive_json() == {"type": "state", "value": "idle"}
+                while True:
+                    ws1.receive_json()
+            assert ei.value.code == 4001
 
 
 def test_out_of_range_bc_code_skipped(monkeypatch, tmp_path):
@@ -248,36 +252,111 @@ def test_out_of_range_bc_code_skipped(monkeypatch, tmp_path):
     assert not [m for m in msgs if m.get("type") == "bc"]
 
 
-def test_slot_released_before_close_join(monkeypatch):
-    server._active_sessions = 0
-    assert server._acquire_session_slot()
-    monkeypatch.setattr(server, "create_bc_engine", lambda: FakeBcEngine())
-    session = server.Session()
-    close_started = threading.Event()
-    release_close = threading.Event()
+def test_new_session_starts_after_old_cleanup(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    events = []
 
-    async def blocking_close():
-        close_started.set()
-        await asyncio.to_thread(release_close.wait, 2.0)
+    class OrderEngine(FakeBcEngine):
+        def __init__(self, idx):
+            super().__init__()
+            self.idx = idx
 
-    monkeypatch.setattr(session, "close", blocking_close)
+        def close(self):
+            events.append(f"close_start_{self.idx}")
+            time.sleep(0.1)
+            events.append(f"close_end_{self.idx}")
 
-    class FakeWs:
-        async def receive(self):
-            return {"type": "websocket.disconnect"}
+    engines = []
 
-        async def send_json(self, msg):
-            pass
+    def make_engine():
+        idx = len(engines)
+        events.append(f"create_{idx}")
+        engine = OrderEngine(idx)
+        engines.append(engine)
+        return engine
 
-    t = threading.Thread(target=lambda: asyncio.run(session.run(FakeWs())), daemon=True)
-    t.start()
-    try:
-        assert close_started.wait(2.0)
-        assert server._acquire_session_slot() is True
-    finally:
-        release_close.set()
-        t.join(3.0)
-        server._active_sessions = 0
+    monkeypatch.setattr(server, "create_bc_engine", make_engine)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws1:
+        _start(ws1)
+        with client.websocket_connect("/ws") as ws2:
+            _start(ws2)
+            assert events == ["create_0", "close_start_0", "close_end_0", "create_1"]
+
+
+def test_thinking_filler_emits_on_schedule(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("THINK_FILLER_DELAYS", "0.05,0.1")
+    release = threading.Event()
+
+    def slow_reply(history, text):
+        release.wait(3.0)
+        return "やあ。"
+
+    monkeypatch.setattr(server, "generate_reply", slow_reply)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        fillers = []
+        while len(fillers) < 2:
+            msg = ws.receive_json()
+            if msg.get("type") == "filler":
+                assert msg["url"] in {f"/clips/T{i}.wav" for i in range(1, 5)}
+                assert isinstance(msg.get("text"), str) and msg["text"]
+                fillers.append(msg)
+        release.set()
+        _drain_until_idle(ws)
+
+
+def test_fast_reply_has_no_late_filler(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("THINK_FILLER_DELAYS", "0.5,1.0")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        seen = []
+        while True:
+            msg = ws.receive_json()
+            seen.append(msg)
+            if msg.get("type") == "say":
+                break
+        assert not [m for m in seen if m.get("type") == "filler"]
+
+
+def test_thinking_filler_disabled_when_delays_empty(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("THINK_FILLER_DELAYS", "")
+
+    def slow_reply(history, text):
+        time.sleep(0.25)
+        return "やあ。"
+
+    monkeypatch.setattr(server, "generate_reply", slow_reply)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        seen = []
+        while True:
+            msg = ws.receive_json()
+            seen.append(msg)
+            if msg.get("type") == "say":
+                break
+        assert not [m for m in seen if m.get("type") == "filler"]
 
 
 def test_bargein_during_speaking_flushes_and_processes_new_turn(monkeypatch, tmp_path):

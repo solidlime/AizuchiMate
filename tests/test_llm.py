@@ -27,6 +27,8 @@ def _auth(tmp_path, monkeypatch):
     p = tmp_path / "auth.json"
     p.write_text(json.dumps({"litellm": {"key": "sk-test-do-not-log"}}), encoding="utf-8")
     monkeypatch.setattr(server, "AUTH_PATH", p)
+    monkeypatch.setenv("AIZUCHI_NOUS_JSON", str(tmp_path / "no-nous.json"))
+    server.nous.clear_cache()
     monkeypatch.delenv("AIZUCHI_LLM_MODEL", raising=False)
     monkeypatch.delenv("AZUCHI_LLM_MODEL", raising=False)
 

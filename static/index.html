@@ -251,6 +251,8 @@
           if (msg.clip) enqueue(msg.clip, "bc");
         } else if (msg.type === "say") {
           if (msg.url) enqueue(msg.url, "say");
+        } else if (msg.type === "filler") {
+          if (msg.url) enqueue(msg.url, "filler");
         } else if (msg.type === "error") {
           addLine("error", "エラー: " + msg.message);
         }
@@ -264,8 +266,8 @@
           $toggle.textContent = "会話を始める";
           $toggle.classList.remove("stop");
           $toggle.disabled = false;
-          const closeMsg = ev && ev.code === 4224
-            ? "別のタブで会話中です。少し待って再度お試しください"
+          const closeMsg = ev && ev.code === 4001
+            ? "別のタブで会話が始まりました"
             : ev && ev.code === 1008
             ? "このページからは接続できません（Origin拒否）"
             : "";

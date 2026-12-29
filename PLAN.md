@@ -87,3 +87,22 @@ aizuchi-voice/
 - UI は CDN なし、日本語。
 - 応答は口語・1〜3文。システムプロンプトで「短く自然に、敬語は使いすぎない」等。
 - 禁止操作: git push --force / commit --no-verify など。
+
+
+## v3追加: ヘルタ人格・Nous記憶・応答待ちfiller
+
+### 実装済み (v3)
+- タブ占有率バグ修正: 同時接続 1 本制限 (4224) を廃止し「最後の接続が勝つ」方式へ。新規 `/ws` 接続で既存セッションを `evict` (旧 ws を close code 4001、`_stop` / active=False) し、旧セッションの finally 完了 (`Session.done`) を待ってから新 Session を `_current` に登録する。
+- ヘルタ人格 + Nous 接続 (`aizuchi/nous.py`): `GET /api/chat/{persona}/config` の `system_prompt` を TTL 600s キャッシュ、失敗時はローカル fallback。`GET /api/search/{persona}?q=...&limit=3` の `injection` のみを使用。設定は `~/.pi/agent/nous.json` (`AIZUCHI_NOUS_JSON` で上書き)、鍵はログ・コードに出さない。`generate_reply(history, user_text)` のシグネチャは維持し、system = persona + 音声スタイル + recall。
+- 応答待ち filler: `thinking` 開始時に `last_voice` をアンカーとして `THINK_FILLER_DELAYS` (既定 `1.2,3.5,7.0`) で `filler` イベントを送出。クリップは `scripts/make_think_clips.py` でヘルタ声の `clips/T1..T4.wav` を事前生成。クライアントは bc/say/filler を同じ直列キューで再生。
+
+### Nous 記憶処理計画 (書き戻し)
+現ターンは **recall のみ** (読み出しのみで書き込みなし)。会話の応答パスに書き込みを載せず、遅延を出さないため、書き戻しは disconnect 後またはバックグラウンド処理で段階導入する。
+
+- **Phase 1: 会話ログ保存**
+  - セッションの user/assistant 発話をローカル JSONL (`data/voice_sessions/<session_id>.jsonl`) に追記保存する。応答生成・TTS のクリティカルパスからは外し、非同期または disconnect 後にフラッシュする。`data/` は gitignore 対象。
+- **Phase 2: セッション終了後の事実抽出と記憶書き戻し**
+  - disconnect 後 (またはバックグラウンド worker) にローカル LLM で会話ログから「新しく覚えた事実・好み・約束」を抽出する。
+  - 抽出した候補は既存の記憶検索 (Nous search) で重複排除し、新規分だけ `POST /api/memories/herta` に `{content, importance, tags:["voice"]}` で登録する (Nous API)。失敗は黙って諦め、会話・ログを壊さない。鍵・Authorization はログに出さない。
+- **Phase 3: 感情・状態連携**
+  - 感情・状態の `update_context` 連携は Phase 1/2 と切り離して別途設計・導入する。Phase 2 までが安定するまで応答パスには影響させない。
