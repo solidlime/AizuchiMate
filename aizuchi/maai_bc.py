@@ -1,11 +1,34 @@
 from __future__ import annotations
 
+import logging
 import os
 import queue
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+LOG = logging.getLogger(__name__)
+
+
+def _round_list(values) -> list[float]:
+    seq = values.tolist() if hasattr(values, "tolist") else list(values)
+    return [round(float(x), 4) for x in seq]
+
+
+def _extract_signals(result: dict[str, Any]) -> dict[str, Any]:
+    vap = result.get("vap") or {}
+    nod = result.get("nod") or {}
+    return {
+        "vap": {
+            "p_now": _round_list(vap.get("p_now", [])),
+            "p_future": _round_list(vap.get("p_future", [])),
+            "vad": _round_list(vap.get("vad", [])),
+        },
+        "nod": {
+            k: round(float(nod.get(k, 0.0)), 4)
+            for k in ("p_bc", "p_nod_short", "p_nod_long", "p_nod_long_p")
+        },
+    }
 
 
 class BcGate:
@@ -111,10 +134,61 @@ class MaaiBcEngine:
             default_medium = ROOT / "vendor" / "maai_models" / "vap_bc_type_v3_medium_jp.pt"
             if default_medium.is_file():
                 local_model = str(default_medium)
-        if local_model:
-            extra["local_model"] = local_model
         self.chunk_user = MaaiInput.Chunk()
         self.chunk_system = MaaiInput.Chunk()
+        self._combined = False
+        self._bc_buf: list[dict[str, Any]] = []
+        self._sig_buf: list[dict[str, Any]] = []
+        if os.environ.get("MAAI_COMBINED", "1") != "0":
+            models_dir = ROOT / "vendor" / "maai_models"
+            bc_path = local_model or str(models_dir / "vap_bc_type_v3_medium_jp.pt")
+            vap_path = os.environ.get("MAAI_VAP_MODEL") or str(models_dir / "vap_v3_medium_mc_jp.pt")
+            nod_path = (
+                os.environ.get("MAAI_NOD_MODEL")
+                or str(models_dir / "vap-nod_mimi_state_dict_erica_12.5hz_20000msec.pt")
+            )
+            paths = (bc_path, vap_path, nod_path)
+            missing = [p for p in paths if not Path(p).is_file()]
+            if not missing:
+                self._combined = True
+                self.model = maai.MaaiMultiple(
+                    configs=[
+                        {
+                            "mode": "bc_type",
+                            "lang": lang,
+                            "model_type": "ver3",
+                            "size": "medium",
+                            "label": "bc_type",
+                            "local_model": bc_path,
+                        },
+                        {
+                            "mode": "vap",
+                            "lang": lang,
+                            "model_type": "ver3",
+                            "size": "medium",
+                            "label": "vap",
+                            "local_model": vap_path,
+                        },
+                        {
+                            "mode": "nod",
+                            "lang": lang,
+                            "model_type": "normal-ver2",
+                            "label": "nod",
+                            "local_model": nod_path,
+                        },
+                    ],
+                    audio_ch1=self.chunk_user,
+                    audio_ch2=self.chunk_system,
+                    frame_rate=12.5,
+                    context_len_sec=20,
+                    device=device or os.environ.get("MAAI_DEVICE", "cpu"),
+                    **extra,
+                )
+                self.model.start()
+                return
+            LOG.warning("MaAI combined models missing, falling back to legacy: %s", missing)
+        if local_model:
+            extra["local_model"] = local_model
         self.model = maai.Maai(
             mode="bc_type",
             lang=lang,
@@ -134,15 +208,19 @@ class MaaiBcEngine:
         self.chunk_user.put_chunk(a)
         self.chunk_system.put_chunk(np.zeros_like(a))
 
-    def poll(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
+    def _drain(self) -> None:
         while True:
             try:
                 result = self.model.result_dict_queue.get_nowait()
             except queue.Empty:
                 break
+            if self._combined:
+                try:
+                    self._sig_buf.append(_extract_signals(result))
+                except Exception:
+                    pass
             try:
-                out.append(
+                self._bc_buf.append(
                     self.model.interpret_bc_type(
                         result,
                         top_k=self._top_k,
@@ -151,6 +229,19 @@ class MaaiBcEngine:
                 )
             except Exception:
                 continue
+
+    def poll(self) -> list[dict[str, Any]]:
+        self._drain()
+        out = self._bc_buf
+        self._bc_buf = []
+        return out
+
+    def poll_signals(self) -> list[dict[str, Any]]:
+        if not self._combined:
+            return []
+        self._drain()
+        out = self._sig_buf
+        self._sig_buf = []
         return out
 
     def close(self) -> None:

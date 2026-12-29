@@ -35,7 +35,15 @@ STT は既定で faster-whisper `large-v3` / CUDA / int8_float16。ロード失�
 
 ### MaAI モデル
 
-既定の BC エンジンは `size=medium` / `device=cpu`。`vendor/maai_models/vap_bc_type_v3_medium_jp.pt` が存在すれば `local_model` として読み込む (オフライン可)。無い場合は maai が HF から自動 DL する。チェックポイントは `maai-kyoto/vap_bc_type_jp` の `vap_bc_type_v3_medium_jp.pt` を配置する。
+既定では `MaaiMultiple` で 3 モデルを同時に動かす (`MAAI_COMBINED=1`、既定): bc_type v3 medium (22ms) + VAP v3 medium (22ms) + nod normal-ver2 (~20ms)。`device=cpu`、`frame_rate=12.5` (80ms/frame)、`context_len_sec=20`。必要な `vendor/maai_models/` のファイル:
+
+- `vap_bc_type_v3_medium_jp.pt` (bc_type、`MAAI_LOCAL_MODEL` で上書き可)
+- `vap_v3_medium_mc_jp.pt` (vap、`MAAI_VAP_MODEL` で上書き可)
+- `vap-nod_mimi_state_dict_erica_12.5hz_20000msec.pt` (nod、`MAAI_NOD_MODEL` で上書き可)
+
+3 ファイルのいずれかが無い場合は warning を出して従来の単一 `Maai(mode="bc_type")` にフォールバックする。combined の 3 モデルは medium 固定なので、`MAAI_LOCAL_MODEL` / `MAAI_VAP_MODEL` で上書きする場合も medium チェックポイントを指定すること。ロードは 15 秒前後 (HF キャッシュ済み; 初回 DL 時はもう少し長い)、推論は 1 frame (80ms 音声) あたり実測 mean 67.9 / median 63.0 / max 172ms (CPU)。軽量な従来構成に戻すには `MAAI_COMBINED=0` を指定する (`MAAI_SIZE` / `MAAI_NEMOTRON_DIR` 等の従来設定がそのまま効く)。
+
+単一モデル (`MAAI_COMBINED=0`) の既定は `size=medium` / `device=cpu`。`vendor/maai_models/vap_bc_type_v3_medium_jp.pt` が存在すれば `local_model` として読み込む (オフライン可)。無い場合は maai が HF から自動 DL する。チェックポイントは `maai-kyoto/vap_bc_type_jp` の `vap_bc_type_v3_medium_jp.pt` を配置する。
 
 `medium+` (Mimi + Nemotron) を使う場合は `MAAI_SIZE=medium+` を指定。Windows の symlink 問題回避のため Nemotron ONNX の実体を `vendor/maai_nemotron/` に置く。必須ファイルは `ring_nb8.onnx`, `ring_nb8.onnx.data`, `ring_state.pt`。`MAAI_NEMOTRON_DIR` で別ディレクトリを指定可能。
 
@@ -103,9 +111,13 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `BARGEIN_DEADTIME_SEC` | `0.4` | barge-in で flush した後、残留エコーが抜けるまで VAD/TurnDetector/BC/barge-in を止める時間 |
 | `BC_COOLDOWN_SEC` | `1.2` | BC の最小間隔 |
 | `BC_TIMING_THRESHOLD` | `0.5` | `interpret_bc_type` の `timing_threshold` |
-| `MAAI_SIZE` | `medium` | MaAI サイズ (`medium+` も可) |
+| `MAAI_COMBINED` | `1` | `1` で bc_type+vap+nod の 3 モデル同時 (`MaaiMultiple`)、`0` で従来の単一 bc_type |
+| `MAAI_SIZE` | `medium` | MaAI サイズ (`medium+` も可、単一モデル時) |
 | `MAAI_DEVICE` | `cpu` | MaAI デバイス |
-| `MAAI_LOCAL_MODEL` | (medium は `vendor/maai_models/vap_bc_type_v3_medium_jp.pt` があれば自動) | ローカルチェックポイント |
+| `MAAI_LOCAL_MODEL` | (medium は `vendor/maai_models/vap_bc_type_v3_medium_jp.pt` があれば自動) | ローカルチェックポイント (bc_type) |
+| `MAAI_VAP_MODEL` | `vendor/maai_models/vap_v3_medium_mc_jp.pt` | VAP ローカルチェックポイント (combined 時) |
+| `MAAI_NOD_MODEL` | `vendor/maai_models/vap-nod_mimi_state_dict_erica_12.5hz_20000msec.pt` | nod ローカルチェックポイント (combined 時) |
+| `VAP_NOD_EVENT_INTERVAL_SEC` | `0.4` | `signals` (vap/nod) イベントの最小送信間隔 (秒) |
 | `MAAI_NEMOTRON_DIR` | `vendor/maai_nemotron` | MaAI ONNX 実体ディレクトリ |
 | `MAAI_MIMI_THREADS` / `MAAI_NEMOTRON_THREADS` / `MAAI_ALLOW_SPINNING` / `MAAI_NEMOTRON_PRECISION` | 未設定 (maai 既定) | CPU 推論チューニング用 (任意) |
 | `TTS_BACKEND` | `speechcpp` | `speechcpp` (既定) / `irodori` (Python fallback) / `stub` |
@@ -163,7 +175,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `thinking`/`speaking` 中はマイク音声を VAD/MaAI に渡さない (同じ長さのゼロを投入。BC 抑制も兼ねる)。応答再生後、クライアントの `playback_done` で `listening` に戻る。
 - 割り込み会話 (barge-in): `thinking`/`speaking` 中も mic フレームは受信し、直近 ~2 秒を ring buffer に保持する。RMS > `BARGEIN_THRESHOLD` の連続音声が `BARGEIN_MIN_SPEECH_SEC` 以上に達したら、`_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit する。拾った発話フレームは ring buffer から VAD に push し直し、そのまま新しい user turn として処理する。クライアントは `flush` 受信で再生中の音声とキューを破棄し (`playback_done` は送らない)、ログに「（割り込み）」を出す。
 - エコーキャンセル: クライアントは再生開始時に `playback_start` (`url`, `kind`) を送り、サーバは WAV (`/clips/<name>` / `/audio/<name>`) を 16kHz mono float32 で参照として `EchoCanceller` に渡す。解析ループはマイクフレームを常に `EchoCanceller.process` に通した後の音声を VAD / TurnDetector / BC engine / barge-in 判定に使う。参照が無い・終了後はバイパス。barge-in 発火で `stop_reference()` して `BARGEIN_DEADTIME_SEC` のデッドタイムに入り、その間のフレームは VAD/TurnDetector/BC/barge-in に入れない (BC engine にはゼロを feed)。
-- サーバ→クライアント JSON イベント: `state`, `bc`, `user_text`, `assistant_text`, `say`, `flush`, `error`。
+- サーバ→クライアント JSON イベント: `state`, `bc`, `signals`, `user_text`, `assistant_text`, `say`, `flush`, `error`。`signals` は combined モード時のみ、`listening` かつ active の間 `VAP_NOD_EVENT_INTERVAL_SEC` 間隔で最新フレームの vap (`p_now`/`p_future`/`vad` 各2話者) と nod (`p_bc`/`p_nod_short`/`p_nod_long`/`p_nod_long_p`) を載せる。
 - BC は `listening` かつ直近 0.3s にユーザー発話 (RMS>threshold) があり、前回 BC から 1.2s 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms` を含む。サーバは音声を合成せずパスだけを送る。
 - Nous 連携: system メッセージ = `persona_prompt()` + 音声スタイル指示 + (`recall(user_text)` があれば区切って添付)。ユーザーターンごとに recall を 1 回呼び、失敗・タイムアウトは握りつぶして通常応答を続ける。
 - 解析スレッドはキュー待ちで寝ずに非ブロッキング poll (0.5ms) で MaAI 結果を拾う (Windows のブロッキング timeout による ~15ms 遅延を回避)。`engine` 無し/待機中も必ず sleep し、例外は info 単位・ループ単位でログして継続する。
@@ -228,13 +240,14 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-62 passed。内訳:
+97 passed。内訳:
 
 - `tests/test_vad.py` — VAD境界 (無音→発話→無音、ゼロ入力は無視)
 - `tests/test_aec.py` — 遅延エコー除去 (ERLE 10dB 以上)・二重発話の保持・参照なし/停止後バイパス
 - `tests/test_stt_filter.py` — Whisper segment フィルタ (no_speech/logprob/compression_ratio/幻聴フレーズ/通常採用/閾値 env 上書き)
 - `tests/test_sentence_split.py` — 文分割 (句点・感嘆・疑問・記号なし)
 - `tests/test_bc_gate.py` — BCゲート (クールダウン1.2s、speaking中抑制、発話窓)
+- `tests/test_maai_combined.py` — MaaiMultiple 3モデル構成 (config内容、poll/poll_signals の順不同・numpy→float変換、MAAI_COMBINED=0 legacy、モデル欠損フォールバック)
 - `tests/test_ws_protocol.py` — WSプロトコル状態遷移 (fake engine/TTS/LLM)
 - `tests/test_server_bc.py` — サーバ BC 経路 (発火・1.2s クールダウン・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・新接続で旧セッション 4001 追い出し・旧後片付け後の新セッション開始・範囲外 BC skip・barge-in 発火/新ターン処理・短い物音では不発火・thinking 中 barge-in で旧応答無効化・filler 非 emit と JSONL 会話ログ・barge-in 後デッドタイム・playback_start の参照ロードと AEC 経由処理・stt_dropped/user_text 追加フィールド)
 - `tests/test_nous.py` — Nous config キャッシュ・失敗時 fallback と空 recall・nous.json 無し/無効化・generate_reply の persona+injection 注入・Nous 失敗時も通常応答

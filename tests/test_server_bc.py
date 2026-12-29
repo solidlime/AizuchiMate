@@ -720,6 +720,7 @@ def test_bc_texts_sync_with_make_bc_clips():
 
     path = server.ROOT / "scripts" / "make_bc_clips.py"
     spec = importlib.util.spec_from_file_location("make_bc_clips", path)
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.CLIPS == server.BC_TEXTS
@@ -751,3 +752,106 @@ def test_bargein_after_bounded_aec_warmup_without_echo(monkeypatch, tmp_path):
                 flush = True
         _drain_until_idle(ws)
     assert flush
+
+
+
+class FakeSignalEngine(FakeBcEngine):
+    def __init__(self):
+        super().__init__()
+        self._signals = []
+        self.signal_every: int | None = None
+        self._scount = 0
+
+    def feed(self, samples):
+        super().feed(samples)
+        self._scount += 1
+        if self.signal_every and self._scount % self.signal_every == 0:
+            self._signals.append(
+                {
+                    "vap": {"p_now": [0.1, 0.2], "p_future": [0.3, 0.4], "vad": [0.5, 0.6]},
+                    "nod": {"p_bc": 0.7, "p_nod_short": 0.8, "p_nod_long": 0.9, "p_nod_long_p": 0.0},
+                }
+            )
+
+    def poll_signals(self):
+        out = list(self._signals)
+        self._signals.clear()
+        return out
+
+
+def test_signals_event_emitted_and_logged(monkeypatch, tmp_path):
+    engine = FakeSignalEngine()
+    engine.signal_every = 1
+    _setup(monkeypatch, tmp_path, engine)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    sigs = [m for m in msgs if m.get("type") == "signals"]
+    assert len(sigs) == 1
+    assert sigs[0]["vap"]["p_now"] == [0.1, 0.2]
+    assert sigs[0]["nod"]["p_bc"] == 0.7
+    files = list((tmp_path / "sessions").glob("*.jsonl"))
+    assert files
+    logged = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+    assert any(r.get("type") == "signals" for r in logged)
+
+
+def test_signals_event_throttled(monkeypatch, tmp_path):
+    engine = FakeSignalEngine()
+    engine.signal_every = 1
+    _setup(monkeypatch, tmp_path, engine)
+    monkeypatch.setenv("VAP_NOD_EVENT_INTERVAL_SEC", "10")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        time.sleep(0.1)
+        ws.send_bytes(_loud())
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    sigs = [m for m in msgs if m.get("type") == "signals"]
+    assert len(sigs) == 1
+
+
+def test_signals_dropped_during_deadtime(monkeypatch, tmp_path):
+    engine = FakeSignalEngine()
+    engine.signal_every = 1
+    _setup(monkeypatch, tmp_path, engine)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("BARGEIN_DEADTIME_SEC", "0.5")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _reach_speaking(ws)
+        for _ in range(11):
+            ws.send_bytes(_loud())
+        msgs = []
+        flush_idx = listen_idx = None
+        while flush_idx is None or listen_idx is None:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "flush" and flush_idx is None:
+                flush_idx = len(msgs) - 1
+            elif m == {"type": "state", "value": "listening"} and flush_idx is not None and listen_idx is None:
+                listen_idx = len(msgs) - 1
+        engine._signals.clear()
+        ws.send_bytes(_loud())
+        time.sleep(0.2)
+        msgs += _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "signals"]
+
+
+def test_signals_not_emitted_when_not_listening(monkeypatch, tmp_path):
+    engine = FakeSignalEngine()
+    _setup(monkeypatch, tmp_path, engine)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _reach_speaking(ws)  # now state == "speaking"
+        engine.signal_every = 1
+        ws.send_bytes(_loud())
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "signals"]

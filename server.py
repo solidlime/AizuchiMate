@@ -352,6 +352,8 @@ class Session:
         bargein_min_samples = float(os.environ.get("BARGEIN_MIN_SPEECH_SEC", "0.4")) * SAMPLE_RATE
         deadtime_sec = _env_float("BARGEIN_DEADTIME_SEC", 0.4)
         deadtime_until = 0.0
+        signal_interval = _env_float("VAP_NOD_EVENT_INTERVAL_SEC", 0.4)
+        last_signal: float | None = None
         aec = EchoCanceller()
         engine = self.engine
         last_bc: float | None = None
@@ -463,15 +465,40 @@ class Session:
                                                 )
                                             )
                 infos = []
+                signals: list[dict] = []
                 if engine is not None:
                     try:
                         infos = engine.poll()
                     except Exception as exc:
                         LOG.warning("BC poll failed: %s", type(exc).__name__)
                         infos = []
+                    poll_signals = getattr(engine, "poll_signals", None)
+                    if callable(poll_signals):
+                        try:
+                            polled = poll_signals()
+                            signals = polled if isinstance(polled, list) else []
+                        except Exception as exc:
+                            LOG.warning("signal poll failed: %s", type(exc).__name__)
+                            signals = []
                 if blocked or aec.suppress_detection:
                     infos = []
+                    signals = []
                     pending_ts.clear()
+                if signals:
+                    now = time.monotonic()
+                    if last_signal is None or (now - last_signal) >= signal_interval:
+                        with self._state_lock:
+                            sig_ok = self.active and self.state == "listening"
+                        if sig_ok:
+                            last_signal = now
+                            sig = signals[-1]
+                            self.emit(
+                                {
+                                    "type": "signals",
+                                    "vap": sig.get("vap", {}),
+                                    "nod": sig.get("nod", {}),
+                                }
+                            )
                 if item is None and not infos:
                     with self._state_lock:
                         hot = self.active and self.state == "listening"
