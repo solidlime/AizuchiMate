@@ -89,18 +89,18 @@ aizuchi-voice/
 - 禁止操作: git push --force / commit --no-verify など。
 
 
-## v3追加: ヘルタ人格・Nous記憶・応答待ちfiller
+## v3追加: ヘルタ人格・Nous記憶（応答待ちfiller は撤去済み）
 
 ### 実装済み (v3)
 - タブ占有率バグ修正: 同時接続 1 本制限 (4224) を廃止し「最後の接続が勝つ」方式へ。新規 `/ws` 接続で既存セッションを `evict` (旧 ws を close code 4001、`_stop` / active=False) し、旧セッションの finally 完了 (`Session.done`) を待ってから新 Session を `_current` に登録する。
 - ヘルタ人格 + Nous 接続 (`aizuchi/nous.py`): `GET /api/chat/{persona}/config` の `system_prompt` を TTL 600s キャッシュ、失敗時はローカル fallback。`GET /api/search/{persona}?q=...&limit=3` の `injection` のみを使用。設定は `~/.pi/agent/nous.json` (`AIZUCHI_NOUS_JSON` で上書き)、鍵はログ・コードに出さない。`generate_reply(history, user_text)` のシグネチャは維持し、system = persona + 音声スタイル + recall。
-- 応答待ち filler: 事前合成クリップを廃止し、thinking 中だけ動く `_think_loop` が発話ごとに `generate_filler` (LLM) → `synthesize_filler_speech` (専用 speech.cpp ワーカー、起動失敗時は共有へフォールバック) でつなぎセリフをリアルタイム生成して `filler` イベント (`/audio/<id>.wav`) を送出。`THINK_FILLER_PROB` (既定 0.75) で抽選、`THINK_FILLER_MIN_DELAY` (1.2s+0〜0.5s ジッター) で1件目、`THINK_FILLER_SECOND_DELAY` (6.0s±20%) で2件目以降、最大 `THINK_FILLER_MAX` (2)。`thinking` を抜けたら破棄、連続同一文面は回避。think TTS ワーカーは startup 時に background prewarm。クライアントは bc/say/filler を同じ直列キューで再生。
+- 応答待ち filler は撤去済み (v1 仕様回帰: MaAI の声のあいづち C1..C8 のみ)。
 
 ### Nous 記憶処理計画 (書き戻し)
 現ターンは **recall のみ** (読み出しのみで書き込みなし)。会話の応答パスに書き込みを載せず、遅延を出さないため、書き戻しは disconnect 後またはバックグラウンド処理で段階導入する。
 
 - **Phase 1: 会話ログ保存**
-  - セッションの user/assistant 発話をローカル JSONL (`data/voice_sessions/<session_id>.jsonl`) に追記保存する。応答生成・TTS のクリティカルパスからは外し、非同期または disconnect 後にフラッシュする。`data/` は gitignore 対象。
+  - セッションの user/assistant 発話をローカル JSONL (`data/sessions/<session_id>.jsonl`) に全 WS イベントを追記保存する (実装済み)。応答生成・TTS のクリティカルパスからは外し、非同期または disconnect 後にフラッシュする。`data/` は gitignore 対象。
 - **Phase 2: セッション終了後の事実抽出と記憶書き戻し**
   - disconnect 後 (またはバックグラウンド worker) にローカル LLM で会話ログから「新しく覚えた事実・好み・約束」を抽出する。
   - 抽出した候補は既存の記憶検索 (Nous search) で重複排除し、新規分だけ `POST /api/memories/herta` に `{content, importance, tags:["voice"]}` で登録する (Nous API)。失敗は黙って諦め、会話・ログを壊さない。鍵・Authorization はログに出さない。

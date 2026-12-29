@@ -6,10 +6,10 @@ from collections import deque
 import logging
 import os
 import queue
-import random
 import re
 import threading
 import time
+from datetime import datetime
 from urllib.parse import urlsplit
 from pathlib import Path
 
@@ -34,6 +34,7 @@ from aizuchi.tts import AUDIO_DIR, split_sentences, get_tts
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
 CLIPS_DIR = ROOT / "clips"
+SESSIONS_DIR = ROOT / "data" / "sessions"
 AUTH_PATH = Path(
     os.environ.get("AIZUCHI_AUTH_JSON")
     or (Path.home() / ".pi" / "agent" / "auth.json")
@@ -235,74 +236,9 @@ def generate_reply(history: list[dict], user_text: str) -> str:
     return LLM_FALLBACK
 
 
-FILLER_INSTRUCTION = (
-    "あなたは今、相手の発話を聞いて返答を考えている最中。"
-    "音声会話の『考える間つなぎ』を短く1つだけ呟く。1〜14文字程度の口語。"
-    "ヘルタらしい口調。相手の発話に軽く反応する"
-    "（例: うーん… / ふむ / そうだね、ちょっと待って / なるほど、考えさせて / おや、面白いね、みたいなバリエーション）。"
-    "返答そのものは言わない。Markdown・絵文字・括弧書き・引用符は使わない。セリフのみ出力。"
-)
-
-
-def _clean_filler(text: str) -> str:
-    if not text:
-        return ""
-    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
-    text = lines[0] if lines else ""
-    text = text.strip(" \t「」『』\"'“”‘’").strip()
-    # Stage directions like （...） are not spoken lines.
-    if text.startswith(("（", "(")) or "（" in text:
-        return ""
-    if len(text) > 30:
-        return ""
-    return text
-
-
-def generate_filler(user_text: str, history: list[dict], prev: str | None = None) -> str:
-    """Generate one short thinking filler line. Returns "" on any failure."""
-    try:
-        base_url, key, default_model = _llm_settings()
-        # Reasoning models spend the whole budget on hidden reasoning tokens before any
-        # content; the default filler model (GLM flash) answers directly and fast.
-        model = (os.environ.get("AIZUCHI_FILLER_MODEL") or "opencode-go/glm-5.3-flash").strip() or default_model
-        system = f"{nous.persona_prompt()}\n\n{FILLER_INSTRUCTION}"
-        if prev:
-            system += f"\n直前に言った『{prev}』とは違う言い回しにする。"
-        messages = [{"role": "system", "content": system}]
-        for m in (history or [])[-2:]:
-            if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content"):
-                messages.append({"role": m["role"], "content": str(m["content"])})
-        messages.append({"role": "user", "content": user_text})
-        content, reason, status = _llm_attempt(
-            base_url, key, model, messages, temperature=1.0, max_tokens=128, timeout=8.0
-        )
-        if not content and model != default_model:
-            # Fallback only when the configured filler model is unreachable/empty.
-            LOG.warning(
-                "filler LLM: %s status=%s reason=%s; trying %s",
-                model, status, reason, default_model,
-            )
-            content, reason, status = _llm_attempt(
-                base_url, key, default_model, messages, temperature=1.0, max_tokens=128, timeout=8.0
-            )
-    except Exception as exc:
-        LOG.warning("filler generation failed: %s", type(exc).__name__)
-        return ""
-    if not content:
-        if reason:
-            LOG.warning(
-                "filler LLM failed: model=%s status=%s reason=%s", model, status, reason
-            )
-        return ""
-    return _clean_filler(content)
-
-
 # --- TTS ---
 _tts = None
 _tts_lock = threading.Lock()
-_think_tts = None
-_think_tts_lock = threading.Lock()
-_think_tts_failed = False
 
 
 def synthesize_speech(text: str) -> Path:
@@ -314,52 +250,6 @@ def synthesize_speech(text: str) -> Path:
                 _tts = get_tts()
             tts = _tts
     return tts.synth(text)
-
-
-def synthesize_filler_speech(text: str) -> Path:
-    """Synth a thinking filler on a dedicated worker; fall back to the shared one."""
-    global _think_tts, _think_tts_failed
-    with _think_tts_lock:
-        if not _think_tts_failed:
-            try:
-                if _think_tts is None:
-                    _think_tts = get_tts()
-                return Path(_think_tts.synth(text))
-            except Exception as exc:
-                LOG.warning(
-                    "filler TTS unavailable, using shared worker: %s", type(exc).__name__
-                )
-                _think_tts_failed = True
-                tts, _think_tts = _think_tts, None
-                if tts is not None:
-                    try:
-                        tts.close()
-                    except Exception:
-                        pass
-    return Path(synthesize_speech(text))
-
-
-def _prewarm_think_tts() -> None:
-    """Start the dedicated filler worker in the background so the first filler is fast."""
-    global _think_tts, _think_tts_failed
-    backend = (os.environ.get("TTS_BACKEND") or "speechcpp").strip().lower()
-    if backend == "stub":
-        return
-    try:
-        with _think_tts_lock:
-            if _think_tts is None:
-                _think_tts = get_tts()
-            _think_tts.synth("うーん…")
-    except Exception as exc:
-        LOG.warning("filler TTS prewarm failed, using shared worker: %s", type(exc).__name__)
-        with _think_tts_lock:
-            _think_tts_failed = True
-            tts, _think_tts = _think_tts, None
-            if tts is not None:
-                try:
-                    tts.close()
-                except Exception:
-                    pass
 
 
 def create_bc_engine():
@@ -378,18 +268,39 @@ class Session:
         self._stop = threading.Event()
         self.mic_q: queue.Queue = queue.Queue()
         self.turn_q: queue.Queue = queue.Queue()
-        self.think_q: queue.Queue = queue.Queue()
         self.out_q: asyncio.Queue = asyncio.Queue()
         self.history: list[dict] = []
         self.engine = None
         self.analysis_thread: threading.Thread | None = None
         self.turn_thread: threading.Thread | None = None
-        self.think_thread: threading.Thread | None = None
         self.sender_task: asyncio.Task | None = None
         self.done = threading.Event()
         self._evict_event: asyncio.Event | None = None
+        self.session_id = f"voice-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(2).hex()}"
+        self._log_path = SESSIONS_DIR / f"{self.session_id}.jsonl"
+        self._t0 = time.monotonic()
+        self.turn_id: int | None = None
+        self._log_lock = threading.Lock()
+        self._log_warned = False
+
+    def _log_event(self, msg: dict) -> None:
+        rec = dict(msg)
+        rec["ts"] = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        rec["t_ms"] = round((time.monotonic() - self._t0) * 1000.0, 1)
+        rec["session_id"] = self.session_id
+        rec["turn_id"] = self.turn_id
+        try:
+            with self._log_lock:
+                self._log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._log_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            if not self._log_warned:
+                self._log_warned = True
+                LOG.warning("session log write failed: %s", type(exc).__name__)
 
     def emit(self, msg: dict) -> None:
+        self._log_event(msg)
         loop = self.loop
         if loop is None or loop.is_closed():
             return
@@ -523,6 +434,8 @@ class Session:
                             utt = detector.take_utterance()
                             with self._state_lock:
                                 if self.active and self._gen == gen and self.state == "listening":
+                                    if utt is not None and len(utt) > 0:
+                                        self.turn_id = (self.turn_id or 0) + 1
                                     self._apply_state_locked("thinking")
                                     self.emit({"type": "state", "value": "thinking"})
                                     if utt is not None and len(utt) > 0:
@@ -622,14 +535,6 @@ class Session:
                         continue
                     self.emit({"type": "user_text", "text": user_text})
                     history_snapshot = list(self.history)
-                self.think_q.put(
-                    (
-                        user_text,
-                        history_snapshot[-4:],
-                        gen,
-                        turn_ctx.get("t_trigger", time.monotonic()),
-                    )
-                )
                 reply = generate_reply(history_snapshot, user_text)
                 t_llm = time.monotonic()
                 with self._state_lock:
@@ -677,101 +582,6 @@ class Session:
                         if self.state != "idle":
                             if self._apply_state_locked("listening"):
                                 self.emit({"type": "state", "value": "listening"})
-
-    def _think_alive(self, gen: int | None) -> bool:
-        if self._stop.is_set():
-            return False
-        with self._state_lock:
-            return (
-                self.active
-                and self.state == "thinking"
-                and (gen is None or self._gen == gen)
-            )
-
-    def _think_sleep_until(self, deadline: float, gen: int | None) -> bool:
-        while True:
-            if not self._think_alive(gen):
-                return False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return True
-            if self._stop.wait(min(remaining, 0.05)):
-                return False
-
-    def _run_think_fillers(
-        self, user_text: str, history: list[dict], gen: int | None, t_trigger: float
-    ) -> None:
-        if (os.environ.get("THINK_FILLER_DISABLED") or "").strip().lower() in ("1", "true", "yes"):
-            return
-        try:
-            prob = float(os.environ.get("THINK_FILLER_PROB", "0.75"))
-        except ValueError:
-            prob = 0.75
-        if prob <= 0 or (prob < 1 and random.random() >= prob):
-            return
-        try:
-            max_fillers = int(float(os.environ.get("THINK_FILLER_MAX", "2")))
-        except ValueError:
-            max_fillers = 2
-        if max_fillers <= 0:
-            return
-        try:
-            min_delay = max(0.0, float(os.environ.get("THINK_FILLER_MIN_DELAY", "1.2")))
-        except ValueError:
-            min_delay = 1.2
-        try:
-            second_delay = max(0.0, float(os.environ.get("THINK_FILLER_SECOND_DELAY", "6.0")))
-        except ValueError:
-            second_delay = 6.0
-
-        prev: str | None = None
-        for i in range(max_fillers):
-            if i == 0:
-                deadline = t_trigger + min_delay + random.uniform(0.0, 0.5)
-            else:
-                deadline = t_trigger + second_delay * random.uniform(0.8, 1.2)
-            # First line: generate right away, then hold until the minimum delay.
-            # Later lines: wait for the second deadline before generating.
-            if i > 0 and not self._think_sleep_until(deadline, gen):
-                return
-            text = ""
-            for _ in range(2):
-                candidate = generate_filler(user_text, history, prev)
-                if not candidate:
-                    break
-                if candidate != prev:
-                    text = candidate
-                    break
-            if not text or not self._think_alive(gen):
-                return
-            path = Path(synthesize_filler_speech(text))
-            if i == 0 and not self._think_sleep_until(deadline, gen):
-                return
-            if not self._think_alive(gen):
-                return
-            with self._state_lock:
-                if not (
-                    self.active
-                    and self.state == "thinking"
-                    and (gen is None or self._gen == gen)
-                ):
-                    return
-                self.emit({"type": "filler", "url": f"/audio/{path.name}", "text": text})
-            prev = text
-
-    def _think_loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                item = self.think_q.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            if item is None:
-                break
-            user_text, history, gen, t_trigger = item
-            try:
-                self._run_think_fillers(user_text, history, gen, t_trigger)
-            except Exception as exc:
-                LOG.warning("think filler failed: %s", type(exc).__name__)
 
     async def _sender_loop(self) -> None:
         try:
@@ -834,10 +644,8 @@ class Session:
             self.engine = None
         self.analysis_thread = threading.Thread(target=self._analysis_loop, daemon=True)
         self.turn_thread = threading.Thread(target=self._turn_loop, daemon=True)
-        self.think_thread = threading.Thread(target=self._think_loop, daemon=True)
         self.analysis_thread.start()
         self.turn_thread.start()
-        self.think_thread.start()
         evict_event = self._evict_event
         assert evict_event is not None
         evict_task = asyncio.create_task(evict_event.wait())
@@ -883,8 +691,7 @@ class Session:
             self.active = False
             self._gen += 1
         self.turn_q.put(None)
-        self.think_q.put(None)
-        for thread in (self.analysis_thread, self.turn_thread, self.think_thread):
+        for thread in (self.analysis_thread, self.turn_thread):
             if thread is not None and thread.is_alive():
                 await asyncio.to_thread(thread.join, 2.0)
         if self.engine is not None:
@@ -961,23 +768,16 @@ async def ws_endpoint(ws: WebSocket):
                 _current = None
 
 
-@app.on_event("startup")
-def _startup_prewarm() -> None:
-    threading.Thread(target=_prewarm_think_tts, daemon=True).start()
-
-
 @app.on_event("shutdown")
 def _shutdown_tts() -> None:
     # Else the speech worker outlives uvicorn when it is stopped.
-    global _tts, _think_tts
+    global _tts
     tts, _tts = _tts, None
-    think_tts, _think_tts = _think_tts, None
-    for worker in (tts, think_tts):
-        if worker is not None:
-            try:
-                worker.close()
-            except Exception:
-                pass
+    if tts is not None:
+        try:
+            tts.close()
+        except Exception:
+            pass
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

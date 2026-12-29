@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 import time
 
@@ -51,19 +52,12 @@ def _setup(monkeypatch, tmp_path, engine=None):
     for i in range(1, 9):
         (tmp_path / f"C{i}.wav").write_bytes(b"RIFFxxxx")
     monkeypatch.setenv("AIZUCHI_NOUS_JSON", str(tmp_path / "no-nous.json"))
-    monkeypatch.setenv("THINK_FILLER_PROB", "0")
-    monkeypatch.delenv("THINK_FILLER_DISABLED", raising=False)
+    monkeypatch.setattr(server, "SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setattr(server, "transcribe", lambda audio: "こんにちは")
     monkeypatch.setattr(server, "generate_reply", lambda history, text: "やあ。")
     say_wav = tmp_path / "say.wav"
     say_wav.write_bytes(b"RIFFxxxx")
     monkeypatch.setattr(server, "synthesize_speech", lambda text: say_wav)
-    monkeypatch.setattr(
-        server, "generate_filler", lambda user_text, history, prev=None: "うーん…"
-    )
-    filler_wav = tmp_path / "filler.wav"
-    filler_wav.write_bytes(b"RIFFxxxx")
-    monkeypatch.setattr(server, "synthesize_filler_speech", lambda text: filler_wav)
     monkeypatch.setenv("VAD_SILENCE_SEC", "5")
     return engine
 
@@ -289,29 +283,6 @@ def test_new_session_starts_after_old_cleanup(monkeypatch, tmp_path):
             assert events == ["create_0", "close_start_0", "close_end_0", "create_1"]
 
 
-def test_generate_filler_postprocess_and_failure(monkeypatch):
-    monkeypatch.setattr(server, "_llm_settings", lambda: ("http://x", "secret-key", "m"))
-    monkeypatch.setattr(server.nous, "persona_prompt", lambda: "PERSONA")
-    calls = []
-
-    def fake_attempt(base_url, key, model, messages, temperature=0.7, max_tokens=512, timeout=60.0):
-        calls.append(messages)
-        return "「 うーん… 」\n余分な行", "", 200
-
-    monkeypatch.setattr(server, "_llm_attempt", fake_attempt)
-    out = server.generate_filler("やあ", [{"role": "user", "content": "a"}], prev="ふむ")
-    assert out == "うーん…"
-    msgs = calls[0]
-    assert "直前に言った『ふむ』とは違う言い回しにする" in msgs[0]["content"]
-    assert msgs[0]["content"].startswith("PERSONA")
-    assert msgs[-1] == {"role": "user", "content": "やあ"}
-
-    monkeypatch.setattr(server, "_llm_attempt", lambda *a, **k: ("", "request:TimeoutException", 0))
-    assert server.generate_filler("やあ", []) == ""
-    monkeypatch.setattr(server, "_llm_attempt", lambda *a, **k: ("あ" * 31, "", 200))
-    assert server.generate_filler("やあ", []) == ""
-
-
 def _send_turn(ws):
     for _ in range(3):
         ws.send_bytes(_loud())
@@ -319,64 +290,13 @@ def _send_turn(ws):
         ws.send_bytes(_zero())
 
 
-def test_thinking_filler_emits_before_say_when_reply_slow(monkeypatch, tmp_path):
+def test_slow_reply_has_no_filler_and_logs_jsonl(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path)
     monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
     monkeypatch.setenv("THINK_FILLER_PROB", "1")
-    monkeypatch.setenv("THINK_FILLER_MIN_DELAY", "0")
-    monkeypatch.setenv("THINK_FILLER_SECOND_DELAY", "60")
 
     def slow_reply(history, text):
-        time.sleep(0.6)
-        return "やあ。"
-
-    monkeypatch.setattr(server, "generate_reply", slow_reply)
-    client = TestClient(server.app)
-    with client.websocket_connect("/ws") as ws:
-        _start(ws)
-        _send_turn(ws)
-        seen = []
-        while True:
-            msg = ws.receive_json()
-            seen.append(msg)
-            if msg.get("type") == "say":
-                break
-        _drain_until_idle(ws)
-    fillers = [m for m in seen if m.get("type") == "filler"]
-    say_idx = next(i for i, m in enumerate(seen) if m.get("type") == "say")
-    filler_idxs = [i for i, m in enumerate(seen) if m.get("type") == "filler"]
-    assert len(fillers) == 1
-    assert filler_idxs[0] < say_idx
-    assert fillers[0]["text"] == "うーん…"
-    assert fillers[0]["url"] == "/audio/filler.wav"
-
-
-def test_fast_reply_has_no_late_filler(monkeypatch, tmp_path):
-    _setup(monkeypatch, tmp_path)
-    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
-    monkeypatch.setenv("THINK_FILLER_PROB", "1")
-    monkeypatch.setenv("THINK_FILLER_MIN_DELAY", "0.5")
-    client = TestClient(server.app)
-    with client.websocket_connect("/ws") as ws:
-        _start(ws)
-        _send_turn(ws)
-        seen = []
-        while True:
-            msg = ws.receive_json()
-            seen.append(msg)
-            if msg.get("type") == "say":
-                break
-        seen += _drain_until_idle(ws)
-    assert not [m for m in seen if m.get("type") == "filler"]
-
-
-def test_thinking_filler_disabled_when_prob_zero(monkeypatch, tmp_path):
-    _setup(monkeypatch, tmp_path)
-    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
-    monkeypatch.setenv("THINK_FILLER_PROB", "0")
-
-    def slow_reply(history, text):
-        time.sleep(0.25)
+        time.sleep(0.4)
         return "やあ。"
 
     monkeypatch.setattr(server, "generate_reply", slow_reply)
@@ -393,19 +313,32 @@ def test_thinking_filler_disabled_when_prob_zero(monkeypatch, tmp_path):
         seen += _drain_until_idle(ws)
     assert not [m for m in seen if m.get("type") == "filler"]
 
+    files = list((tmp_path / "sessions").glob("*.jsonl"))
+    assert len(files) == 1
+    lines = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+    types = [r["type"] for r in lines]
+    assert "filler" not in types
+    ui = types.index("user_text")
+    si = types.index("say")
+    assert ui < si
+    for r in lines:
+        for key in ("ts", "t_ms", "session_id", "turn_id", "type"):
+            assert key in r
+    assert len({r["session_id"] for r in lines}) == 1
+    assert files[0].stem == lines[0]["session_id"]
+    assert lines[ui]["text"] == "こんにちは"
+    assert lines[si]["text"] == "やあ。"
+    assert lines[si]["timings"]["total_ms"] >= 0
+    assert [r["t_ms"] for r in lines] == sorted(r["t_ms"] for r in lines)
+    assert lines[ui]["turn_id"] == 1
 
-def test_thinking_filler_empty_generation_still_replies(monkeypatch, tmp_path):
+
+def test_session_log_failure_does_not_break_conversation(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a dir", encoding="utf-8")
+    monkeypatch.setattr(server, "SESSIONS_DIR", blocked)
     monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
-    monkeypatch.setenv("THINK_FILLER_PROB", "1")
-    monkeypatch.setenv("THINK_FILLER_MIN_DELAY", "0")
-    monkeypatch.setattr(server, "generate_filler", lambda user_text, history, prev=None: "")
-
-    def slow_reply(history, text):
-        time.sleep(0.3)
-        return "やあ。"
-
-    monkeypatch.setattr(server, "generate_reply", slow_reply)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         _start(ws)
@@ -417,42 +350,7 @@ def test_thinking_filler_empty_generation_still_replies(monkeypatch, tmp_path):
             if msg.get("type") == "say":
                 break
         seen += _drain_until_idle(ws)
-    assert not [m for m in seen if m.get("type") == "filler"]
     assert [m for m in seen if m.get("type") == "say"][0]["text"] == "やあ。"
-
-
-def test_thinking_filler_second_line_differs(monkeypatch, tmp_path):
-    _setup(monkeypatch, tmp_path)
-    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
-    monkeypatch.setenv("THINK_FILLER_PROB", "1")
-    monkeypatch.setenv("THINK_FILLER_MIN_DELAY", "0")
-    monkeypatch.setenv("THINK_FILLER_SECOND_DELAY", "0.2")
-    texts = iter(["うーん…", "そうだね、ちょっと待って"])
-
-    def gen(user_text, history, prev=None):
-        return next(texts, "なるほど、考えさせて")
-
-    monkeypatch.setattr(server, "generate_filler", gen)
-
-    def slow_reply(history, text):
-        time.sleep(1.0)
-        return "やあ。"
-
-    monkeypatch.setattr(server, "generate_reply", slow_reply)
-    client = TestClient(server.app)
-    with client.websocket_connect("/ws") as ws:
-        _start(ws)
-        _send_turn(ws)
-        seen = []
-        while True:
-            msg = ws.receive_json()
-            seen.append(msg)
-            if msg.get("type") == "say":
-                break
-        _drain_until_idle(ws)
-    fillers = [m for m in seen if m.get("type") == "filler"]
-    assert len(fillers) == 2
-    assert fillers[0]["text"] != fillers[1]["text"]
 
 
 def test_bargein_during_speaking_flushes_and_processes_new_turn(monkeypatch, tmp_path):

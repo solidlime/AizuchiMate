@@ -251,8 +251,6 @@
           if (msg.clip) enqueue(msg.clip, "bc");
         } else if (msg.type === "say") {
           if (msg.url) enqueue(msg.url, "say");
-        } else if (msg.type === "filler") {
-          if (msg.url) enqueue(msg.url, "filler");
         } else if (msg.type === "error") {
           addLine("error", "エラー: " + msg.message);
         }
