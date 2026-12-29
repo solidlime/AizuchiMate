@@ -450,35 +450,127 @@ def test_multiple_delegations_are_parsed_and_submitted(tmp_path, monkeypatch):
         assert [s["task"] for s in fake_mgr.submissions] == ["東京の天気", "大阪の天気"]
 
 
-def test_stale_agent_callbacks_ignored_after_stop_start(tmp_path, monkeypatch):
+def _barge_in(ws):
+    loud = float32_to_pcm16(np.full(640, 0.2, dtype=np.float32))
+    for _ in range(12):
+        ws.send_bytes(loud)
+    _recv_until(ws, lambda m: m.get("type") == "state" and m.get("value") == "listening")
+
+
+def _report_handler(report_text):
+    def handler(req):
+        last = req["messages"][-1]["content"]
+        if last.startswith("（システム通知："):
+            return _content_lines(report_text)
+        return _tool_lines(preface="ちょっと調べてくるね。")
+
+    return handler
+
+
+def test_bargein_keeps_agent_result_and_speaks_report(tmp_path, monkeypatch):
     _auth(tmp_path, monkeypatch)
     fake_mgr = FakeManager()
-    _setup_ws(monkeypatch, fake_mgr, lambda req: _tool_lines(preface="ちょっと調べてくるね。"))
+    _setup_ws(monkeypatch, fake_mgr, _report_handler("調査完了、晴れだよ。"))
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"type": "start"})
         assert ws.receive_json() == {"type": "state", "value": "listening"}
         _send_utterance(ws)
-        _recv_until(ws, lambda m: m.get("type") == "agent_task")
-        sub = fake_mgr.submissions[0]
+        _recv_until(ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started")
         sess = server._current
+        with sess._state_lock:
+            gen_before = sess._gen
+        _barge_in(ws)
+        with sess._state_lock:
+            assert sess._gen > gen_before
+        sub = fake_mgr.submissions[0]
+        sub["on_done"](
+            {"ok": True, "result": "東京は晴れ", "error": "", "task": sub["task"], "id": "task-1"}
+        )
+        seen = _recv_until(ws, lambda m: m.get("type") == "say")
+        assert any(
+            m.get("type") == "agent_task" and m.get("status") == "done" for m in seen
+        )
+        says = [m for m in seen if m.get("type") == "say"]
+        assert says[-1]["text"] == "調査完了、晴れだよ。"
+
+
+def test_bargein_keeps_agent_progress_events(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, _report_handler("レポート。"))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started")
+        _barge_in(ws)
+        sub = fake_mgr.submissions[0]
+        sub["on_event"]({"kind": "text", "delta": "調査中"})
+        seen = _recv_until(ws, lambda m: m.get("type") == "agent_log")
+        assert seen[-1] == {
+            "type": "agent_log",
+            "id": "task-1",
+            "kind": "text",
+            "delta": "調査中",
+        }
+
+
+def test_stop_start_keeps_agent_result_and_report_speaks(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, _report_handler("再開後レポート。"))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started")
+        sub = fake_mgr.submissions[0]
         ws.send_json({"type": "stop"})
         assert ws.receive_json() == {"type": "state", "value": "idle"}
         ws.send_json({"type": "start"})
         assert ws.receive_json() == {"type": "state", "value": "listening"}
-        emitted = []
-        monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
-        sub["on_event"]({"kind": "text", "delta": "古いログ"})
+        sub["on_event"]({"kind": "text", "delta": "再開後ログ"})
+        log = _recv_until(ws, lambda m: m.get("type") == "agent_log")[-1]
+        assert log == {"type": "agent_log", "id": "task-1", "kind": "text", "delta": "再開後ログ"}
         sub["on_done"](
-            {"ok": True, "result": "古い結果", "error": "", "task": sub["task"], "id": "task-1"}
+            {"ok": True, "result": "再開後の結果", "error": "", "task": sub["task"], "id": "task-1"}
         )
-        time.sleep(0.25)
-        assert not any(m.get("type") == "agent_log" for m in emitted)
-        assert not any(
-            m.get("type") == "agent_task" and m.get("status") == "done" for m in emitted
+        seen = _recv_until(ws, lambda m: m.get("type") == "say")
+        assert any(
+            m.get("type") == "agent_task" and m.get("status") == "done" for m in seen
         )
-        with sess._state_lock:
-            assert sess.report_q.empty()
+        says = [m for m in seen if m.get("type") == "say"]
+        assert says[-1]["text"] == "再開後レポート。"
+
+
+def test_closed_session_ignores_agent_callbacks(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, _report_handler("レポート。"))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started")
+        sub = fake_mgr.submissions[0]
+        sess = server._current
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not sess._closed:
+        time.sleep(0.02)
+    assert sess._closed
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    sub["on_event"]({"kind": "text", "delta": "close後ログ"})
+    sub["on_done"](
+        {"ok": True, "result": "close後結果", "error": "", "task": sub["task"], "id": "task-1"}
+    )
+    time.sleep(0.2)
+    assert emitted == []
+    assert sess.report_q.empty()
 
 
 def test_report_requeues_when_state_changes_before_first_chunk(tmp_path, monkeypatch):
@@ -509,7 +601,6 @@ def test_report_requeues_when_state_changes_before_first_chunk(tmp_path, monkeyp
         "result": "結果",
         "error": "",
         "task": "調べ物",
-        "gen": sess._gen,
     }
     sess._handle_report(rep)
     assert sess.report_q.get_nowait() is rep
@@ -572,3 +663,181 @@ def test_turn_q_precedes_report(tmp_path, monkeypatch):
         sess._stop.set()
         sess.turn_q.put(None)
         t.join(timeout=2.0)
+
+
+def test_report_generation_requeues_across_stop_start_and_done_emits_once(tmp_path, monkeypatch):
+    """stop/start during report generation (before first emit) must requeue, not drop."""
+    _auth(tmp_path, monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def fake_stream(history, text):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            assert release.wait(2.0)
+        yield "報告です。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    monkeypatch.setattr(
+        server, "synthesize_speech", lambda text: server.AUDIO_DIR / "test_say.wav"
+    )
+    sess = server.Session()
+    sess.active = True
+    sess.state = "listening"
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    rep = {
+        "id": "task-1",
+        "goal": "調べ物",
+        "ok": True,
+        "result": "結果",
+        "error": "",
+        "task": "調べ物",
+    }
+    t = threading.Thread(target=sess._handle_report, args=(rep,), daemon=True)
+    t.start()
+    try:
+        assert entered.wait(2.0)
+        sess._handle_json(json.dumps({"type": "stop"}))
+        release.set()
+        t.join(2.0)
+        assert not t.is_alive()
+        assert sess.report_q.get_nowait() is rep
+        assert not any(m.get("type") in ("assistant_text", "say") for m in emitted)
+        assert sum(1 for m in emitted if m.get("type") == "agent_task") == 1
+
+        sess._handle_json(json.dumps({"type": "start"}))
+        sess._handle_report(rep)
+        assert sess.report_q.empty()
+        assert [m["text"] for m in emitted if m.get("type") == "say"] == ["報告です。"]
+        assert sum(1 for m in emitted if m.get("type") == "agent_task") == 1
+    finally:
+        with sess._state_lock:
+            sess._stop.set()
+
+
+def test_report_generation_requeues_on_bargein_gen_advance(tmp_path, monkeypatch):
+    """Barge-in advancing _gen before first emit requeues for the next listening."""
+    _auth(tmp_path, monkeypatch)
+    calls = {"n": 0}
+
+    def fake_stream(history, text):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            with sess._state_lock:
+                sess._gen += 1  # same effect as barge-in advancing the turn generation
+            yield "捨てられる文。"
+        else:
+            yield "再開報告。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    monkeypatch.setattr(
+        server, "synthesize_speech", lambda text: server.AUDIO_DIR / "test_say.wav"
+    )
+    sess = server.Session()
+    sess.active = True
+    sess.state = "listening"
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    rep = {
+        "id": "task-1",
+        "goal": "調べ物",
+        "ok": True,
+        "result": "結果",
+        "error": "",
+        "task": "調べ物",
+    }
+    sess._handle_report(rep)
+    assert sess.report_q.get_nowait() is rep
+    assert not any(m.get("type") in ("assistant_text", "say") for m in emitted)
+    assert sum(1 for m in emitted if m.get("type") == "agent_task") == 1
+
+    sess._handle_report(rep)
+    assert sess.report_q.empty()
+    assert [m["text"] for m in emitted if m.get("type") == "say"] == ["再開報告。"]
+    assert sum(1 for m in emitted if m.get("type") == "agent_task") == 1
+
+
+def test_report_speaking_interrupted_after_first_chunk_is_not_requeued(tmp_path, monkeypatch):
+    """Once a chunk was emitted, barge-in stops speech without requeueing."""
+    _auth(tmp_path, monkeypatch)
+
+    def fake_stream(history, text):
+        yield "一文目。"
+        with sess._state_lock:
+            sess._gen += 1  # barge-in after the first say was emitted
+        yield "二文目。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    monkeypatch.setattr(
+        server, "synthesize_speech", lambda text: server.AUDIO_DIR / "test_say.wav"
+    )
+    sess = server.Session()
+    sess.active = True
+    sess.state = "listening"
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    rep = {
+        "id": "task-1",
+        "goal": "調べ物",
+        "ok": True,
+        "result": "結果",
+        "error": "",
+        "task": "調べ物",
+    }
+    sess._handle_report(rep)
+    assert sess.report_q.empty()
+    assert [m["text"] for m in emitted if m.get("type") == "say"] == ["一文目。"]
+    assert sum(1 for m in emitted if m.get("type") == "agent_task") == 1
+
+
+def test_close_discards_report_backlog_and_old_callbacks_do_not_leak(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, _report_handler("レポート。"))
+    client = TestClient(server.app)
+
+    import asyncio
+
+    stale = server.Session()
+    stale.report_q.put({"id": "task-old"})
+    asyncio.run(stale.close())
+    assert stale.report_q.empty()
+
+    with client.websocket_connect("/ws") as ws1:
+        ws1.send_json({"type": "start"})
+        assert ws1.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws1)
+        _recv_until(ws1, lambda m: m.get("type") == "agent_task" and m.get("status") == "started")
+        old_sub = fake_mgr.submissions[0]
+        old_sess = server._current
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not old_sess._closed:
+        time.sleep(0.02)
+    assert old_sess._closed
+
+    with client.websocket_connect("/ws") as ws2:
+        ws2.send_json({"type": "start"})
+        assert ws2.receive_json() == {"type": "state", "value": "listening"}
+        new_sess = server._current
+        new_emitted = []
+        old_emitted = []
+        monkeypatch.setattr(old_sess, "emit", lambda msg, log=True: old_emitted.append(msg))
+        monkeypatch.setattr(new_sess, "emit", lambda msg, log=True: new_emitted.append(msg))
+        old_sub["on_event"]({"kind": "text", "delta": "旧セッション進捗"})
+        old_sub["on_done"](
+            {
+                "ok": True,
+                "result": "旧セッション結果",
+                "error": "",
+                "task": old_sub["task"],
+                "id": "task-1",
+            }
+        )
+        time.sleep(0.2)
+        assert old_emitted == []
+        assert new_emitted == []
+        assert old_sess.report_q.empty()
+        assert new_sess.report_q.empty()

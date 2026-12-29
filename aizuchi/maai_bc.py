@@ -35,7 +35,7 @@ def _extract_signals(result: dict[str, Any]) -> dict[str, Any]:
 class BcGate:
     """Server-side backchannel gate: listening + user speaking + cooldown."""
 
-    def __init__(self, cooldown_sec: float = 1.2, speech_window_sec: float = 0.3):
+    def __init__(self, cooldown_sec: float = 0.9, speech_window_sec: float = 0.8):
         self.cooldown_sec = float(cooldown_sec)
         self.speech_window_sec = float(speech_window_sec)
 
@@ -102,9 +102,22 @@ class MaaiBcEngine:
         device: str | None = None,
         lang: str = "jp",
         model_type: str = "ver3",
-        timing_threshold: float = 0.5,
+        timing_threshold: float = 0.35,
         top_k: int = 2,
     ):
+        torch_threads = int(os.environ.get("MAAI_TORCH_THREADS") or 2)
+        os.environ.setdefault("OMP_NUM_THREADS", str(torch_threads))
+        os.environ.setdefault("MKL_NUM_THREADS", str(torch_threads))
+        try:
+            import torch
+
+            torch.set_num_threads(torch_threads)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
+        except ImportError:
+            pass
         import maai
         from maai import MaaiInput
 
@@ -123,12 +136,11 @@ class MaaiBcEngine:
         # sessions (one per v3 sub-model + one shared) and ONNX defaults to
         # every core per session, which starves the engine under concurrent
         # STT/TTS load on many-core machines.
-        extra["mimi_onnx_cpu_intra_threads"] = int(
-            os.environ.get("MAAI_MIMI_THREADS") or min(8, os.cpu_count() or 8)
-        )
+        extra["mimi_onnx_cpu_intra_threads"] = int(os.environ.get("MAAI_MIMI_THREADS") or 2)
         extra["mimi_onnx_cpu_inter_threads"] = int(os.environ.get("MAAI_MIMI_INTER_THREADS") or 1)
-        if os.environ.get("MAAI_NEMOTRON_THREADS"):
-            extra["nemotron_onnx_cpu_intra_threads"] = int(os.environ["MAAI_NEMOTRON_THREADS"])
+        extra["nemotron_onnx_cpu_intra_threads"] = int(
+            os.environ.get("MAAI_NEMOTRON_THREADS") or 2
+        )
         if os.environ.get("MAAI_ALLOW_SPINNING") == "1":
             extra["mimi_onnx_allow_spinning"] = True
         if os.environ.get("MAAI_NEMOTRON_PRECISION"):
@@ -144,7 +156,7 @@ class MaaiBcEngine:
         self._combined = False
         self._bc_buf: list[dict[str, Any]] = []
         self._sig_buf: list[dict[str, Any]] = []
-        if os.environ.get("MAAI_COMBINED", "1") != "0":
+        if os.environ.get("MAAI_COMBINED", "0") == "1":
             models_dir = ROOT / "vendor" / "maai_models"
             bc_path = local_model or str(models_dir / "vap_bc_type_v3_medium_jp.pt")
             vap_path = os.environ.get("MAAI_VAP_MODEL") or str(models_dir / "vap_v3_medium_mc_jp.pt")

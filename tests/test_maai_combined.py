@@ -1,3 +1,4 @@
+import os
 import queue
 import sys
 import types
@@ -117,7 +118,8 @@ def _result(t=1.0):
     }
 
 
-def test_combined_builds_three_configs(fake_maai):
+def test_combined_builds_three_configs(fake_maai, monkeypatch):
+    monkeypatch.setenv("MAAI_COMBINED", "1")
     eng = maai_bc.MaaiBcEngine()
     assert len(FakeMaaiMultiple.instances) == 1
     assert not FakeMaai.instances
@@ -141,7 +143,8 @@ def test_combined_builds_three_configs(fake_maai):
     assert m.stopped
 
 
-def test_poll_and_poll_signals_consume_once_any_order(fake_maai):
+def test_poll_and_poll_signals_consume_once_any_order(fake_maai, monkeypatch):
+    monkeypatch.setenv("MAAI_COMBINED", "1")
     eng = maai_bc.MaaiBcEngine()
     m = eng.model
     m.result_dict_queue.put(_result(1.0))
@@ -185,9 +188,40 @@ def test_combined_zero_uses_legacy_maai(fake_maai, monkeypatch):
 
 
 def test_missing_required_file_falls_back_to_legacy(fake_maai, monkeypatch):
+    monkeypatch.setenv("MAAI_COMBINED", "1")
     monkeypatch.setenv("MAAI_NOD_MODEL", "C:/does/not/exist/nod.pt")
     eng = maai_bc.MaaiBcEngine()
     assert len(FakeMaai.instances) == 1
     assert not FakeMaaiMultiple.instances
     assert FakeMaai.instances[0].kwargs["mode"] == "bc_type"
     assert eng.poll_signals() == []
+
+
+def test_default_is_legacy_single_model_with_capped_threads(fake_maai):
+    eng = maai_bc.MaaiBcEngine()
+    assert len(FakeMaai.instances) == 1
+    assert not FakeMaaiMultiple.instances
+    kw = FakeMaai.instances[0].kwargs
+    assert kw["mode"] == "bc_type"
+    assert kw["mimi_onnx_cpu_intra_threads"] == 2
+    assert kw["nemotron_onnx_cpu_intra_threads"] == 2
+    eng.close()
+
+
+def test_torch_threads_capped(fake_maai, monkeypatch):
+    calls = []
+    fake_torch = types.SimpleNamespace(
+        set_num_threads=lambda n: calls.append(("num", n)),
+        set_num_interop_threads=lambda n: calls.append(("inter", n)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.delenv("MAAI_TORCH_THREADS", raising=False)
+    monkeypatch.delenv("MAAI_COMBINED", raising=False)
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
+    eng = maai_bc.MaaiBcEngine()
+    assert ("num", 2) in calls
+    assert ("inter", 1) in calls
+    assert os.environ["OMP_NUM_THREADS"] == "2"
+    assert os.environ["MKL_NUM_THREADS"] == "2"
+    eng.close()

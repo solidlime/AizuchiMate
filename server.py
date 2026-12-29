@@ -457,7 +457,7 @@ def synthesize_speech(text: str) -> Path:
 
 
 def create_bc_engine():
-    return MaaiBcEngine(timing_threshold=float(os.environ.get("BC_TIMING_THRESHOLD", "0.5")))
+    return MaaiBcEngine(timing_threshold=float(os.environ.get("BC_TIMING_THRESHOLD", "0.35")))
 
 
 _ORIGINAL_CREATE_BC_ENGINE = create_bc_engine
@@ -896,7 +896,6 @@ class Session:
                 self.mic_q.put(("playback_stop", None))
                 self._reset_partial_locked()
                 changed = self._apply_state_locked("idle")
-            self._discard_reports()
             if changed:
                 self.emit({"type": "state", "value": "idle"})
         elif kind == "playback_start":
@@ -913,8 +912,8 @@ class Session:
         threshold = float(os.environ.get("VAD_THRESHOLD", DEFAULT_VAD_THRESHOLD))
         detector = TurnDetector(threshold=threshold, silence_sec=float(os.environ.get("VAD_SILENCE_SEC", "0.8")))
         gate = BcGate(
-            cooldown_sec=float(os.environ.get("BC_COOLDOWN_SEC", "1.2")),
-            speech_window_sec=0.3,
+            cooldown_sec=_env_float("BC_COOLDOWN_SEC", 0.9),
+            speech_window_sec=_env_float("BC_SPEECH_WINDOW_SEC", 0.8),
         )
         bargein_threshold = float(os.environ.get("BARGEIN_THRESHOLD", "0.03"))
         bargein_min_samples = float(os.environ.get("BARGEIN_MIN_SPEECH_SEC", "0.4")) * SAMPLE_RATE
@@ -924,7 +923,7 @@ class Session:
         last_signal: float | None = None
         aec = EchoCanceller()
         engine = self.engine
-        same_code_cooldown_sec = _env_float("BC_SAME_CODE_COOLDOWN_SEC", 4.0)
+        same_code_cooldown_sec = _env_float("BC_SAME_CODE_COOLDOWN_SEC", 2.5)
         last_bc: float | None = None
         last_code: str | None = None
         last_code_anchor: float | None = None
@@ -1006,7 +1005,6 @@ class Session:
                                     recent.clear()
                                     barge_run = []
                                     if triggered:
-                                        self._discard_reports()
                                         self._clear_partial()
                                         aec.stop_reference()
                                         deadtime_until = frame_ts + deadtime_sec
@@ -1083,7 +1081,7 @@ class Session:
                 if item is None and not infos:
                     with self._state_lock:
                         hot = self.active and self.state == "listening"
-                    time.sleep(0.0005 if hot else 0.01)
+                    time.sleep(0.005 if hot else 0.01)
                     continue
                 if infos:
                     now = time.monotonic()
@@ -1207,15 +1205,12 @@ class Session:
 
     def _handle_report(self, rep: dict) -> None:
         with self._state_lock:
-            if not self.active or self._stop.is_set():
+            if self._closed or self._stop.is_set():
                 return
-            gen = self._gen
-            rep_gen = rep.get("gen")
-            if rep_gen is not None and rep_gen != gen:
-                return
-            if self.state != "listening" or not self.turn_q.empty():
+            if not self.active or self.state != "listening" or not self.turn_q.empty():
                 self.report_q.put(rep)
                 return
+            gen = self._gen
             history_snapshot = list(self.history)
         ok = bool(rep.get("ok"))
         goal = str(rep.get("goal") or "")
@@ -1245,6 +1240,7 @@ class Session:
         spoken: list[str] = []
         stream = None
         requeued = False
+        emitted = False
         t_stream0 = time.monotonic()
         t_llm = t_stream0
         try:
@@ -1252,7 +1248,12 @@ class Session:
             try:
                 for chunk in stream:
                     with self._state_lock:
-                        if not self.active or self._gen != gen or self._stop.is_set():
+                        if self._closed or self._stop.is_set():
+                            break
+                        if not self.active or self._gen != gen:
+                            # Interrupted before any emit: requeue for the next listening turn.
+                            if not emitted:
+                                requeued = True
                             break
                         first = not spoken
                         if first:
@@ -1261,6 +1262,7 @@ class Session:
                                 break
                             t_llm = time.monotonic()
                             self.emit({"type": "assistant_text", "text": chunk})
+                            emitted = True
                             if self._apply_state_locked("speaking"):
                                 self.emit({"type": "state", "value": "speaking"})
                         else:
@@ -1271,7 +1273,12 @@ class Session:
                     path = Path(synthesize_speech(chunk))
                     t_tts = time.monotonic()
                     with self._state_lock:
-                        if not self.active or self._gen != gen or self._stop.is_set():
+                        if (
+                            self._closed
+                            or self._stop.is_set()
+                            or not self.active
+                            or self._gen != gen
+                        ):
                             break
                         if first:
                             timings = {
@@ -1297,12 +1304,7 @@ class Session:
                     close()
             if requeued:
                 with self._state_lock:
-                    if (
-                        self.active
-                        and not self._stop.is_set()
-                        and self._gen == gen
-                        and (rep.get("gen") is None or rep.get("gen") == gen)
-                    ):
+                    if not self._closed and not self._stop.is_set():
                         self.report_q.put(rep)
                 return
             if spoken:
@@ -1495,34 +1497,24 @@ class Session:
                             self.history = self.history[-10:]
                 if delegations:
                     with self._state_lock:
-                        still = (
-                            self.active
-                            and (gen is None or self._gen == gen)
-                            and not self._stop.is_set()
-                        )
+                        still = not self._closed and not self._stop.is_set()
                     if still:
                         for delegation in delegations:
                             task = str(delegation.get("task") or "").strip()
                             if not task:
                                 continue
                             with self._state_lock:
-                                captured_gen = self._gen
-                                still = (
-                                    self.active
-                                    and (gen is None or self._gen == gen)
-                                    and not self._stop.is_set()
-                                )
+                                still = not self._closed and not self._stop.is_set()
                             if not still:
                                 break
-                            holder = {"id": None, "gen": captured_gen}
+                            holder = {"id": None}
 
+                            # Tasks live for the WS session, not a turn generation:
+                            # barge-in and stop/start (pause/resume) keep the confirmed
+                            # tool call running and report its result after resume.
                             def on_event(ev, holder=holder):
                                 with self._state_lock:
-                                    allowed = (
-                                        self.active
-                                        and not self._stop.is_set()
-                                        and self._gen == holder["gen"]
-                                    )
+                                    allowed = not self._closed and not self._stop.is_set()
                                 if allowed:
                                     self.emit(
                                         {"type": "agent_log", "id": holder["id"], **ev},
@@ -1531,11 +1523,7 @@ class Session:
 
                             def on_done(res, task=task, holder=holder):
                                 with self._state_lock:
-                                    allowed = (
-                                        self.active
-                                        and not self._stop.is_set()
-                                        and self._gen == holder["gen"]
-                                    )
+                                    allowed = not self._closed and not self._stop.is_set()
                                 if not allowed:
                                     return
                                 self.report_q.put(
@@ -1546,7 +1534,6 @@ class Session:
                                         "result": str(res.get("result") or ""),
                                         "error": str(res.get("error") or ""),
                                         "task": str(res.get("task") or task),
-                                        "gen": holder["gen"],
                                     }
                                 )
 
@@ -1559,11 +1546,7 @@ class Session:
                                 continue
                             holder["id"] = task_id
                             with self._state_lock:
-                                allowed = (
-                                    self.active
-                                    and not self._stop.is_set()
-                                    and self._gen == captured_gen
-                                )
+                                allowed = not self._closed and not self._stop.is_set()
                             if allowed:
                                 self.emit(
                                     {

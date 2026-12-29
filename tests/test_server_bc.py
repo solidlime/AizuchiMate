@@ -786,26 +786,42 @@ def test_clip_route_accepts_c9_to_c16(monkeypatch, tmp_path):
     assert client.get("/clips/C0.wav").status_code == 404
 
 
-def test_bc_cooldown_default_1_2(monkeypatch, tmp_path):
+def test_bc_cooldown_default_0_9(monkeypatch, tmp_path):
     captured = {}
     orig = server.BcGate
 
     class SpyGate(orig):
         def __init__(self, *args, **kwargs):
             captured["cooldown_sec"] = kwargs.get("cooldown_sec")
+            captured["speech_window_sec"] = kwargs.get("speech_window_sec")
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(server, "BcGate", SpyGate)
     monkeypatch.delenv("BC_COOLDOWN_SEC", raising=False)
+    monkeypatch.delenv("BC_SPEECH_WINDOW_SEC", raising=False)
     _setup(monkeypatch, tmp_path)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
-    assert captured["cooldown_sec"] == pytest.approx(1.2)
+    assert captured["cooldown_sec"] == pytest.approx(0.9)
+    assert captured["speech_window_sec"] == pytest.approx(0.8)
 
 
-def test_bc_same_code_cooldown_default_4_0(monkeypatch, tmp_path):
+def test_bc_timing_threshold_default_0_35(monkeypatch):
+    monkeypatch.delenv("BC_TIMING_THRESHOLD", raising=False)
+    captured = {}
+
+    class SpyEngine:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(server, "MaaiBcEngine", SpyEngine)
+    server._ORIGINAL_CREATE_BC_ENGINE()
+    assert captured["timing_threshold"] == pytest.approx(0.35)
+
+
+def test_bc_same_code_cooldown_default_2_5(monkeypatch, tmp_path):
     captured = {}
     orig = server._env_float
 
@@ -821,7 +837,7 @@ def test_bc_same_code_cooldown_default_4_0(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
-    assert captured["default"] == pytest.approx(4.0)
+    assert captured["default"] == pytest.approx(2.5)
 
 
 def test_bc_texts_sync_with_make_bc_clips():

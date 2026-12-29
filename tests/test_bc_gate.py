@@ -1,3 +1,5 @@
+import pytest
+
 from aizuchi.maai_bc import BcGate, interpret_to_bc
 
 
@@ -30,9 +32,17 @@ def test_suppressed_when_not_listening():
     assert g.should_emit(**_args(state="idle")) is False
 
 
+def test_default_cooldown_and_speech_window():
+    g = BcGate()
+    assert g.cooldown_sec == pytest.approx(0.9)
+    assert g.speech_window_sec == pytest.approx(0.8)
+    assert g.should_emit(**_args(now=10.89, last_voice_time=10.8, last_bc_time=10.0)) is False
+    assert g.should_emit(**_args(now=10.9, last_voice_time=10.8, last_bc_time=10.0)) is True
+
+
 def test_suppressed_without_recent_voice_or_trigger():
     g = BcGate()
-    assert g.should_emit(**_args(last_voice_time=9.69, now=10.0)) is False
+    assert g.should_emit(**_args(last_voice_time=9.19, now=10.0)) is False
     assert g.should_emit(**_args(last_voice_time=None)) is False
     assert g.should_emit(**_args(should_backchannel=False)) is False
 
