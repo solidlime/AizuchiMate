@@ -7,8 +7,8 @@
 - `server.py` — FastAPI サーバー。`/` (UI)、`/ws` (WebSocket)、`/clips/C1..C16.wav`、`/audio/<id>.wav`
 - `aizuchi/audio.py` — PCM16⇔float32、RMS、発話ターン検出 (VAD境界)
 - `aizuchi/aec.py` — 再生信号参照のエコーキャンセル (バルク遅延推定 + サブブロック NLMS、numpy のみ)
-- `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話中 + クールダウン; サーバ既定は `BC_COOLDOWN_SEC=2.5`)
-- `aizuchi/text_bc.py` — 文脈 BC 判定 (modernbert-ja-70m-aizuchi ONNX)。発話中 0.5s ごとの部分 STT + 直前のアシスタント発話から相槌クラスを判定しクラス専用クリップ C9..C16 等 (mapping は `TEXT_BC_CLIP`: understand=C9, empathy=C10, work=C11, agree=C12, cheer=C13, surprise=C14, correct=C15, check=C16, flow/hold=C1, ack=C4, think=C7) を差し替え (`none` 高確信・`complete >= BC_TEXT_COMPLETE_MAX` は抑制、低確信・部分テキスト無し・モデル不在/例外は MaAI 音響クラスにフォールバック)
+- `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話中 + クールダウン; サーバ既定は `BC_COOLDOWN_SEC=2.0`)
+- `aizuchi/text_bc.py` — 文脈 BC 判定 (modernbert-ja-70m-aizuchi ONNX)。発話中 0.5s ごとの部分 STT + 直前のアシスタント発話から相槌クラスを判定しクラス専用クリップ C9..C16 等 (mapping は `TEXT_BC_CLIP`: understand=C9, empathy=C10, work=C1, agree=C12, cheer=C13, surprise=C14, correct=C8, check=C16, flow/hold=C1, ack=C4, think=C7) を差し替え (`none` 高確信・`complete >= BC_TEXT_COMPLETE_MAX` は抑制、低確信・部分テキスト無し・モデル不在/例外は MaAI 音響クラスにフォールバック)
 - `aizuchi/nous.py` — Nous サーバからヘルタ人格 prompt (TTL 600s キャッシュ) と search injection (recall) を取得。失敗時はローカル fallback / 空文字で会話を止めない
 - `aizuchi/stt.py` — STT バックエンド選択 (speechcpp 常駐ワーカー / faster-whisper、既定 speechcpp)
 - `aizuchi/tts.py` — 文分割、TTS バックエンド選択 (speechcpp / irodori / stub、既定 speechcpp)
@@ -139,11 +139,11 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `BARGEIN_THRESHOLD` | `0.03` | barge-in 判定の RMS 閾値 |
 | `BARGEIN_MIN_SPEECH_SEC` | `0.4` | barge-in とみなす連続音声の長さ |
 | `BARGEIN_DEADTIME_SEC` | `0.4` | barge-in で flush した後、残留エコーが抜けるまで VAD/TurnDetector/BC/barge-in を止める時間 |
-| `BC_COOLDOWN_SEC` | `2.5` | BC の最小間隔 |
+| `BC_COOLDOWN_SEC` | `2.0` | BC の最小間隔 |
 | `BC_TIMING_THRESHOLD` | `0.5` | `interpret_bc_type` の `timing_threshold` |
 | `BC_TEXT` | `1` | `0` で文脈 BC (modernbert-ja-70m-aizuchi) と部分 STT スレッドを無効化 |
 | `BC_TEXT_MODEL_DIR` | `vendor/modernbert_aizuchi` | 文脈 BC モデルディレクトリ (`aizuchi.int8.onnx` / `tokenizer.json` / `labels.json`) |
-| `BC_TEXT_MIN_CONF` | `0.65` | 文脈 BC 判定の最低確信度 (未満は MaAI 音響クラスにフォールバック) |
+| `BC_TEXT_MIN_CONF` | `0.55` | 文脈 BC 判定の最低確信度 (未満は MaAI 音響クラスにフォールバック) |
 | `BC_TEXT_COMPLETE_MAX` | `0.9` | 文脈 BC の `complete` がこれ以上なら `text_complete` で抑制 (min_conf フォールバックより優先、音響フォールバックもしない) |
 | `BC_TEXT_PARTIAL_INTERVAL_SEC` | `0.5` | 発話中の部分 STT 実行間隔 (秒) |
 | `BC_TEXT_PARTIAL_WINDOW_SEC` | `3.0` | 部分 STT に渡す直近音声バッファの最大長 (秒) |

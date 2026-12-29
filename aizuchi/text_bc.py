@@ -23,7 +23,7 @@ TEXT_BC_CLIP = {
     "none": None,
     "flow": "C1",
     "ack": "C4",
-    "work": "C11",
+    "work": "C1",
     "think": "C7",
     "check": "C16",
     "understand": "C9",
@@ -31,7 +31,7 @@ TEXT_BC_CLIP = {
     "empathy": "C10",
     "cheer": "C13",
     "surprise": "C14",
-    "correct": "C15",
+    "correct": "C8",
     "hold": "C1",
 }
 
@@ -167,14 +167,14 @@ def resolve_text_bc(maai_code: str | None, result: dict | None, min_conf: float 
             "complete": None,
         }
     if min_conf is None:
-        min_conf = env_float_guarded("BC_TEXT_MIN_CONF", 0.65, min_value=0.0, max_value=1.0)
+        min_conf = env_float_guarded("BC_TEXT_MIN_CONF", 0.55, min_value=0.0, max_value=1.0)
     else:
         try:
             min_conf = float(min_conf)
         except (TypeError, ValueError):
-            min_conf = 0.65
+            min_conf = 0.55
         if not math.isfinite(min_conf) or not (0.0 <= min_conf <= 1.0):
-            min_conf = 0.65
+            min_conf = 0.55
     complete_max = env_float_guarded("BC_TEXT_COMPLETE_MAX", 0.9, min_value=0.0, max_value=1.0)
     cls = str(result.get("class") or "")
     prob = float(result.get("prob", 0.0))

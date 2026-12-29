@@ -59,6 +59,7 @@ BC_TEXTS = {
     "C9": "なるほど。", "C10": "そっか。", "C11": "ちょっと見てみるね。",
     "C12": "たしかに。", "C13": "おー。", "C14": "え、そうなんだ。",
     "C15": "あ、ごめんね。", "C16": "えっと。",
+    # C11/C15 は未使用（返答寄りのため BC には割り当てない）
 }
 AUDIO_RE = re.compile(r"^[A-Za-z0-9_.-]+\.wav$")
 SYSTEM_PROMPT = (
@@ -692,7 +693,7 @@ class Session:
         threshold = float(os.environ.get("VAD_THRESHOLD", DEFAULT_VAD_THRESHOLD))
         detector = TurnDetector(threshold=threshold, silence_sec=float(os.environ.get("VAD_SILENCE_SEC", "0.8")))
         gate = BcGate(
-            cooldown_sec=float(os.environ.get("BC_COOLDOWN_SEC", "2.5")),
+            cooldown_sec=float(os.environ.get("BC_COOLDOWN_SEC", "2.0")),
             speech_window_sec=0.3,
         )
         bargein_threshold = float(os.environ.get("BARGEIN_THRESHOLD", "0.03"))

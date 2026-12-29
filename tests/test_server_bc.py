@@ -792,7 +792,7 @@ def test_clip_route_accepts_c9_to_c16(monkeypatch, tmp_path):
     assert client.get("/clips/C0.wav").status_code == 404
 
 
-def test_bc_cooldown_default_2_5(monkeypatch, tmp_path):
+def test_bc_cooldown_default_2_0(monkeypatch, tmp_path):
     captured = {}
     orig = server.BcGate
 
@@ -808,7 +808,7 @@ def test_bc_cooldown_default_2_5(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
-    assert captured["cooldown_sec"] == pytest.approx(2.5)
+    assert captured["cooldown_sec"] == pytest.approx(2.0)
 
 
 def test_bc_texts_sync_with_make_bc_clips():
