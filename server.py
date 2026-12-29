@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from collections import deque
 import logging
@@ -32,7 +33,7 @@ from aizuchi.audio import (
     resample_to_16k,
     rms,
 )
-from aizuchi import nous
+from aizuchi import nous, task_store
 from aizuchi.maai_bc import BcGate, MaaiBcEngine, interpret_to_bc
 from aizuchi.text_bc import (
     PartialAudioBuffer,
@@ -166,20 +167,30 @@ DELEGATE_TOOL = {
     "type": "function",
     "function": {
         "name": "delegate_task",
-        "description": "調査・検索・PC作業をバックグラウンドのサブエージェント(pi CLI)に依頼する。呼ぶ前に『ちょっと調べてくるね。』のような短い一言を content で言ってから呼ぶ。結果は後で自動的に届き、あなたがユーザーに要約して報告する。",
+        "description": "調査・検索・PC作業をバックグラウンドのサブエージェント(pi CLI)に依頼する。action で操作を選ぶ: submit は task+timeout_sec 必須、cancel/ack は task_id 必須、list は引数不要。submit のときは呼ぶ前に『ちょっと調べてくるね。』のような短い一言を content で言ってから呼ぶ。結果は後で自動的に届き、あなたがユーザーに要約して報告する。",
         "parameters": {
             "type": "object",
             "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["submit", "cancel", "ack", "list"],
+                    "default": "submit",
+                    "description": "submit=新しい依頼（task+timeout_sec 必須）、cancel=中止（task_id）、ack=報告済みにして状況一覧から消す（task_id、'*' で全件）、list=状態確認（引数不要、結果は返らない）",
+                },
                 "task": {
                     "type": "string",
-                    "description": "依頼内容（目的・調べるべき点・制約を具体的に）",
+                    "description": "依頼内容（目的・調べるべき点・制約を具体的に）。submit のとき必須",
                 },
                 "timeout_sec": {
                     "type": "integer",
-                    "description": "この依頼の応答タイムアウト秒（必須）。短い調査 60〜180、複数ソース/PC作業 300〜600、上限 1800。必ず指定すること。",
+                    "description": "この依頼の応答タイムアウト秒（submit のとき必須）。短い調査 60〜180、複数ソース/PC作業 300〜600、上限 1800。必ず指定すること。",
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "対象タスクの依頼ID（例: task-3）。cancel/ack のとき必須、ack では '*' で全件",
                 },
             },
-            "required": ["task", "timeout_sec"],
+            "required": ["action"],
         },
     },
 }
@@ -188,6 +199,10 @@ DELEGATE_PROMPT = (
     "使うときはまず「ちょっと調べてくるね。」等の短いセリフだけを言ってから delegate_task を呼ぶ。"
     "delegate_task には timeout_sec を必ず指定する（短い調査 60〜180、複数ソース/PC作業 300〜600、上限 1800）。"
     "結果が届いたら（システムから通知される）1〜3文で要点を報告する。"
+    "action の使い方: submit（既定）は新しい依頼で task と timeout_sec が必須。cancel は task_id を指定して中止し、ユーザーには「中止したよ」と短く伝える。"
+    "ack は task_id（'*' で全件）を報告済みにして状況一覧から消す。報告は発話に成功すると自動で ack される。"
+    "list は状態確認用（引数不要、結果は返らないので通常は不要）。"
+    "ユーザーメッセージ末尾に【サブエージェント依頼の状況】が付くことがある。そこに載る依頼ID（task-N）を cancel/ack に使う。"
     "通常の雑談は今まで通り自分で返す。"
 )
 _subagent: PiSubagentPool | None = None
@@ -269,20 +284,67 @@ def _llm_attempt(
     return content, "", status
 
 
-def _system_prompt(user_text: str) -> str:
-    parts = [nous.persona_prompt(), SYSTEM_PROMPT, DELEGATE_PROMPT]
-    context = nous.recall(user_text)
-    if context:
-        parts.append(context)
-    return "\n\n".join(parts)
+_persona_prompt_cache: str | None = None
+_persona_prompt_fn = None
+_persona_prompt_at = 0.0
+
+
+def _persona_prompt() -> str:
+    global _persona_prompt_cache, _persona_prompt_fn, _persona_prompt_at
+    fn = nous.persona_prompt
+    now = time.monotonic()
+    if (
+        _persona_prompt_cache is None
+        or _persona_prompt_fn is not fn
+        or now - _persona_prompt_at >= nous.PROMPT_TTL_SEC
+    ):
+        try:
+            prompt = fn()
+        except Exception as exc:
+            LOG.warning("persona prompt failed: %s", type(exc).__name__)
+            prompt = ""
+        _persona_prompt_cache = prompt or nous.FALLBACK_PROMPT
+        _persona_prompt_fn = fn
+        _persona_prompt_at = now
+    return _persona_prompt_cache
+
+
+def _system_prompt(user_text: str = "") -> str:
+    return "\n\n".join([_persona_prompt(), SYSTEM_PROMPT, DELEGATE_PROMPT])
+
+
+def _with_turn_context(user_text: str) -> str:
+    """Append recall and task-status blocks to the final user message only.
+
+    Kept out of _system_prompt so the cached system prefix stays stable.
+    """
+    parts = []
+    try:
+        recall = nous.recall(user_text)
+    except Exception as exc:
+        LOG.warning("nous recall failed: %s", type(exc).__name__)
+        recall = ""
+    if recall:
+        parts.append(f"【回想（Nous）】\n{recall}")
+    if _agent_enabled():
+        try:
+            brief = task_store.get_task_store().pending_brief()
+        except Exception as exc:
+            LOG.warning("task brief failed: %s", type(exc).__name__)
+            brief = ""
+        if brief:
+            parts.append(brief)
+    if not parts:
+        return user_text
+    return user_text + "\n\n" + "\n\n".join(parts)
 
 
 def generate_reply(history: list[dict], user_text: str) -> str:
     base_url, key, model = _llm_settings()
     messages = [
-        {"role": "system", "content": _system_prompt(user_text)},
+        {"role": "system", "content": _system_prompt()},
         *history,
-        {"role": "user", "content": user_text},
+        {"role": "user", "content": _with_turn_context(user_text)},
     ]
     last_reason = "unknown"
     for attempt in range(2):
@@ -446,9 +508,9 @@ def generate_reply_stream(history: list[dict], user_text: str, delegations: list
     max_tokens = _llm_tool_max_tokens() if use_tools else 512
     base_url, key, model = _llm_settings()
     messages = [
-        {"role": "system", "content": _system_prompt(user_text)},
+        {"role": "system", "content": _system_prompt()},
         *history,
-        {"role": "user", "content": user_text},
+        {"role": "user", "content": _with_turn_context(user_text)},
     ]
     for attempt in range(2):
         buf = ""
@@ -518,7 +580,36 @@ def generate_reply_stream(history: list[dict], user_text: str, delegations: list
                         if not parse_error and not isinstance(args, dict):
                             parse_error = f"not-dict:{type(args).__name__}"
                             args = {}
-                        task = args.get("task") if isinstance(args, dict) else None
+                        action_raw = args.get("action")
+                        if action_raw is None or action_raw == "":
+                            action = "submit"
+                        elif isinstance(action_raw, str):
+                            action = action_raw.strip().lower()
+                        else:
+                            _warn_invalid_delegate_args("action invalid", raw_args)
+                            continue
+                        if action in ("cancel", "ack"):
+                            task_id = args.get("task_id")
+                            if not isinstance(task_id, str) or not task_id.strip():
+                                _warn_invalid_delegate_args(
+                                    parse_error or f"{action} task_id missing/invalid", raw_args
+                                )
+                                continue
+                            delegations.append(
+                                {
+                                    "name": "delegate_task",
+                                    "action": action,
+                                    "task_id": task_id.strip(),
+                                }
+                            )
+                            continue
+                        if action == "list":
+                            delegations.append({"name": "delegate_task", "action": "list"})
+                            continue
+                        if action != "submit":
+                            _warn_invalid_delegate_args("action unknown", raw_args)
+                            continue
+                        task = args.get("task")
                         if not isinstance(task, str) or not task.strip():
                             _warn_invalid_delegate_args(
                                 parse_error or "task missing/invalid", raw_args
@@ -1464,7 +1555,72 @@ class Session:
             except queue.Empty:
                 return
 
+    def _drop_queued_report(self, tid: str) -> None:
+        kept = []
+        while True:
+            try:
+                rep = self.report_q.get_nowait()
+            except queue.Empty:
+                break
+            if str(rep.get("id")) != tid:
+                kept.append(rep)
+        for rep in kept:
+            self.report_q.put(rep)
+
+    def _handle_delegate_action(self, action: str, task_id: str) -> str | None:
+        store = task_store.get_task_store()
+        if action == "list":
+            self._log_event({"type": "delegate_action", "action": "list"})
+            return None
+        tid = task_id.strip()
+        if not tid:
+            return None
+        self._log_event({"type": "delegate_action", "action": action, "task_id": tid})
+        if action == "ack":
+            try:
+                store.ack(tid)
+            except Exception as exc:
+                LOG.warning("task store ack failed: %s", type(exc).__name__)
+            return None
+        rec = None
+        try:
+            rec = store.get(tid)
+        except Exception as exc:
+            LOG.warning("task store get failed: %s", type(exc).__name__)
+        cancelled = False
+        try:
+            cancel = getattr(_get_subagent(), "cancel", None)
+            if callable(cancel):
+                cancelled = bool(cancel(tid))
+        except Exception as exc:
+            LOG.warning("agent cancel failed: %s", type(exc).__name__)
+        if cancelled:
+            # on_done owns the store update and the single cancelled event.
+            return "キャンセルした"
+        status = str((rec or {}).get("status") or "")
+        if status == "done" and not rec.get("reported"):
+            try:
+                store.mark_status(tid, "cancelled")
+                store.ack(tid)
+            except Exception as exc:
+                LOG.warning("task store cancel failed: %s", type(exc).__name__)
+            self._drop_queued_report(tid)
+            return "キャンセルした（報告は破棄）"
+        if status == "cancelled":
+            return "既に中止済み"
+        return "実行中ではない/見つからない"
+
     def _handle_report(self, rep: dict) -> None:
+        rid = rep.get("id")
+        if rid:
+            try:
+                rec = task_store.get_task_store().get(str(rid))
+            except Exception:
+                rec = None
+            if rec is not None and (
+                rec.get("status") == "cancelled" or rec.get("reported")
+            ):
+                return
         with self._state_lock:
             if self._closed or self._stop.is_set():
                 return
@@ -1484,8 +1640,8 @@ class Session:
             result_text = f"失敗（{error}）"
             tail = "これをユーザーに簡潔に報告して。失敗したことを自分の言葉で短く詫びて。前置き不要、音声で読み上げるので1〜3文。"
         report_text = (
-            f"（システム通知：サブエージェントの調査が終わった）\n依頼: {goal}\n"
-            f"結果:\n{result_text}\n\n{tail}"
+            f"（システム通知：サブエージェントの調査が終わった）\n依頼ID: {rep.get('id')}\n"
+            f"依頼: {goal}\n結果:\n{result_text}\n\n{tail}"
         )
         if not rep.get("_agent_done_emitted"):
             rep["_agent_done_emitted"] = True
@@ -1572,6 +1728,7 @@ class Session:
                         self.report_q.put(rep)
                 return
             if spoken:
+                acked = False
                 with self._state_lock:
                     if self.active and self._gen == gen:
                         self.history.extend(
@@ -1584,6 +1741,12 @@ class Session:
                             ]
                         )
                         self.history = self.history[-10:]
+                        acked = bool(rep.get("id"))
+                if acked:
+                    try:
+                        task_store.get_task_store().ack(str(rep["id"]))
+                    except Exception as exc:
+                        LOG.warning("task store ack failed: %s", type(exc).__name__)
         except Exception as exc:
             LOG.warning("report turn failed: %s", type(exc).__name__)
             with self._state_lock:
@@ -1729,7 +1892,13 @@ class Session:
                             and not self._stop.is_set()
                         )
                     if still and not spoken:
-                        fallback = "ちょっと調べてくるね。"
+                        has_submit = any(
+                            str(d.get("action") or "submit") == "submit"
+                            for d in delegations
+                        )
+                        fallback = (
+                            "ちょっと調べてくるね。" if has_submit else "わかった。"
+                        )
                         with self._state_lock:
                             if self.active and (gen is None or self._gen == gen):
                                 self.emit({"type": "assistant_text", "text": fallback})
@@ -1770,6 +1939,12 @@ class Session:
                         still = not self._closed and not self._stop.is_set()
                     if still:
                         for delegation in delegations:
+                            action = str(delegation.get("action") or "submit")
+                            if action in ("cancel", "ack", "list"):
+                                self._handle_delegate_action(
+                                    action, str(delegation.get("task_id") or "")
+                                )
+                                continue
                             task = str(delegation.get("task") or "").strip()
                             if not task:
                                 continue
@@ -1778,14 +1953,25 @@ class Session:
                                 still = not self._closed and not self._stop.is_set()
                             if not still:
                                 break
+                            try:
+                                tid = task_store.get_task_store().create(
+                                    goal=task,
+                                    task=task,
+                                    timeout_sec=timeout_sec,
+                                    session_id=self.session_id,
+                                )
+                            except Exception as exc:
+                                LOG.warning("task store create failed: %s", type(exc).__name__)
+                                tid = None
                             holder = {
-                                "id": None,
+                                "id": tid,
                                 "queued": False,
                                 "started": False,
                                 "started_emitted": False,
                                 "ready": False,
                                 "pending_events": [],
                                 "pending_done": None,
+                                "cancelled_emitted": False,
                             }
 
                             def queue_report(res, task=task, holder=holder, timeout_sec=timeout_sec):
@@ -1865,9 +2051,56 @@ class Session:
                                 holder=holder,
                                 timeout_sec=timeout_sec,
                                 queue_report=queue_report,
+                                tid=tid,
                             ):
+                                err = str(res.get("error") or "")
+                                is_cancelled = err == "cancelled"
+                                if tid:
+                                    try:
+                                        store = task_store.get_task_store()
+                                        prev = store.get(tid)
+                                        if prev is not None and prev.get("status") == "cancelled":
+                                            is_cancelled = True
+                                        if is_cancelled:
+                                            store.mark_done(
+                                                tid,
+                                                ok=False,
+                                                result="",
+                                                error="cancelled",
+                                            )
+                                        else:
+                                            store.mark_done(
+                                                tid,
+                                                ok=bool(res.get("ok")),
+                                                result=str(res.get("result") or ""),
+                                                error=err,
+                                            )
+                                        latest = store.get(tid)
+                                        if (
+                                            latest is not None
+                                            and latest.get("status") == "cancelled"
+                                        ):
+                                            is_cancelled = True
+                                    except Exception as exc:
+                                        LOG.warning(
+                                            "task store mark_done failed: %s",
+                                            type(exc).__name__,
+                                        )
                                 with self._state_lock:
                                     if self._closed or self._stop.is_set():
+                                        return
+                                    if is_cancelled:
+                                        if not holder["cancelled_emitted"]:
+                                            holder["cancelled_emitted"] = True
+                                            self.emit(
+                                                {
+                                                    "type": "agent_task",
+                                                    "id": tid or holder["id"] or res.get("id"),
+                                                    "status": "cancelled",
+                                                    "goal": task,
+                                                    "timeout_sec": timeout_sec,
+                                                }
+                                            )
                                         return
                                     if holder["started_emitted"] or holder["ready"]:
                                         queue_report(res)
@@ -1875,17 +2108,32 @@ class Session:
                                         holder["pending_done"] = res
 
                             try:
-                                task_id = _get_subagent().submit(
-                                    task,
-                                    timeout_sec=timeout_sec,
-                                    on_event=on_event,
-                                    on_done=on_done,
-                                    on_started=on_started,
-                                )
+                                pool = _get_subagent()
+                                submit_kw = {
+                                    "timeout_sec": timeout_sec,
+                                    "on_event": on_event,
+                                    "on_done": on_done,
+                                    "on_started": on_started,
+                                }
+                                if tid is not None:
+                                    try:
+                                        params = inspect.signature(pool.submit).parameters
+                                    except (TypeError, ValueError):
+                                        params = {}
+                                    if "task_id" in params:
+                                        submit_kw["task_id"] = tid
+                                task_id = pool.submit(task, **submit_kw)
                             except Exception as exc:
                                 LOG.warning("agent submit failed: %s", type(exc).__name__)
+                                if tid:
+                                    try:
+                                        task_store.get_task_store().mark_done(
+                                            tid, ok=False, error="submit failed"
+                                        )
+                                    except Exception:
+                                        pass
                                 continue
-                            holder["id"] = task_id
+                            holder["id"] = tid or task_id
                             with self._state_lock:
                                 allowed = not self._closed and not self._stop.is_set()
                                 if allowed:
@@ -2175,6 +2423,15 @@ async def ws_endpoint(ws: WebSocket):
             with _session_lock:
                 if _current is session:
                     _current = None
+
+
+@app.on_event("startup")
+def _mark_stale_tasks() -> None:
+    # Tasks left pending by a previous process can never finish; mark them cancelled.
+    try:
+        task_store.get_task_store().mark_stale_on_startup()
+    except Exception as exc:
+        LOG.warning("task store startup cleanup failed: %s", type(exc).__name__)
 
 
 @app.on_event("startup")

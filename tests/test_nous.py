@@ -35,12 +35,16 @@ class FakeLlmResp:
 @pytest.fixture(autouse=True)
 def _reset_nous(monkeypatch):
     nous.clear_cache()
+    server._persona_prompt_cache = None
+    server._persona_prompt_fn = None
     monkeypatch.delenv("AIZUCHI_NOUS_ENABLED", raising=False)
     monkeypatch.delenv("AIZUCHI_NOUS_URL", raising=False)
     monkeypatch.delenv("AIZUCHI_NOUS_PERSONA", raising=False)
     monkeypatch.delenv("AIZUCHI_NOUS_TIMEOUT", raising=False)
     yield
     nous.clear_cache()
+    server._persona_prompt_cache = None
+    server._persona_prompt_fn = None
 
 
 def _enable(tmp_path, monkeypatch):
@@ -145,9 +149,14 @@ def test_generate_reply_injects_persona_and_recall(tmp_path, monkeypatch):
     assert messages[0]["role"] == "system"
     system = messages[0]["content"]
     assert "PERSONA_MARK" in system
-    assert "[NOUS CONTEXT]" in system
-    assert "MEMORY_MARK" in system
-    assert messages[1:] == [*history, {"role": "user", "content": "今日の話"}]
+    assert "[NOUS CONTEXT]" not in system
+    assert "MEMORY_MARK" not in system
+    user_msg = messages[-1]["content"]
+    assert user_msg.startswith("今日の話")
+    assert "【回想（Nous）】" in user_msg
+    assert "[NOUS CONTEXT]" in user_msg
+    assert "MEMORY_MARK" in user_msg
+    assert messages[1:-1] == history
 
 
 def test_generate_reply_still_answers_when_nous_fails(tmp_path, monkeypatch):

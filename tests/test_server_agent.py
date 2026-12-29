@@ -42,6 +42,8 @@ def _auth(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "AUTH_PATH", p)
     monkeypatch.setenv("AIZUCHI_NOUS_JSON", str(tmp_path / "no-nous.json"))
     server.nous.clear_cache()
+    server._persona_prompt_cache = None
+    server._persona_prompt_fn = None
     monkeypatch.delenv("AIZUCHI_LLM_MODEL", raising=False)
     monkeypatch.delenv("AZUCHI_LLM_MODEL", raising=False)
     monkeypatch.setenv("AIZUCHI_AGENT_ENABLED", "1")
@@ -91,6 +93,35 @@ def _content_lines(text):
     return lines
 
 
+def _tool_lines_args(args_json, preface=None):
+    lines = []
+    if preface:
+        for ch in preface:
+            lines.append(_chunk({"content": ch}))
+    lines.append(
+        _chunk(
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_1",
+                        "function": {"name": "delegate_task", "arguments": args_json},
+                    }
+                ]
+            }
+        )
+    )
+    lines.append("data: [DONE]")
+    return lines
+
+
+@pytest.fixture(autouse=True)
+def _isolate_task_store(tmp_path):
+    server.task_store.reset_task_store(tmp_path / "tasks.json")
+    yield
+    server.task_store.reset_task_store(None)
+
+
 class FakeBcEngine:
     def feed(self, samples):
         pass
@@ -105,12 +136,15 @@ class FakeBcEngine:
 class FakeManager:
     def __init__(self):
         self.submissions = []
+        self.cancels = []
         self.prewarmed = False
         self.closed = False
         self.auto_start = True
 
-    def submit(self, task, *, timeout_sec, on_event, on_done, on_started=None):
-        tid = f"task-{len(self.submissions) + 1}"
+    def submit(
+        self, task, *, timeout_sec, on_event, on_done, on_started=None, task_id=None
+    ):
+        tid = task_id or f"task-{len(self.submissions) + 1}"
         self.submissions.append(
             {
                 "id": tid,
@@ -124,6 +158,24 @@ class FakeManager:
         if on_started is not None and self.auto_start:
             on_started(tid)
         return tid
+
+    def cancel(self, task_id):
+        self.cancels.append(task_id)
+        for sub in self.submissions:
+            if sub["id"] == task_id and not sub.get("cancelled"):
+                sub["cancelled"] = True
+                if sub.get("on_done") is not None:
+                    sub["on_done"](
+                        {
+                            "ok": False,
+                            "result": "",
+                            "error": "cancelled",
+                            "task": sub["task"],
+                            "id": task_id,
+                        }
+                    )
+                return True
+        return False
 
     def prewarm(self):
         self.prewarmed = True
@@ -895,9 +947,17 @@ def test_close_discards_report_backlog_and_old_callbacks_do_not_leak(tmp_path, m
 
 def test_delegate_tool_schema_requires_timeout_sec():
     fn = server.DELEGATE_TOOL["function"]
-    assert fn["parameters"]["required"] == ["task", "timeout_sec"]
-    assert fn["parameters"]["properties"]["timeout_sec"]["type"] == "integer"
+    props = fn["parameters"]["properties"]
+    assert fn["parameters"]["required"] == ["action"]
+    assert props["action"]["type"] == "string"
+    assert props["action"]["enum"] == ["submit", "cancel", "ack", "list"]
+    assert props["action"]["default"] == "submit"
+    assert props["timeout_sec"]["type"] == "integer"
+    assert "task_id" in props
     assert "timeout_sec" in server.DELEGATE_PROMPT
+    assert "task" in server.DELEGATE_PROMPT
+    desc = fn["description"]
+    assert "submit" in desc and "cancel" in desc and "ack" in desc and "list" in desc
 
 
 def _delegations_for_args(args_json, tmp_path, monkeypatch):
@@ -1258,3 +1318,677 @@ def test_parallel_delegation_done_goals_do_not_cross(tmp_path, monkeypatch):
             sess._stop.set()
     assert "依頼: 株価" in prompts[0] and "株価結果" in prompts[0]
     assert "依頼: 天気" in prompts[1] and "天気結果" in prompts[1]
+
+
+def test_delegate_action_omitted_equals_submit(tmp_path, monkeypatch):
+    omitted = _delegations_for_args(
+        '{"task":"東京の天気","timeout_sec":120}', tmp_path, monkeypatch
+    )
+    explicit = _delegations_for_args(
+        '{"action":"submit","task":"東京の天気","timeout_sec":120}', tmp_path, monkeypatch
+    )
+    assert omitted == [
+        {"name": "delegate_task", "task": "東京の天気", "timeout_sec": 120.0}
+    ]
+    assert explicit == omitted
+
+
+def test_delegate_cancel_ack_list_delegations(tmp_path, monkeypatch):
+    assert _delegations_for_args(
+        '{"action":"cancel","task_id":"task-3"}', tmp_path, monkeypatch
+    ) == [{"name": "delegate_task", "action": "cancel", "task_id": "task-3"}]
+    assert _delegations_for_args(
+        '{"action":"ack","task_id":"task-3"}', tmp_path, monkeypatch
+    ) == [{"name": "delegate_task", "action": "ack", "task_id": "task-3"}]
+    assert _delegations_for_args('{"action":"list"}', tmp_path, monkeypatch) == [
+        {"name": "delegate_task", "action": "list"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "args_json",
+    [
+        '{"action":"cancel"}',
+        '{"action":"cancel","task_id":""}',
+        '{"action":"ack","task_id":5}',
+    ],
+)
+def test_delegate_action_missing_task_id_skipped(args_json, tmp_path, monkeypatch):
+    assert _delegations_for_args(args_json, tmp_path, monkeypatch) == []
+
+
+def test_delegate_unknown_action_skipped_with_warning(tmp_path, monkeypatch, caplog):
+    logging = __import__("logging")
+    with caplog.at_level(logging.WARNING):
+        delegations = _delegations_for_args(
+            '{"action":"bogus","task":"x","timeout_sec":60}', tmp_path, monkeypatch
+        )
+    assert delegations == []
+    assert "action unknown" in caplog.text
+
+
+def test_ws_cancel_cancels_pool_and_store_without_report(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    fake_mgr = FakeManager()
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if len(calls) == 1:
+            return _tool_lines(preface="ちょっと調べてくるね。")
+        tid = fake_mgr.submissions[0]["id"]
+        return _tool_lines_args(
+            '{"action":"cancel","task_id":"' + tid + '"}', preface="やめとくね。"
+        )
+
+    _setup_ws(monkeypatch, fake_mgr, handler)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started"
+        )
+        tid = fake_mgr.submissions[0]["id"]
+        ws.send_json({"type": "playback_done"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "cancelled"
+        )
+        cancelled = [
+            m
+            for m in seen
+            if m.get("type") == "agent_task" and m.get("status") == "cancelled"
+        ]
+        assert cancelled == [
+            {
+                "type": "agent_task",
+                "id": tid,
+                "status": "cancelled",
+                "goal": "東京の天気",
+                "timeout_sec": 120.0,
+            }
+        ]
+        assert fake_mgr.cancels == [tid]
+        rec = store.get(tid)
+        assert rec["status"] == "cancelled"
+        assert rec["reported"] is True
+        sess = server._current
+        time.sleep(0.2)
+        assert sess.report_q.empty()
+        assert len(calls) == 2
+
+
+def test_ws_on_done_cancelled_emits_and_skips_report(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, lambda req: _tool_lines(preface="ちょっと調べてくるね。"))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started"
+        )
+        sub = fake_mgr.submissions[0]
+        sub["on_done"](
+            {
+                "ok": False,
+                "result": "",
+                "error": "cancelled",
+                "task": sub["task"],
+                "id": sub["id"],
+            }
+        )
+        seen = _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "cancelled"
+        )
+        msg = [m for m in seen if m.get("status") == "cancelled"][-1]
+        assert msg == {
+            "type": "agent_task",
+            "id": sub["id"],
+            "status": "cancelled",
+            "goal": "東京の天気",
+            "timeout_sec": 120.0,
+        }
+        sub["on_done"](
+            {
+                "ok": False,
+                "result": "",
+                "error": "cancelled",
+                "task": sub["task"],
+                "id": sub["id"],
+            }
+        )
+        time.sleep(0.2)
+        sess = server._current
+        assert sess.report_q.empty()
+        rec = store.get(sub["id"])
+        assert rec["status"] == "cancelled"
+        assert rec["reported"] is True
+
+
+def test_ws_ack_removes_task_from_brief(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=120.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    assert store.pending_brief()
+    fake_mgr = FakeManager()
+    _setup_ws(
+        monkeypatch,
+        fake_mgr,
+        lambda req: _tool_lines_args(
+            '{"action":"ack","task_id":"' + tid + '"}', preface="わかった。"
+        ),
+    )
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(ws, lambda m: m.get("type") == "say")
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not store.get(tid)["reported"]:
+            time.sleep(0.02)
+        assert store.get(tid)["reported"] is True
+        assert store.pending_brief() == ""
+        assert fake_mgr.submissions == []
+
+
+def test_ws_list_does_not_submit(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    _setup_ws(
+        monkeypatch,
+        fake_mgr,
+        lambda req: _tool_lines_args('{"action":"list"}', preface="見てみるね。"),
+    )
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(ws, lambda m: m.get("type") == "say")
+        sess = server._current
+        lines = []
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            lines = (
+                sess._log_path.read_text(encoding="utf-8").splitlines()
+                if sess._log_path.is_file()
+                else []
+            )
+            if any('"action": "list"' in line for line in lines):
+                break
+            time.sleep(0.02)
+        assert fake_mgr.submissions == []
+        assert any('"action": "list"' in line for line in lines)
+
+
+def test_ws_report_includes_task_id_and_auto_acks(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    fake_mgr = FakeManager()
+    calls = []
+
+    def handler(req):
+        calls.append(req["messages"])
+        last = req["messages"][-1]["content"]
+        if last.startswith("（システム通知："):
+            return _content_lines("晴れだったよ。")
+        return _tool_lines(preface="ちょっと調べてくるね。")
+
+    _setup_ws(monkeypatch, fake_mgr, handler)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started"
+        )
+        sub = fake_mgr.submissions[0]
+        tid = sub["id"]
+        assert tid == "task-1"
+        ws.send_json({"type": "playback_done"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        sub["on_done"](
+            {"ok": True, "result": "東京は晴れ", "error": "", "task": sub["task"], "id": tid}
+        )
+        _recv_until(ws, lambda m: m.get("type") == "say")
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not store.get(tid)["reported"]:
+            time.sleep(0.02)
+        rec = store.get(tid)
+        assert rec["status"] == "done"
+        assert rec["reported"] is True
+        report_msgs = [
+            msgs[-1]["content"]
+            for msgs in calls
+            if msgs[-1]["content"].startswith("（システム通知：")
+        ]
+        assert any("依頼ID: task-1" in c for c in report_msgs)
+
+
+def test_discarded_report_does_not_ack(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    sess = server.Session()
+    sess.report_q.put(
+        {"id": tid, "goal": "天気", "ok": True, "result": "晴れ", "error": "", "task": "天気"}
+    )
+    sess._discard_reports()
+    assert sess.report_q.empty()
+    assert store.get(tid)["reported"] is False
+    assert tid in store.pending_brief()
+
+
+def _capture_llm_calls(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        calls.append(json)
+        return FakeStreamResp(_content_lines("うん。"))
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    return calls
+
+
+def test_task_brief_appended_to_last_user_only(tmp_path, monkeypatch):
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    calls = _capture_llm_calls(tmp_path, monkeypatch)
+    history = [
+        {"role": "user", "content": "前"},
+        {"role": "assistant", "content": "あ"},
+    ]
+    list(server.generate_reply_stream(history, "今", delegations=[]))
+    assert calls[0]["messages"][0] == {
+        "role": "system",
+        "content": server._system_prompt("今"),
+    }
+    assert calls[0]["messages"][1:3] == history
+    assert calls[0]["messages"][-1] == {"role": "user", "content": "今"}
+    assert history == [
+        {"role": "user", "content": "前"},
+        {"role": "assistant", "content": "あ"},
+    ]
+
+    store.create(goal="天気", task="天気", timeout_sec=60.0)
+    calls.clear()
+    list(server.generate_reply_stream(history, "今", delegations=[]))
+    msgs = calls[0]["messages"]
+    brief = store.pending_brief()
+    assert brief
+    assert msgs[0] == {"role": "system", "content": server._system_prompt("今")}
+    assert msgs[1:3] == history
+    assert msgs[-1] == {"role": "user", "content": "今\n\n" + brief}
+
+
+def test_generate_reply_applies_task_brief(tmp_path, monkeypatch):
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    _auth(tmp_path, monkeypatch)
+    store.create(goal="天気", task="天気", timeout_sec=60.0)
+    seen = []
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "choices": [
+                    {"message": {"content": "うん。"}, "finish_reason": "stop"}
+                ]
+            }
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        seen.append(json["messages"])
+        return Resp()
+
+    monkeypatch.setattr(server.httpx, "post", fake_post)
+    assert server.generate_reply([], "今") == "うん。"
+    assert seen[0][0] == {"role": "system", "content": server._system_prompt("今")}
+    assert seen[0][-1] == {
+        "role": "user",
+        "content": "今\n\n" + store.pending_brief(),
+    }
+
+
+def test_task_brief_disabled_when_agent_disabled(tmp_path, monkeypatch):
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    calls = _capture_llm_calls(tmp_path, monkeypatch)
+    store.create(goal="天気", task="天気", timeout_sec=60.0)
+    monkeypatch.setenv("AIZUCHI_AGENT_ENABLED", "0")
+    list(server.generate_reply_stream([], "今", delegations=[]))
+    assert calls[0]["messages"][-1] == {"role": "user", "content": "今"}
+
+def test_handle_delegate_action_cancel_states(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    fake_mgr = FakeManager()
+    monkeypatch.setattr(server, "_get_subagent", lambda: fake_mgr)
+    sess = server.Session()
+    sess._log_event = lambda msg: None
+    events = []
+    sess.emit = events.append
+
+    # active: pool.cancel True -> handler leaves store/event to on_done
+    active = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    fake_mgr.submissions.append(
+        {
+            "id": active,
+            "task": "天気",
+            "timeout_sec": 60.0,
+            "on_event": None,
+            "on_done": lambda res: None,
+            "on_started": None,
+        }
+    )
+    assert sess._handle_delegate_action("cancel", active) == "キャンセルした"
+    assert store.get(active)["status"] == "pending"
+    assert events == []
+    assert fake_mgr.cancels == [active]
+
+    # done unreported: drop queued report and mark reported
+    done = store.create(goal="完了", task="完了", timeout_sec=60.0)
+    store.mark_done(done, ok=True, result="晴れ")
+    sess.report_q.put({"id": done, "goal": "完了", "ok": True, "result": "晴れ"})
+    assert sess._handle_delegate_action("cancel", done) == "キャンセルした（報告は破棄）"
+    assert sess.report_q.empty()
+    rec = store.get(done)
+    assert rec["status"] == "cancelled"
+    assert rec["reported"] is True
+    assert events == []
+
+    # already cancelled (second cancel)
+    assert sess._handle_delegate_action("cancel", done) == "既に中止済み"
+
+    # already reported done
+    reported = store.create(goal="報告済み", task="報告済み", timeout_sec=60.0)
+    store.mark_done(reported, ok=True, result="晴れ")
+    store.ack(reported)
+    assert (
+        sess._handle_delegate_action("cancel", reported)
+        == "実行中ではない/見つからない"
+    )
+
+    # already cancelled
+    canc = store.create(goal="中止", task="中止", timeout_sec=60.0)
+    store.mark_done(canc, ok=False, error="cancelled")
+    assert sess._handle_delegate_action("cancel", canc) == "既に中止済み"
+
+    # unknown
+    assert sess._handle_delegate_action("cancel", "task-999") == "実行中ではない/見つからない"
+
+
+def test_cancelled_report_guard_skips_llm(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=False, error="cancelled")
+    sess = server.Session()
+    sess._log_event = lambda msg: None
+    events = []
+    sess.emit = events.append
+    sess.active = True
+    sess.state = "listening"
+    called = []
+    monkeypatch.setattr(
+        server,
+        "generate_reply_stream",
+        lambda *a, **k: called.append((a, k)) or [],
+    )
+    sess._handle_report(
+        {"id": tid, "goal": "天気", "ok": False, "result": "", "error": "cancelled"}
+    )
+    assert called == []
+    assert events == []
+    assert sess.report_q.empty()
+
+
+def test_ws_non_submit_fallback_is_short(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, lambda req: _tool_lines_args('{"action":"list"}'))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(ws, lambda m: m.get("type") == "say")
+        texts = [m["text"] for m in seen if m.get("type") == "say"]
+        assert "わかった。" in texts
+        assert "ちょっと調べてくるね。" not in texts
+
+
+def test_system_prompt_stable_and_recall_in_last_user(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    monkeypatch.setattr(server.nous, "persona_prompt", lambda: "PERSONA_FIXED")
+    recalls = iter(["MEM_A", "MEM_B"])
+    monkeypatch.setattr(server.nous, "recall", lambda text: next(recalls))
+    calls = []
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        calls.append(json)
+        return FakeStreamResp(_content_lines("うん。"))
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    history = [{"role": "user", "content": "前"}, {"role": "assistant", "content": "あ"}]
+    list(server.generate_reply_stream(history, "今", delegations=[]))
+    list(server.generate_reply_stream(history, "今", delegations=[]))
+    assert calls[0]["messages"][0] == calls[1]["messages"][0]
+    assert "PERSONA_FIXED" in calls[0]["messages"][0]["content"]
+    for i, mem in enumerate(["MEM_A", "MEM_B"]):
+        msgs = calls[i]["messages"]
+        assert "【回想（Nous）】" not in msgs[0]["content"]
+        assert mem in msgs[-1]["content"]
+        assert msgs[-1]["content"].startswith("今")
+        assert msgs[1:3] == history
+    assert history == [
+        {"role": "user", "content": "前"},
+        {"role": "assistant", "content": "あ"},
+    ]
+
+
+def test_startup_marks_stale_cancelled_and_excluded_from_brief(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="古い依頼", task="古い依頼", timeout_sec=60.0)
+    assert tid in store.pending_brief()
+    server._mark_stale_tasks()
+    rec = store.get(tid)
+    assert rec["status"] == "cancelled"
+    assert rec["reported"] is True
+    assert store.pending_brief() == ""
+
+
+def test_brief_goes_to_last_user_not_system_or_history(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    calls = _capture_llm_calls(tmp_path, monkeypatch)
+    history = [{"role": "user", "content": "前"}, {"role": "assistant", "content": "あ"}]
+    list(server.generate_reply_stream(history, "今", delegations=[]))
+    msgs = calls[0]["messages"]
+    brief = store.pending_brief()
+    assert brief
+    assert brief not in msgs[0]["content"]
+    assert msgs[-1]["role"] == "user"
+    assert msgs[-1]["content"] == "今\n\n" + brief
+    assert history == [
+        {"role": "user", "content": "前"},
+        {"role": "assistant", "content": "あ"},
+    ]
+
+
+def test_agent_disabled_no_delegate_tool_no_brief(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    store.create(goal="天気", task="天気", timeout_sec=60.0)
+    monkeypatch.setenv("AIZUCHI_AGENT_ENABLED", "0")
+    calls = []
+    monkeypatch.setattr(
+        server.httpx,
+        "stream",
+        lambda method, url, headers=None, json=None, timeout=None: (
+            calls.append(json) or FakeStreamResp(_content_lines("うん。"))
+        ),
+    )
+    list(server.generate_reply_stream([], "今", delegations=[]))
+    assert "tools" not in calls[0]
+    assert calls[0]["messages"][-1] == {"role": "user", "content": "今"}
+
+
+def test_ws_cancel_after_mark_done_before_queue_report(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    fake_mgr = FakeManager()
+    fake_mgr.cancel = lambda tid: False
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return _tool_lines(preface="ちょっと調べてくるね。")
+
+    _setup_ws(monkeypatch, fake_mgr, handler)
+    orig_mark_done = store.mark_done
+
+    def mark_done_then_cancel(task_id, ok, result="", error=""):
+        orig_mark_done(task_id, ok, result, error)
+        sess = server._current
+        if sess is not None:
+            sess._handle_delegate_action("cancel", task_id)
+
+    monkeypatch.setattr(store, "mark_done", mark_done_then_cancel)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started"
+        )
+        sub = fake_mgr.submissions[0]
+        sub["on_done"](
+            {
+                "ok": True,
+                "result": "晴れ",
+                "error": "",
+                "task": sub["task"],
+                "id": sub["id"],
+            }
+        )
+        time.sleep(0.2)
+        sess = server._current
+        assert sess.report_q.empty()
+        rec = store.get(sub["id"])
+        assert rec["status"] == "cancelled"
+        assert rec["reported"] is True
+        assert len(calls) == 1
+
+
+def test_reported_task_report_guard_skips_llm(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    store.ack(tid)
+    sess = server.Session()
+    sess._log_event = lambda msg: None
+    events = []
+    sess.emit = events.append
+    sess.active = True
+    sess.state = "listening"
+    called = []
+    monkeypatch.setattr(
+        server,
+        "generate_reply_stream",
+        lambda *a, **k: called.append((a, k)) or [],
+    )
+    sess._handle_report(
+        {"id": tid, "goal": "天気", "ok": True, "result": "晴れ", "error": ""}
+    )
+    assert called == []
+    assert events == []
+    assert sess.report_q.empty()
+
+
+def test_report_interrupted_after_say_does_not_ack(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+
+    def fake_stream(history, text):
+        yield "一文目。"
+        with sess._state_lock:
+            sess._gen += 1
+        yield "二文目。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    monkeypatch.setattr(
+        server, "synthesize_speech", lambda text: server.AUDIO_DIR / "test_say.wav"
+    )
+    sess = server.Session()
+    sess.active = True
+    sess.state = "listening"
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    sess._handle_report(
+        {"id": tid, "goal": "天気", "ok": True, "result": "晴れ", "error": ""}
+    )
+    assert sess.report_q.empty()
+    assert [m["text"] for m in emitted if m.get("type") == "say"] == ["一文目。"]
+    assert sess.history == []
+    assert store.get(tid)["reported"] is False
+
+
+def test_persona_prompt_cache_respects_ttl(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    calls = []
+    prompts = iter(["P1", "P2"])
+
+    def fake_persona():
+        calls.append(1)
+        return next(prompts)
+
+    monkeypatch.setattr(server.nous, "persona_prompt", fake_persona)
+    assert server._persona_prompt() == "P1"
+    assert server._persona_prompt() == "P1"
+    assert len(calls) == 1
+    assert server._system_prompt().startswith("P1")
+    monkeypatch.setattr(
+        server, "_persona_prompt_at", time.monotonic() - server.nous.PROMPT_TTL_SEC - 1
+    )
+    assert server._persona_prompt() == "P2"
+    assert len(calls) == 2
+
+
+def test_persona_prompt_cache_recovers_from_fallback_after_ttl(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    calls = []
+
+    def flaky_persona():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return "RECOVERED"
+
+    monkeypatch.setattr(server.nous, "persona_prompt", flaky_persona)
+    assert server._persona_prompt() == server.nous.FALLBACK_PROMPT
+    assert server._persona_prompt() == server.nous.FALLBACK_PROMPT
+    assert len(calls) == 1
+    monkeypatch.setattr(
+        server, "_persona_prompt_at", time.monotonic() - server.nous.PROMPT_TTL_SEC - 1
+    )
+    assert server._persona_prompt() == "RECOVERED"
+    assert len(calls) == 2

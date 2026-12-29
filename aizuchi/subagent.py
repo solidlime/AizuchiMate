@@ -213,10 +213,12 @@ class PiSubagent:
         self._stderr_thread: threading.Thread | None = None
         self._proc_dead = threading.Event()
         self._pending: dict[str, queue.Queue] = {}
+        self._items: dict[str, dict] = {}
         self._id_counter = 0
         self._task_counter = 0
         self._current: dict | None = None
         self._last_assistant_text = ""
+        self._session_established = False
 
     # --- agent dir isolation ---
     def _prepare_agent_dir(self) -> None:
@@ -308,6 +310,7 @@ class PiSubagent:
                 self._stdin = proc.stdin
                 self._proc_dead.clear()
                 self._last_assistant_text = ""
+                self._session_established = False
                 self._reader = threading.Thread(
                     target=self._reader_loop, args=(proc,), daemon=True
                 )
@@ -331,6 +334,7 @@ class PiSubagent:
         self._stdin = None
         self._reader = None
         self._stderr_thread = None
+        self._session_established = False
         if stdin is not None:
             try:
                 stdin.close()
@@ -491,6 +495,7 @@ class PiSubagent:
         result = ""
         error = ""
         timed_out = False
+        cancelled = False
         prompt_sent = False
         try:
             self._ensure_process()
@@ -503,15 +508,28 @@ class PiSubagent:
             if remaining <= 0:
                 timed_out = True
                 error = "timeout"
+            elif task["cancel"].is_set():
+                cancelled = True
+                error = "cancelled"
             else:
-                try:
-                    self._rpc_call({"type": "new_session"}, timeout=min(10.0, remaining))
-                except Exception as exc:
-                    LOG.warning("agent new_session failed: %s", type(exc).__name__)
-                remaining = deadline - time.monotonic()
+                reuse = os.environ.get("AIZUCHI_AGENT_REUSE_SESSION", "1") != "0"
+                if not (reuse and self._session_established):
+                    try:
+                        resp = self._rpc_call(
+                            {"type": "new_session"}, timeout=min(10.0, remaining)
+                        )
+                    except Exception as exc:
+                        LOG.warning("agent new_session failed: %s", type(exc).__name__)
+                        resp = None
+                    if isinstance(resp, dict) and resp.get("success"):
+                        self._session_established = True
+                    remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
                     error = "timeout"
+                elif task["cancel"].is_set():
+                    cancelled = True
+                    error = "cancelled"
                 else:
                     prompt_sent = True
                     resp = self._rpc_call(
@@ -534,6 +552,10 @@ class PiSubagent:
                         else:
                             self._emit(task, {"kind": "status", "status": "started"})
             while not error:
+                if task["cancel"].is_set():
+                    cancelled = True
+                    error = "cancelled"
+                    break
                 if task["settled"].wait(0.05):
                     break
                 if self._proc_dead.is_set():
@@ -546,7 +568,10 @@ class PiSubagent:
                     timed_out = True
                     error = "timeout"
                     break
-            if timed_out and prompt_sent:
+            if task["cancel"].is_set():
+                cancelled = True
+                error = "cancelled"
+            if (timed_out or cancelled) and prompt_sent:
                 try:
                     self._write({"type": "abort"})
                 except Exception:
@@ -556,6 +581,10 @@ class PiSubagent:
                     if self._proc_dead.is_set():
                         break
                     time.sleep(0.02)
+            if cancelled and prompt_sent and not task["settled"].is_set():
+                with self._proc_lock:
+                    old_reader, old_stderr = self._cleanup_process_locked()
+                self._join_threads(old_reader, old_stderr)
             if not error:
                 if task.get("aborted"):
                     error = "aborted"
@@ -576,6 +605,9 @@ class PiSubagent:
                                 error = "timeout"
                             elif resp.get("success"):
                                 text = str((resp.get("data") or {}).get("text") or "")
+                    if task["cancel"].is_set():
+                        cancelled = True
+                        error = "cancelled"
                     if not error:
                         # worker は最終テキストで報告する契約。ツール実行のみの空応答も失敗にする。
                         if not text.strip():
@@ -595,6 +627,14 @@ class PiSubagent:
         self._finish(task, ok, result, error)
 
     def _finish(self, task: dict, ok: bool, result: str, error: str) -> None:
+        with self._lock:
+            if task["cancel"].is_set():
+                ok = False
+                result = ""
+                error = "cancelled"
+            task["finished"] = True
+            if self._items.get(task["id"]) is task:
+                self._items.pop(task["id"], None)
         self._emit(task, {"kind": "status", "status": "done" if ok else "failed"})
         try:
             task["on_done"](
@@ -631,12 +671,15 @@ class PiSubagent:
             "on_event": on_event or (lambda event: None),
             "on_done": on_done,
             "settled": threading.Event(),
+            "cancel": threading.Event(),
+            "finished": False,
             "aborted": False,
             "timeout": float(timeout_sec) if timeout_sec is not None else None,
         }
         with self._lock:
             closed = self._closing.is_set()
             if not closed:
+                self._items[tid] = item
                 self._ensure_worker()
                 self._tasks.put(item)
         if closed:
@@ -647,6 +690,17 @@ class PiSubagent:
             except Exception as exc:
                 LOG.warning("subagent on_done failed: %s", type(exc).__name__)
         return tid
+
+    def cancel(self, task_id: str) -> bool:
+        with self._lock:
+            task = self._items.get(str(task_id))
+            if task is None or task.get("finished"):
+                return False
+            ev = task.get("cancel")
+            if ev is None or ev.is_set():
+                return False
+            ev.set()
+            return True
 
     def prewarm(self) -> None:
         try:
@@ -694,6 +748,8 @@ class PiSubagent:
             if thread is not None and thread is not threading.current_thread() and thread.is_alive():
                 thread.join(timeout=1.0)
         with self._lock:
+            self._session_established = False
+            self._items.clear()
             for waiter in list(self._pending.values()):
                 try:
                     waiter.put_nowait(None)
@@ -705,7 +761,7 @@ class PiSubagent:
 
 
 class PiSubagentPool:
-    """Spawns a fresh PiSubagent per task; no resident workers."""
+    """Runs tasks on resident PiSubagent workers, reusing idle ones."""
 
     def __init__(self, max_workers: int | None = None, factory=None):
         if max_workers is None:
@@ -719,6 +775,12 @@ class PiSubagentPool:
         self._lock = threading.Lock()
         self._active: list[dict] = []
         self._pending: collections.deque = collections.deque()
+        self._idle: list[dict] = []
+        try:
+            ttl = float(os.environ.get("AIZUCHI_AGENT_IDLE_TTL_SEC") or 600)
+        except ValueError:
+            ttl = 600.0
+        self._idle_ttl = ttl if ttl > 0 else 0.0
         self._counter = 0
         self._closed = False
 
@@ -758,6 +820,25 @@ class PiSubagentPool:
         except Exception as exc:
             LOG.warning("pool on_started failed: %s", type(exc).__name__)
 
+    def _prune_idle_locked(self, now: float | None = None) -> list:
+        if self._idle_ttl <= 0:
+            return []
+        now = time.monotonic() if now is None else now
+        keep, expired = [], []
+        for entry in self._idle:
+            if now - entry["since"] > self._idle_ttl:
+                expired.append(entry["worker"])
+            else:
+                keep.append(entry)
+        self._idle = keep
+        return expired
+
+    def _take_idle_locked(self):
+        expired = self._prune_idle_locked()
+        if not self._idle:
+            return None, expired
+        return self._idle.pop()["worker"], expired
+
     def submit(
         self,
         task: str,
@@ -766,10 +847,18 @@ class PiSubagentPool:
         on_event=None,
         on_done,
         on_started=None,
+        task_id: str | None = None,
     ) -> str:
         with self._lock:
-            self._counter += 1
-            tid = f"task-{self._counter}"
+            expired = self._prune_idle_locked()
+            if task_id is not None:
+                tid = str(task_id)
+                tail = tid.rsplit("-", 1)[-1]
+                if tail.isdigit():
+                    self._counter = max(self._counter, int(tail))
+            else:
+                self._counter += 1
+                tid = f"task-{self._counter}"
             item = {
                 "id": tid,
                 "task": task,
@@ -779,6 +868,8 @@ class PiSubagentPool:
                 "on_started": on_started,
                 "started_called": False,
                 "notified": False,
+                "cancel_requested": False,
+                "cancel_applied": False,
             }
             action = "pending"
             entry = None
@@ -789,45 +880,59 @@ class PiSubagentPool:
             elif self._pending or len(self._active) >= self.max_workers:
                 self._pending.append(item)
             else:
-                try:
-                    worker = self._factory()
-                except Exception as exc:
-                    item["notified"] = True
-                    action = "failed"
-                    error = f"submit failed: {type(exc).__name__}"
-                else:
+                worker, more = self._take_idle_locked()
+                expired.extend(more)
+                if worker is None:
+                    try:
+                        worker = self._factory()
+                    except Exception as exc:
+                        item["notified"] = True
+                        action = "failed"
+                        error = f"submit failed: {type(exc).__name__}"
+                if worker is not None:
                     entry = {"worker": worker, "item": item}
                     self._active.append(entry)
                     action = "dispatch"
+        for worker in expired:
+            self._close_worker(worker)
         if action == "closed":
             self._call_on_done(item, self._fail_res(item, "closed"))
         elif action == "failed":
             self._call_on_done(item, self._fail_res(item, error))
         elif action == "dispatch":
+            assert entry is not None
             self._dispatch(entry, item)
         return tid
 
     def _start_next_pending(self) -> None:
         while True:
+            entry = None
+            item = None
+            error = ""
             with self._lock:
-                if self._closed or not self._pending:
-                    return
-                if len(self._active) >= self.max_workers:
-                    return
-                item = self._pending.popleft()
-                entry = None
-                error = ""
-                try:
-                    worker = self._factory()
-                except Exception as exc:
-                    item["notified"] = True
-                    error = f"submit failed: {type(exc).__name__}"
-                else:
-                    entry = {"worker": worker, "item": item}
-                    self._active.append(entry)
+                expired = self._prune_idle_locked()
+                if not self._closed and self._pending and len(self._active) < self.max_workers:
+                    item = self._pending.popleft()
+                    worker, more = self._take_idle_locked()
+                    expired.extend(more)
+                    if worker is None:
+                        try:
+                            worker = self._factory()
+                        except Exception as exc:
+                            item["notified"] = True
+                            error = f"submit failed: {type(exc).__name__}"
+                    if worker is not None:
+                        entry = {"worker": worker, "item": item}
+                        self._active.append(entry)
+            for worker in expired:
+                self._close_worker(worker)
             if error:
+                assert item is not None
                 self._call_on_done(item, self._fail_res(item, error))
                 continue
+            if entry is None:
+                return
+            assert item is not None
             self._dispatch(entry, item)
             return
 
@@ -847,12 +952,6 @@ class PiSubagentPool:
                 self._call_on_done(closed_item, self._fail_res(closed_item, "closed"))
             return
 
-        with self._lock:
-            call_started = not item["started_called"]
-            item["started_called"] = True
-        if call_started:
-            self._call_on_started(item)
-
         def wrapped(res, item=item, entry=entry):
             self._worker_done(entry, item, res)
 
@@ -864,7 +963,6 @@ class PiSubagentPool:
                 task_id=item["id"],
                 timeout_sec=item["timeout_sec"],
             )
-            return
         except Exception as exc:
             failed_item = None
             with self._lock:
@@ -878,18 +976,100 @@ class PiSubagentPool:
                     failed_item, self._fail_res(failed_item, f"submit failed: {type(exc).__name__}")
                 )
             self._start_next_pending()
+            return
+
+        with self._lock:
+            need_cancel = item["cancel_requested"] and not item["cancel_applied"]
+            call_started = not item["started_called"]
+            item["started_called"] = True
+        if need_cancel:
+            fn = getattr(worker, "cancel", None)
+            if fn is not None:
+                try:
+                    if fn(item["id"]):
+                        with self._lock:
+                            item["cancel_applied"] = True
+                except Exception as exc:
+                    LOG.warning("pool cancel failed: %s", type(exc).__name__)
+        if call_started:
+            self._call_on_started(item)
 
     def _worker_done(self, entry: dict, item: dict, res) -> None:
         result = dict(res) if isinstance(res, dict) else {}
         result["id"] = item["id"]
+        worker = entry["worker"]
+        to_close = False
         with self._lock:
             if item["notified"]:
                 return
             item["notified"] = True
             self._remove_active_locked(entry)
-        self._close_worker(entry["worker"])
+            if (
+                result.get("ok") is True
+                and not item.get("cancel_requested")
+                and not self._closed
+            ):
+                self._idle.append({"worker": worker, "since": time.monotonic()})
+            else:
+                to_close = True
+        if to_close:
+            self._close_worker(worker)
         self._start_next_pending()
         self._call_on_done(item, result)
+
+    def cancel(self, task_id: str) -> bool:
+        tid = str(task_id)
+        pending_item = None
+        active_entry = None
+        cancel_fn = None
+        with self._lock:
+            for i, item in enumerate(self._pending):
+                if item["id"] == tid:
+                    del self._pending[i]
+                    if not item["notified"]:
+                        item["notified"] = True
+                        pending_item = item
+                    break
+            else:
+                for entry in self._active:
+                    item = entry["item"]
+                    if item["id"] == tid:
+                        if item.get("cancel_requested"):
+                            return False
+                        fn = getattr(entry["worker"], "cancel", None)
+                        if fn is None:
+                            return False
+                        item["cancel_requested"] = True
+                        active_entry = entry
+                        cancel_fn = fn
+                        break
+                else:
+                    return False
+        if pending_item is not None:
+            self._call_on_done(
+                pending_item,
+                {
+                    "ok": False,
+                    "result": "",
+                    "error": "cancelled",
+                    "task": pending_item["task"],
+                    "id": tid,
+                },
+            )
+            self._start_next_pending()
+            return True
+        if active_entry is not None:
+            assert cancel_fn is not None
+            try:
+                ok = bool(cancel_fn(tid))
+            except Exception as exc:
+                LOG.warning("pool cancel failed: %s", type(exc).__name__)
+                ok = False
+            if ok:
+                with self._lock:
+                    active_entry["item"]["cancel_applied"] = True
+            return ok
+        return False
 
     def close(self) -> None:
         with self._lock:
@@ -900,6 +1080,8 @@ class PiSubagentPool:
             self._pending.clear()
             active = list(self._active)
             self._active.clear()
+            idle = [entry["worker"] for entry in self._idle]
+            self._idle = []
             closing_items = []
             for item in pending:
                 if not item["notified"]:
@@ -914,3 +1096,5 @@ class PiSubagentPool:
             self._call_on_done(item, self._fail_res(item, "closed"))
         for entry in active:
             self._close_worker(entry["worker"])
+        for worker in idle:
+            self._close_worker(worker)

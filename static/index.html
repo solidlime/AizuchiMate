@@ -5,11 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>aizuchi-voice</title>
 <style>
-  :root { color-scheme: dark; }
+  :root { color-scheme: dark; --avatar-scale: 60; }
+  html, body { height: 100%; overflow: hidden; }
   body { margin: 0; font-family: system-ui, "Segoe UI", sans-serif; background: #12202b; color: #e8f0f7; }
-  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
-  h1 { font-size: 1.3rem; margin: 0 0 16px; }
-  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 16px; }
+  main { box-sizing: border-box; height: 100vh; height: 100dvh; max-width: 1400px; margin: 0 auto; padding: 16px 16px 12px; display: flex; flex-direction: column; overflow: hidden; }
+  h1 { font-size: 1.3rem; margin: 0 0 10px; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; }
   .bar label { display: inline-flex; align-items: center; gap: 8px; font-size: .9rem; }
   #volume { width: 120px; }
   button { font-size: 1rem; padding: 10px 20px; border: 0; border-radius: 8px; background: #2f81f7; color: #fff; cursor: pointer; }
@@ -18,9 +19,12 @@
   #state[data-state="listening"] { background: #1f6f4a; }
   #state[data-state="thinking"] { background: #7a5a16; }
   #state[data-state="speaking"] { background: #74407e; }
-  .chat-area { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  #avatarPanel { order: -1; display: flex; justify-content: center; min-width: 0; }
-  .avatar-stage { margin: 0; width: min(100%, calc(40vh * 985 / 1232)); }
+  .chat-area { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 12px; }
+  #avatarPanel { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-width: 0; min-height: 0; }
+  #avatarMount { display: flex; justify-content: center; align-items: center; width: 100%; min-height: 0; }
+  .avatar-size { display: flex; align-items: center; gap: 8px; width: 100%; max-width: 260px; font-size: .78rem; color: #8fb4cc; }
+  .avatar-size input { flex: 1 1 auto; min-width: 0; height: 24px; accent-color: #2f81f7; }
+  .avatar-stage { margin: 0; width: min(100%, calc(min(calc(var(--avatar-scale) * 1dvh), 45dvh) * 985 / 1232)); }
   .avatar-stage-frame { position: relative; box-sizing: border-box; width: 100%; aspect-ratio: 985 / 1232; border: 1px solid #263a48; border-radius: 8px; background: #0b1015; overflow: hidden; }
   .avatar-stage-canvas, .avatar-stage-fallback { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .avatar-stage-fallback[src=""] { display: none; }
@@ -29,11 +33,12 @@
   .avatar-stage-status { position: absolute; left: 8px; top: 8px; margin: 0; padding: 2px 8px; border-radius: 6px; background: #0f1a22; border: 1px solid #263a48; font-size: .75rem; color: #8fb4cc; }
   .avatar-stage-status[hidden] { display: none; }
   @media (min-width: 1000px) {
-    .chat-area { grid-template-columns: minmax(0, 1fr) 280px; align-items: start; }
-    #avatarPanel { order: 0; }
-    .avatar-stage { width: 100%; }
+    .chat-area { grid-template-columns: min(calc(calc(var(--avatar-scale) * 1dvh) * 985 / 1232), calc(100vw - 400px)) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+    #avatarPanel { container-type: size; }
+    #avatarMount { flex: 1 1 auto; }
+    .avatar-stage { width: min(100cqw, calc(min(calc(var(--avatar-scale) * 1dvh), calc(100cqh - 40px)) * 985 / 1232)); }
   }
-  #log { display: flex; flex-direction: column; gap: 8px; min-height: 200px; }
+  #log { flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; scrollbar-width: thin; scrollbar-color: #2b4254 transparent; }
   .line { padding: 8px 12px; border-radius: 8px; line-height: 1.5; white-space: pre-wrap; }
   .user { background: #1c3040; align-self: flex-end; max-width: 85%; }
   .assistant { background: #233d2f; max-width: 85%; }
@@ -41,18 +46,16 @@
   .user.partial { background: transparent; border: 1px dashed #4f7fa3; color: #cfe3f2; opacity: .85; }
   .bc-chip { display: inline-block; margin: 0 3px; font-size: .75rem; color: #8fb4cc; background: #132330; border-radius: 999px; padding: 1px 7px; vertical-align: baseline; }
   .error { background: #4a1f1f; color: #ffb4b4; }
-  #hint { color: #8fa6b8; font-size: .85rem; margin-top: 12px; }
-  #agentPanel { margin-top: 16px; border: 1px solid #263a48; border-radius: 8px; background: #0b1015; overflow: hidden; font-family: "Cascadia Mono", Consolas, "Courier New", monospace; }
-  @media (min-width: 1100px) {
-    #agentPanel { --agent-w: min(1400px, calc(100vw - 48px)); width: var(--agent-w); margin-left: calc((728px - var(--agent-w)) / 2); }
-  }
+  #hint { flex: 0 0 auto; color: #8fa6b8; font-size: .82rem; margin-top: 8px; }
+  #agentPanel { flex: 0 1 auto; max-height: 38dvh; min-height: 0; display: flex; flex-direction: column; margin-top: 10px; border: 1px solid #263a48; border-radius: 8px; background: #0b1015; overflow: hidden; font-family: "Cascadia Mono", Consolas, "Courier New", monospace; }
+  #agentPanel[hidden] { display: none; }
   #agentHeader { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #0f1a22; border-bottom: 1px solid #263a48; font-size: .85rem; color: #cfe3f2; }
   #agentHeader .agent-title { font-weight: 600; }
   #agentStatus { padding: 1px 8px; border-radius: 999px; background: #1c3040; color: #8fb4cc; font-size: .75rem; }
   #agentStatus[data-busy="1"] { background: #7a5a16; color: #fff; }
   #agentToggle { margin-left: auto; padding: 2px 8px; font-size: .8rem; border-radius: 4px; background: #1c3040; }
   #agentQueued { padding: 5px 10px; background: #0d151c; border-bottom: 1px solid #263a48; font-size: .72rem; color: #8fb4cc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #agentGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; padding: 8px; }
+  #agentGrid { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; padding: 8px; }
   .agent-pane { display: flex; flex-direction: column; min-width: 0; border: 1px solid #263a48; border-radius: 6px; background: #0b1015; overflow: hidden; }
   .agent-pane-head { padding: 5px 8px; background: #0f1a22; border-bottom: 1px solid #263a48; font-size: .75rem; min-width: 0; }
   .agent-pane-top { display: flex; align-items: center; gap: 6px; }
@@ -61,6 +64,7 @@
   .agent-badge[data-status="running"] { background: #7a5a16; color: #fff; }
   .agent-badge[data-status="done"] { background: #1f6f4a; color: #d9ffe9; }
   .agent-badge[data-status="failed"] { background: #4a1f1f; color: #ffb4b4; }
+  .agent-badge[data-status="cancelled"] { background: #2a2f36; color: #b9c2cc; }
   .agent-pane-goal { margin-top: 2px; color: #8fb4cc; font-size: .72rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .agent-pane-log { flex: 1 1 auto; box-sizing: border-box; padding: 6px 8px; min-height: 56px; max-height: 220px; overflow-y: auto; font-size: .78rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; color: #c8d8e4; }
   .agent-line { white-space: pre-wrap; word-break: break-word; }
@@ -84,8 +88,14 @@
     </label>
   </div>
   <div class="chat-area">
+    <aside id="avatarPanel" aria-label="アバター">
+      <div id="avatarMount"></div>
+      <label class="avatar-size">サイズ
+        <input id="avatarScale" type="range" min="30" max="100" step="1" aria-label="アバターサイズ">
+        <span id="avatarScaleVal">60%</span>
+      </label>
+    </aside>
     <div id="log"></div>
-    <aside id="avatarPanel" aria-label="アバター"></aside>
   </div>
   <section id="agentPanel" hidden>
     <div id="agentHeader">
@@ -110,13 +120,15 @@
   const $agentQueued = document.getElementById("agentQueued");
   const $agentStatus = document.getElementById("agentStatus");
   const $agentToggle = document.getElementById("agentToggle");
-  const $avatarPanel = document.getElementById("avatarPanel");
+  const $avatarMount = document.getElementById("avatarMount");
+  const $avatarScale = document.getElementById("avatarScale");
+  const $avatarScaleVal = document.getElementById("avatarScaleVal");
   let avatarStage = null;
   function initAvatar() {
-    if (!$avatarPanel || typeof document.createElement !== "function") return;
+    if (!$avatarMount || typeof document.createElement !== "function") return;
     import("/static/avatar/avatar-stage.js").then((mod) => {
-      if (!$avatarPanel) return;
-      avatarStage = mod.createAvatarStage($avatarPanel, {
+      if (!$avatarMount) return;
+      avatarStage = mod.createAvatarStage($avatarMount, {
         persona: "herta",
         engineLoader: () => import("/static/avatar/engine.js"),
       });
@@ -127,6 +139,115 @@
     if (!avatarStage) return;
     avatarStage.setState(on ? { speaking: true, mouth: mouth || null } : { speaking: false });
   }
+
+  // --- avatar size (localStorage persisted, 30..100% of viewport height) ---
+  const AVATAR_SCALE_KEY = "aizuchi.avatarScale";
+  const AVATAR_SCALE_MIN = 30;
+  const AVATAR_SCALE_MAX = 100;
+  const AVATAR_SCALE_DEFAULT = 60;
+  let avatarScale = AVATAR_SCALE_DEFAULT;
+  function applyAvatarScale(v) {
+    const n = Number(v);
+    avatarScale = Number.isFinite(n)
+      ? Math.max(AVATAR_SCALE_MIN, Math.min(AVATAR_SCALE_MAX, Math.round(n)))
+      : AVATAR_SCALE_DEFAULT;
+    document.documentElement.style.setProperty("--avatar-scale", String(avatarScale));
+    $avatarScale.value = String(avatarScale);
+    $avatarScaleVal.textContent = avatarScale + "%";
+  }
+  try {
+    const savedScale = localStorage.getItem(AVATAR_SCALE_KEY);
+    if (savedScale !== null) avatarScale = savedScale;
+  } catch (_) {}
+  applyAvatarScale(avatarScale);
+  $avatarScale.addEventListener("input", () => {
+    applyAvatarScale($avatarScale.value);
+    try { localStorage.setItem(AVATAR_SCALE_KEY, String(avatarScale)); } catch (_) {}
+  });
+
+  // --- log persistence (localStorage; confirmed rows only) ---
+  const LOG_KEY = "aizuchi.log";
+  const LOG_MAX = 300;
+  const LOG_KINDS = new Set(["user", "assistant", "bc", "error"]);
+  const logRows = [];
+  function saveLog() {
+    try {
+      localStorage.setItem(LOG_KEY, JSON.stringify(logRows.map((r) => r.entry)));
+    } catch (_) {}
+  }
+  function pushLogRow(entry, el) {
+    logRows.push({ entry, el });
+    while (logRows.length > LOG_MAX) logRows.shift().el.remove();
+    saveLog();
+  }
+  function nearLogBottom() {
+    return ($log.scrollHeight || 0) - ($log.scrollTop || 0) - ($log.clientHeight || 0) < 48;
+  }
+  function scrollLogToEnd() {
+    $log.scrollTop = $log.scrollHeight;
+  }
+  function createLogLine(kind, text) {
+    const div = document.createElement("div");
+    div.className = "line " + kind;
+    div.textContent = text;
+    return div;
+  }
+  function createPartsLine(kind, parts) {
+    const el = document.createElement("div");
+    el.className = "line " + kind;
+    const flow = document.createElement("span");
+    for (const p of parts) {
+      if (typeof p.chip === "string") {
+        const chip = document.createElement("span");
+        chip.className = "bc-chip";
+        chip.textContent = p.chip;
+        if (typeof p.title === "string") chip.title = p.title;
+        flow.appendChild(chip);
+      } else {
+        const node = document.createElement("span");
+        node.textContent = p.text;
+        flow.appendChild(node);
+      }
+    }
+    el.appendChild(flow);
+    return el;
+  }
+  function normalizeEntry(e) {
+    if (!e || typeof e !== "object") return null;
+    if (typeof e.kind !== "string" || !LOG_KINDS.has(e.kind)) return null;
+    if (Array.isArray(e.parts)) {
+      const parts = [];
+      for (const p of e.parts) {
+        if (!p || typeof p !== "object") continue;
+        if (typeof p.chip === "string") {
+          parts.push(typeof p.title === "string" ? { chip: p.chip, title: p.title } : { chip: p.chip });
+        } else if (typeof p.text === "string") {
+          parts.push({ text: p.text });
+        }
+      }
+      return parts.length ? { kind: e.kind, parts } : null;
+    }
+    if (typeof e.text !== "string") return null;
+    return { kind: e.kind, text: e.text };
+  }
+  function restoreLog() {
+    let raw = null;
+    try { raw = localStorage.getItem(LOG_KEY); } catch (_) {}
+    if (!raw) return;
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch (_) { return; }
+    if (!Array.isArray(parsed)) return;
+    for (const item of parsed.slice(-LOG_MAX)) {
+      const entry = normalizeEntry(item);
+      if (!entry) continue;
+      const el = entry.parts ? createPartsLine(entry.kind, entry.parts) : createLogLine(entry.kind, entry.text);
+      $log.appendChild(el);
+      logRows.push({ entry, el });
+    }
+    while (logRows.length > LOG_MAX) logRows.shift().el.remove();
+    scrollLogToEnd();
+  }
+  restoreLog();
   initAvatar();
   let agentCollapsed = false;
   const MAX_AGENT_PANES = 5;
@@ -276,11 +397,12 @@
   }
 
   function addLine(kind, text) {
-    const div = document.createElement("div");
-    div.className = "line " + kind;
-    div.textContent = text;
+    const stick = nearLogBottom();
+    const entry = { kind, text };
+    const div = createLogLine(kind, text);
     $log.appendChild(div);
-    div.scrollIntoView({ block: "end" });
+    pushLogRow(entry, div);
+    if (stick) scrollLogToEnd();
   }
   let partialEl = null;
   function clearPartial() {
@@ -331,6 +453,7 @@
   function setPartial(text) {
     const value = String(text || "");
     if (!value) { clearPartial(); return; }
+    const stick = nearLogBottom();
     if (!partialEl) {
       const el = document.createElement("div");
       el.className = "line user partial";
@@ -343,18 +466,32 @@
       partialEl = { el, flow, segs: [] };
     }
     updatePartialText(value);
-    partialEl.el.scrollIntoView({ block: "end" });
+    if (stick) scrollLogToEnd();
   }
   function finalizePartial(text) {
     const value = String(text || "");
     if (!partialEl) { addLine("user", "あなた: " + value); return; }
+    const stick = nearLogBottom();
     const el = partialEl.el;
     updatePartialText(value);
     el.className = "line user";
+    const parts = [{ text: "あなた: " }];
+    for (const s of partialEl.segs) {
+      if (s.kind === "chip") {
+        const chip = { chip: s.node.textContent };
+        if (s.node.title) chip.title = s.node.title;
+        parts.push(chip);
+      } else {
+        parts.push({ text: s.text });
+      }
+    }
     partialEl = null;
+    pushLogRow({ kind: "user", parts }, el);
+    if (stick) scrollLogToEnd();
   }
   function addPartialChip(msg) {
     if (!partialEl) return false;
+    const stick = nearLogBottom();
     const label = String(msg.text || msg.name || msg.code || "");
     const elapsed = typeof msg.speech_elapsed_sec === "number" && Number.isFinite(msg.speech_elapsed_sec)
       ? " +" + msg.speech_elapsed_sec.toFixed(1) + "s"
@@ -368,7 +505,7 @@
     chip.title = "source=" + src + " class=" + cls + " prob=" + (prob ?? "");
     partialEl.flow.appendChild(chip);
     partialEl.segs.push({ kind: "chip", node: chip });
-    partialEl.el.scrollIntoView({ block: "end" });
+    if (stick) scrollLogToEnd();
     return true;
   }
   function setState(v) {
@@ -615,6 +752,24 @@
       flushPendingPanes();
       renderAgentQueued();
       setAgentBusy(agentActive.size > 0);
+    } else if (msg.status === "cancelled") {
+      if (agentFinished.has(id)) return;
+      agentFinished.add(id);
+      agentActive.delete(id);
+      agentQueued.delete(id);
+      agentTextRows.delete(id);
+      if (agentPendingPanes.has(id)) {
+        agentPendingPanes.delete(id);
+      } else {
+        const pane = agentPanes.get(id) || null;
+        if (pane) {
+          setPaneStatus(pane, "cancelled", "中止");
+          paneLine(id, "■ 中止", "agent-fail");
+        }
+      }
+      flushPendingPanes();
+      renderAgentQueued();
+      setAgentBusy(agentActive.size > 0);
     }
   }
   function handleAgentLog(msg) {
@@ -760,10 +915,18 @@
         else if (msg.type === "user_text") finalizePartial(msg.text || "");
         else if (msg.type === "assistant_text") {
           if (msg.append) {
-            const lines = $log.querySelectorAll(".line.assistant");
-            const last = lines[lines.length - 1];
-            if (last) last.textContent += msg.text;
-            else addLine("assistant", "AI: " + msg.text);
+            let last = null;
+            for (let i = logRows.length - 1; i >= 0; i--) {
+              if (logRows[i].entry.kind === "assistant" && typeof logRows[i].entry.text === "string") {
+                last = logRows[i];
+                break;
+              }
+            }
+            if (last) {
+              last.el.textContent += msg.text;
+              last.entry.text += msg.text;
+              saveLog();
+            } else addLine("assistant", "AI: " + msg.text);
           } else addLine("assistant", "AI: " + msg.text);
         }
         else if (msg.type === "bc") {

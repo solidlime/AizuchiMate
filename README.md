@@ -239,7 +239,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - LLM 応答は LiteLLM の SSE (`stream: true`) を文単位で処理し、最初の文が届いた時点で `assistant_text` → `state:speaking` → TTS → `say` を出す。文分割は既存 `split_sentences` と同じ `。！？!?\n` を区切りとし、yield した文の連結は `_limit_llm_text` と等価 (文間の空白・改行は落とす)、最大 3 文でストリームを閉じる。中断チェックは文境界のみ (次の SSE delta 待ちの間は barge-in 後も次ターンを取り出せず read timeout 60s まで待ちうる)。`reasoning_content` は発話に使わない。ストリームで content が 1 文字も得られず 2 回失敗したら既存の非ストリーム `generate_reply` にフォールバックする。`assistant_text` は文単位で複数回 emit され、2 文目以降は `append: true` が付く (クライアントは直前の AI 行に連結)。
 - サーバ→クライアント JSON イベント: `state`, `bc`, `signals`, `user_text`, `partial_text`, `assistant_text`, `say`, `flush`, `error`。`partial_text` は部分 STT の途中結果 (空文字はクリア、会話ログには保存しない)。通常の発話終了では空を送らず `user_text` 受信で途中行を確定バブルに昇格し、STT dropped・無音/雑音のターン終了・barge-in・stop/flush・state リセット・close では空文字でクリアする。`signals` は combined モード時のみ、`listening` かつ active の間 `VAP_NOD_EVENT_INTERVAL_SEC` 間隔で最新フレームの vap (`p_now`/`p_future`/`vad` 各2話者) と nod (`p_bc`/`p_nod_short`/`p_nod_long`/`p_nod_long_p`) を載せる。
 - BC は `listening` かつ直近 `BC_SPEECH_WINDOW_SEC` (既定 0.8s) 以内にユーザー発話 (RMS>threshold) があり、前回 BC から `BC_COOLDOWN_SEC` (既定 0.9s) 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms`, `bc_source` (`text`/`acoustic`/`lowconf`; 抑制判定は `acoustic_suppress`/`text_mid_suppress`/`text_complete`/`text_suppress`), `speech_elapsed_sec`, `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` を含み、文脈モデルが判定に使われた場合は `partial_text` も付く。発話開始から `BC_MIN_SPEECH_SEC` (既定 1.0s) 未満は発火せず、直前と同一コードは `BC_SAME_CODE_COOLDOWN_SEC` (既定 6.0s) 連発を抑制する。文脈モデルが判定に使われた場合は `text_class`, `text_prob`, `text_complete` も付く。text 差し替え時は `name`/`role`/`p_bc` も差し替え後のクリップに揃え (`name`=`role`=text クラス名、`p_bc`=その確率)、非 text (acoustic / lowconf) では `name`/`role`/`p_bc` は従来通り MaAI 音響のもの。元の MaAI 音響値は常に `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` に付く。サーバは音声を合成せずパスだけを送る。
-- Nous 連携: system メッセージ = `persona_prompt()` + 音声スタイル指示 + (`recall(user_text)` があれば区切って添付)。ユーザーターンごとに recall を 1 回呼び、失敗・タイムアウトは握りつぶして通常応答を続ける。
+- Nous 連携: system メッセージ = `persona_prompt()` (プロセス内で TTL 600s キャッシュ、期限切れで再取得。失敗時はローカル fallback を TTL 内キャッシュし次回再取得) + 音声スタイル指示 + delegate 指示。ユーザーターンごとに `recall(user_text)` を 1 回呼び、結果があれば LLM に渡す最後の user メッセージ末尾に【回想（Nous）】ブロックとしてタスク状況ブロックと同じ場所に添付する (system には入れず、`history` にも保存しない)。失敗・タイムアウトは握りつぶして通常応答を続ける。
 - 解析スレッドはキュー待ちで寝ずに非ブロッキング poll (hot 時 5ms / 待機時 10ms) で MaAI 結果を拾う (Windows のブロッキング timeout による ~15ms 遅延を回避)。`engine` 無し/待機中も必ず sleep し、例外は info 単位・ループ単位でログして継続する。
 - `start`/`stop` は世代カウンタ `_gen` を進め、旧世代のターンは STT/LLM/TTS の各チェックポイントと `speaking` 遷移・`say` emit・history 更新を同じロック下で拒否される。一方サブエージェントのタスク (進捗 `agent_log` / 完了レポート) はターン世代ではなく WS セッションの生存に紐づき、barge-in・stop/start では破棄しない (WS 切断・evict・`close()` でのみ破棄)。`stop` 中や非 `listening` 時に届いたレポート、および生成中でまだ emit を始めていないレポートは `report_q` に戻して待ち、`emit` 開始後の barge-in は途中終了して再キューしない。
 - ターン終了保留 (endpoint hold): 無音が `VAD_SILENCE_SEC` に達した時点で部分テキストの文末が接続表現 (けど/ので/から/くて/… 等) か、文脈 BC の `complete` が `ENDPOINT_HOLD_COMPLETE_MAX` 未満なら、ターンを確定せず最大 `ENDPOINT_HOLD_MAX_SEC` まで無音を蓄積する (保留中に発話が再開すれば同一発話として継続、保留上限で確定)。判定は保留候補ごとに1回だけ行い、`endpoint_hold` イベント (reason/complete のみ、部分テキストは含めない) をログに残す。保留中も BC ゲートの音声アンカーは保留フレームで更新する (`t_speech_end` は最後の発話フレームのまま)。保留で確定したターンの timings には `hold_ms` (保留開始〜確定) を追加し、`vad_silence_ms` は保留待ちを含む。モデル未ロード時は `complete` 判定をスキップし、保留判定内でモデルをロードしない。
@@ -315,6 +315,8 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `tests/test_bc_gate.py` — BCゲート (既定クールダウン0.9s・発話窓0.8s、speaking中抑制)
 - `tests/test_maai_combined.py` — MaaiMultiple 3モデル構成 (config内容、poll/poll_signals の順不同・numpy→float変換、既定は単体 bc_type、MAAI_COMBINED=1 で combined、モデル欠損フォールバック、Mimi/Nemotron/PyTorch スレッド既定 2)
 - `tests/test_ws_protocol.py` — WSプロトコル状態遷移 (fake engine/TTS/LLM)
+- `tests/test_task_store.py` — delegate_task タスク状態ストア (create/mark_done/ack/pending_brief/永続化/起動時 stale 掃除・cancelled 除外)
+- `tests/test_server_agent.py` — サブエージェント委譲サーバ統合 (cancel 各状態/on_done cancelled 二重呼び出し/report_q 破棄/ack・list・ブリーフ注入/agent 無効化/起動時 stale 掃除/system prefix 安定と recall の last user 注入)
 - `tests/test_server_bc.py` — サーバ BC 経路 (発火・クールダウン (既定 0.9s)・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・新接続で旧セッション 4001 追い出し・旧後片付け後の新セッション開始・範囲外 BC skip・barge-in 発火/新ターン処理・短い物音では不発火・thinking 中は barge-in せず旧応答を返す・filler 非 emit と JSONL 会話ログ・barge-in 後デッドタイム・playback_start の参照ロードと AEC 経由処理・stt_dropped/user_text 追加フィールド・文脈 BC の差し替え/抑制/低確信・鮮度切れ・例外フォールバック・部分テキストクリア・差し替え先クリップ欠損 skip・モデル不在/未知クラス・suppress 後のクールダウン維持・prev 選択・epoch 競合の stale 書き込み破棄)
 - `tests/test_text_bc.py` — 文脈 BC (テキスト正規化、`TEXT_BC_CLIP` 全クラス網羅、`resolve_text_bc` 4分岐と env ガード、`PartialAudioBuffer` 切り捨てと不正 window、`partial_stt_loop` の listen 判定/例外耐性/停止/epoch・不正 interval、モデル不在・無効化、実モデル smoke と truncation 検証)
 - `tests/test_nous.py` — Nous config キャッシュ・失敗時 fallback と空 recall・nous.json 無し/無効化・generate_reply の persona+injection 注入・Nous 失敗時も通常応答
@@ -351,13 +353,17 @@ Irodori ワーカー単体確認:
 
 ## サブエージェント委譲（pi CLI）
 
-会話用 LLM は会話だけを担当し、調べ物・最新情報の検索・PC 操作などはバックグラウンドの pi CLI サブエージェントに `delegate_task` ツールで委譲する。`delegate_task` の `timeout_sec` は必須（応答タイムアウト秒。目安: 短い調査 60〜180、複数ソース/PC作業 300〜600、上限 1800）。不正値・欠落時は委譲を採用しない。会話用 LLM は「ちょっと調べてくるね。」と短く言ってツールを呼び、サブエージェントの結果が届いたらシステム通知として自動でターンを起こし、1〜3 文で要約して報告する。
+会話用 LLM は会話だけを担当し、調べ物・最新情報の検索・PC 操作などはバックグラウンドの pi CLI サブエージェントに `delegate_task` ツールで委譲する。`delegate_task` の `action` は `submit`（既定）/ `cancel` / `ack` / `list`。`submit` の `timeout_sec` は必須（応答タイムアウト秒。目安: 短い調査 60〜180、複数ソース/PC作業 300〜600、上限 1800）。submit で `timeout_sec` が不正・欠落の場合は委譲を採用しない。`cancel` / `ack` は `task_id` 必須（`ack` は `"*"` で全件）、`list` は引数不要でログイベントのみ残す（ツール結果をモデルに返す経路は無い）。会話用 LLM は submit のとき「ちょっと調べてくるね。」と短く言ってツールを呼び、サブエージェントの結果が届いたらシステム通知として自動でターンを起こし、1〜3 文で要約して報告する。content なしで cancel/ack/list のツールコールだけが返った場合のフォールバック発話は「わかった。」(submit のときだけ「ちょっと調べてくるね。」)。
 
 - サブエージェントは常駐プロセスを持たない。既定は 5 並列（`AIZUCHI_AGENT_CONCURRENCY`、1〜5 に clamp）で、`submit` されると実行中タスク数が上限未満ならその場で新しい pi CLI プロセス（`--mode rpc`、JSONL）を起動し、上限に達しているタスクは FIFO で待つ。タスク完了時にそのプロセスを終了して枠を解放し、待機中のタスクがあれば新しいプロセスを生成して次へ進める。タスクごとに新しい pi プロセス・新しいセッション（`new_session`）を使い、レポートは完了順に 1 件ずつ発話する。起動時 prewarm は行わない。
 - ツールは全開放（MCP を含む）。破壊的・不可逆な操作はしないようシステムプロンプトで指示する。
 - 子プロセスの設定はホームの `~/.pi/agent` から隔離した `data/pi-agent` を使う。起動時に `models.json` / `mcp.json` をコピーし、`auth.json` は litellm エントリだけをコピーする。セッションは `data/agent_sessions`、タスクごとに `new_session` で新規化する。この隔離は設定読み込みの範囲に限られ、全ツール開放のため bash 経由で `~/.pi/agent/auth.json` を技術的には読める（信頼済みローカル環境前提）。
 - 進捗（worker のテキスト断片、ツール開始/終了）は WS の `agent_log`、依頼開始/完了は `agent_task`（`queued`→`started`→`done`、`done` に `ok`/`error`）として UI の「エージェント（pi）」パネルに表示される。レポートはユーザー発話を優先し、`listening` かつ入力待ちが無いときに自発発話する。barge-in・stop/start では破棄せず、WS 切断・evict・`close()` でのみ破棄する。
 - worker が最終テキストを返さない空応答は失敗扱い（ツール実行のみで終わるタスクも失敗になる）。
+- タスク状態は `data/agent_tasks.json`（gitignore 済み、`AIZUCHI_AGENT_TASK_STORE` でパス上書き可、pytest では既定で in-memory）に永続化する。`submit` 時に `task-N` の依頼IDを採番し、`on_done` で `done` / `timeout` / `failed` / `cancelled` に更新する。`mark_done` は既存 status が `cancelled` なら上書きせず、`error=="cancelled"` なら `cancelled` + `reported=True` にする。起動時 hook (`mark_stale_on_startup`) で前回プロセスから残った `pending` を `cancelled`（error=`interrupted`, `reported=True`）に落とす。`pending_brief()` は `cancelled` を除外する。
+- タスク状況ブロック（【サブエージェント依頼の状況】）はシステムプロンプトではなく、LLM に渡す最後の user メッセージ末尾にだけ付与する（システムプロンプトのキャッシュ prefix を安定させるため。`generate_reply` / `generate_reply_stream` 共通）。保存用の `history` には含めない。`cancelled` タスクは載らない。`AIZUCHI_AGENT_ENABLED=0` のときは delegate_task ツールを付けず、ブリーフも注入しない。
+- レポートの `report_text` には `依頼ID: task-N` を含める。発話に成功したらその依頼を自動で `ack`（`reported=True`）して状況ブロックから消す。`_discard_reports` で破棄されたレポートは ack しないため、未報告のまま次回の状況ブロックに残る。
+- `cancel` の契約: ハンドラはまず store から依頼IDを引き、`pool.cancel(tid)` を呼ぶ。`True` なら store の `cancelled` 反映と `agent_task cancelled` イベント発行は `on_done` 側に任せ (pending/active どちらも `error="cancelled"` で1回呼ばれる)、ハンドラ自身は store を書き換えずイベントも出さない。`False` のときは、status が `done` かつ未報告なら `mark_status(tid, "cancelled")` + `ack` で `cancelled`/`reported=True` に確定してから `report_q` からその保留レポートを除去し「キャンセルした（報告は破棄）」を返す。`cancelled` なら「既に中止済み」、それ以外は「実行中ではない/見つからない」を返す。`on_done` は `error=="cancelled"` または store が `cancelled` のとき `mark_done(..., error="cancelled")` にして `queue_report` せず、`agent_task cancelled` を1回だけ emit する (二重 `on_done` でも壊れない)。`mark_done` 後にも store の最新レコードを確認し `cancelled` なら `queue_report` しない (並行 cancel との競合対策)。`_handle_report` は依頼IDのレコードが `cancelled` または `reported=True` なら報告しないガードを持つ。`error=="cancelled"` の完了は自動レポート（`report_q`）を出さない。
 
 ### 必要環境
 
@@ -381,6 +387,7 @@ Irodori ワーカー単体確認:
 | `AIZUCHI_AGENT_CONCURRENCY` | `5` | 並列サブエージェントの最大ワーカー数（1〜5 に clamp） |
 | `AIZUCHI_LLM_TOOL_MAX_TOKENS` | `1024` | tool 有効時（delegate_task）の `max_tokens`。通常時は 512 固定 |
 | `AIZUCHI_AGENT_CMD` | なし | 子プロセスをカスタムコマンドに差し替え（テスト用。標準引数の前に付く） |
+| `AIZUCHI_AGENT_TASK_STORE` | `data/agent_tasks.json` | delegate_task のタスク状態 JSON のパス。pytest 実行時は未指定なら in-memory |
 
 ### UI パネル
 
