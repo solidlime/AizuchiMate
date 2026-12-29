@@ -55,7 +55,7 @@ VALID_BC_CODES = {f'C{i}' for i in range(1, 17)}
 # Spoken text of clips/C1..C16.wav (keep in sync with scripts/make_bc_clips.py).
 BC_TEXTS = {
     "C1": "うん。", "C2": "うん、はい。", "C3": "へえ。", "C4": "はい。",
-    "C5": "うーん。", "C6": "うんうん。", "C7": "うーん、そうだね。", "C8": "あっ。",
+    "C5": "うーん。", "C6": "うんうん。", "C7": "そうだね。", "C8": "あっ。",
     "C9": "なるほど。", "C10": "そっか。", "C11": "ちょっと見てみるね。",
     "C12": "たしかに。", "C13": "おー。", "C14": "え、そうなんだ。",
     "C15": "あ、ごめんね。", "C16": "えっと。",
@@ -704,7 +704,10 @@ class Session:
         last_signal: float | None = None
         aec = EchoCanceller()
         engine = self.engine
+        same_code_cooldown_sec = _env_float("BC_SAME_CODE_COOLDOWN_SEC", 8.0)
         last_bc: float | None = None
+        last_code: str | None = None
+        last_code_anchor: float | None = None
         last_voice: float | None = None
         pending_ts: deque[float] = deque(maxlen=128)
         recent: deque[tuple[float, np.ndarray]] = deque(maxlen=int(round(2.0 / FRAME_SEC)))
@@ -918,7 +921,21 @@ class Session:
                                 if not (CLIPS_DIR / f"{emit_code}.wav").is_file():
                                     LOG.warning("BC clip missing after text resolve: %s", emit_code)
                                     continue
+                                if (
+                                    same_code_cooldown_sec > 0
+                                    and last_code == emit_code
+                                    and last_code_anchor is not None
+                                    and (anchor - last_code_anchor) < same_code_cooldown_sec
+                                ):
+                                    LOG.debug(
+                                        "BC suppressed: same code %s within %.1fs",
+                                        emit_code,
+                                        same_code_cooldown_sec,
+                                    )
+                                    continue
                                 last_bc = anchor
+                                last_code = emit_code
+                                last_code_anchor = anchor
                                 is_text = resolved["source"] == "text"
                                 if is_text:
                                     name = str(resolved["class"])

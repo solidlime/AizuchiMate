@@ -140,6 +140,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `BARGEIN_MIN_SPEECH_SEC` | `0.4` | barge-in とみなす連続音声の長さ |
 | `BARGEIN_DEADTIME_SEC` | `0.4` | barge-in で flush した後、残留エコーが抜けるまで VAD/TurnDetector/BC/barge-in を止める時間 |
 | `BC_COOLDOWN_SEC` | `2.0` | BC の最小間隔 |
+| `BC_SAME_CODE_COOLDOWN_SEC` | `8.0` | 直前と同じ BC コードの連発を抑制する間隔 (0 で無効) |
 | `BC_TIMING_THRESHOLD` | `0.5` | `interpret_bc_type` の `timing_threshold` |
 | `BC_TEXT` | `1` | `0` で文脈 BC (modernbert-ja-70m-aizuchi) と部分 STT スレッドを無効化 |
 | `BC_TEXT_MODEL_DIR` | `vendor/modernbert_aizuchi` | 文脈 BC モデルディレクトリ (`aizuchi.int8.onnx` / `tokenizer.json` / `labels.json`) |
@@ -277,7 +278,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - サーバー + Whisper large-v3 + speech.cpp ワーカー (ヘルタ声) 稼働中: **5781 MiB** (旧構成の smoke / browser check 後。既定 STT の speech.cpp haas-ja-v1.5:q8_0 は 0.68GB で Whisper large-v3 より軽い)
 - サーバー・ワーカー停止後: **1520 MiB**
 
-旧 Irodori Python ワーカー常駐 (モデルロード後 5065 MiB / 合成後 5193 MiB、起動前 1433 MiB) から置き換え。BC クリップ `clips/C1.wav`〜`C8.wav` は speech.cpp + ヘルタ声で再生成済み (48kHz、C1 1.04s / C2 1.68s / C3 1.28s / C4 1.08s / C5 1.56s / C6 1.56s / C7 2.68s / C8 0.96s)。
+旧 Irodori Python ワーカー常駐 (モデルロード後 5065 MiB / 合成後 5193 MiB、起動前 1433 MiB) から置き換え。BC クリップ `clips/C1.wav`〜`C8.wav` は speech.cpp + ヘルタ声で再生成済み (48kHz、C1 1.04s / C2 1.68s / C3 1.28s / C4 1.08s / C5 1.56s / C6 1.56s / C7 1.08s / C8 0.96s)。
 
 旧 Irodori Python fallback (`TTS_BACKEND=irodori`) の確認手順:
 

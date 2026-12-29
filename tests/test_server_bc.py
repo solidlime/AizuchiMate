@@ -780,6 +780,7 @@ def test_bc_codes_extended_to_c16_and_clips_exist():
     for code, text in expected.items():
         assert server.BC_TEXTS[code] == text
         assert (server.ROOT / "clips" / f"{code}.wav").is_file()
+    assert server.BC_TEXTS["C7"] == "そうだね。"
 
 
 def test_clip_route_accepts_c9_to_c16(monkeypatch, tmp_path):
@@ -1888,3 +1889,69 @@ def test_shutdown_rejects_ws(monkeypatch):
             ws.receive_json()
     assert exc.value.code == 1011
     assert server._current is None
+
+
+def test_bc_same_code_cooldown_suppresses_repeat(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("BC_COOLDOWN_SEC", "0")
+    monkeypatch.delenv("BC_SAME_CODE_COOLDOWN_SEC", raising=False)
+    engine.infos_by_feed = {1: [dict(BC_INFO), dict(BC_INFO)]}
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc" and bc["code"] == "C1"
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "bc"]
+
+
+def test_bc_same_code_cooldown_allows_different_code(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("BC_COOLDOWN_SEC", "0")
+    engine.infos_by_feed = {
+        1: [dict(BC_INFO), dict(BC_INFO, predicted_code="C7")]
+    }
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert first["code"] == "C1" and second["code"] == "C7"
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "bc"]
+
+
+def test_bc_same_code_cooldown_allows_after_elapsed(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("BC_COOLDOWN_SEC", "0")
+    monkeypatch.setenv("BC_SAME_CODE_COOLDOWN_SEC", "0.3")
+    engine.infos_by_feed = {1: [dict(BC_INFO)], 2: [dict(BC_INFO)]}
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        first = ws.receive_json()
+        assert first["type"] == "bc" and first["code"] == "C1"
+        time.sleep(0.4)
+        ws.send_bytes(_loud())
+        second = ws.receive_json()
+        assert second["type"] == "bc" and second["code"] == "C1"
+        _drain_until_idle(ws)
+
+
+def test_bc_same_code_cooldown_zero_disables(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("BC_COOLDOWN_SEC", "0")
+    monkeypatch.setenv("BC_SAME_CODE_COOLDOWN_SEC", "0")
+    engine.infos_by_feed = {1: [dict(BC_INFO), dict(BC_INFO)]}
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert first["code"] == "C1" and second["code"] == "C1"
+        _drain_until_idle(ws)
