@@ -344,7 +344,7 @@ Irodori ワーカー単体確認:
 
 会話用 LLM は会話だけを担当し、調べ物・最新情報の検索・PC 操作などはバックグラウンドの pi CLI サブエージェントに `delegate_task` ツールで委譲する。会話用 LLM は「ちょっと調べてくるね。」と短く言ってツールを呼び、サブエージェントの結果が届いたらシステム通知として自動でターンを起こし、1〜3 文で要約して報告する。
 
-- サブエージェントは常駐 1 プロセス（pi CLI の `--mode rpc`、JSONL）で、タスクは FIFO に 1 件ずつ実行（同時実行 1）。
+- サブエージェントはワーカープール（pi CLI の `--mode rpc`、JSONL）で並列実行する。既定は 2 並列（`AIZUCHI_AGENT_CONCURRENCY`、1〜4 に clamp）。空きワーカーが無く上限に達したタスクは FIFO で待ち、ワーカーごとに 1 件ずつ実行する。タスクごとに新しい pi セッション（`new_session`）を開き、レポートは完了順に 1 件ずつ発話する。起動時 prewarm はワーカー数（既定 2）分のプロセスを用意する。
 - ツールは全開放（MCP を含む）。破壊的・不可逆な操作はしないようシステムプロンプトで指示する。
 - 子プロセスの設定はホームの `~/.pi/agent` から隔離した `data/pi-agent` を使う。起動時に `models.json` / `mcp.json` をコピーし、`auth.json` は litellm エントリだけをコピーする。セッションは `data/agent_sessions`、タスクごとに `new_session` で新規化する。この隔離は設定読み込みの範囲に限られ、全ツール開放のため bash 経由で `~/.pi/agent/auth.json` を技術的には読める（信頼済みローカル環境前提）。
 - 進捗（worker のテキスト断片、ツール開始/終了）は WS の `agent_log`、依頼開始/完了は `agent_task` として UI の「エージェント（pi）」パネルに表示される。レポートはユーザー発話を優先し、`listening` かつ入力待ちが無いときに自発発話する。barge-in・stop/start では破棄せず、WS 切断・evict・`close()` でのみ破棄する。
@@ -368,6 +368,7 @@ Irodori ワーカー単体確認:
 | `AIZUCHI_AGENT_CWD` | `C:\Users\Owner` | 子プロセスの作業ディレクトリ |
 | `AIZUCHI_AGENT_TIMEOUT_SEC` | `180` | 1 タスクのタイムアウト秒（超過で abort） |
 | `AIZUCHI_AGENT_PRELOAD` | `1` | `0` で起動時 prewarm を無効化（pytest 中は自動でスキップ） |
+| `AIZUCHI_AGENT_CONCURRENCY` | `2` | 並列サブエージェントの最大ワーカー数（1〜4 に clamp） |
 | `AIZUCHI_AGENT_CMD` | なし | 子プロセスをカスタムコマンドに差し替え（テスト用。標準引数の前に付く） |
 
 ### UI パネル

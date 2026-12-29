@@ -41,7 +41,7 @@ from aizuchi.text_bc import (
     resolve_text_bc,
 )
 from aizuchi.tts import AUDIO_DIR, split_sentences, get_tts
-from aizuchi.subagent import PiSubagent
+from aizuchi.subagent import PiSubagentPool
 
 ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
@@ -136,7 +136,7 @@ DELEGATE_PROMPT = (
     "結果が届いたら（システムから通知される）1〜3文で要点を報告する。"
     "通常の雑談は今まで通り自分で返す。"
 )
-_subagent: PiSubagent | None = None
+_subagent: PiSubagentPool | None = None
 _subagent_lock = threading.Lock()
 
 
@@ -144,11 +144,11 @@ def _agent_enabled() -> bool:
     return os.environ.get("AIZUCHI_AGENT_ENABLED", "1") != "0"
 
 
-def _get_subagent() -> PiSubagent:
+def _get_subagent() -> PiSubagentPool:
     global _subagent
     with _subagent_lock:
         if _subagent is None:
-            _subagent = PiSubagent()
+            _subagent = PiSubagentPool()
         return _subagent
 
 

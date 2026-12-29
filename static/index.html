@@ -73,8 +73,9 @@
   const $agentStatus = document.getElementById("agentStatus");
   const $agentToggle = document.getElementById("agentToggle");
   let agentCollapsed = false;
-  let agentTextRow = null;
+  const agentTextRows = new Map();
   const agentActive = new Set();
+  const agentFinished = new Set();
   const active = () => ws && ws.readyState === WebSocket.OPEN && capturing;
 
   let ws = null;
@@ -205,26 +206,32 @@
     $agentLog.scrollTop = $agentLog.scrollHeight;
     return div;
   }
-  function agentText(delta) {
+  function agentText(id, delta) {
     const parts = String(delta || "").split("\n");
+    let row = agentTextRows.get(id) || null;
     for (let i = 0; i < parts.length; i++) {
-      if (!agentTextRow || i > 0) agentTextRow = agentLine("", "agent-text");
-      agentTextRow.textContent += parts[i];
+      if (!row || i > 0) {
+        row = agentLine("", "agent-text");
+        agentTextRows.set(id, row);
+      }
+      row.textContent += parts[i];
     }
     $agentLog.scrollTop = $agentLog.scrollHeight;
   }
   function handleAgentTask(msg) {
     const id = String(msg.id ?? "");
     if (msg.status === "started") {
+      if (agentFinished.has(id)) return;
       agentActive.add(id);
       $agentPanel.hidden = false;
       if (agentCollapsed) setAgentCollapsed(false);
-      agentTextRow = null;
+      agentTextRows.delete(id);
       agentLine("▶ エージェントに依頼: " + (msg.goal || ""));
       setAgentBusy(agentActive.size > 0);
     } else if (msg.status === "done") {
+      agentFinished.add(id);
       agentActive.delete(id);
-      agentTextRow = null;
+      agentTextRows.delete(id);
       const result = String(msg.result || "");
       const failed = result.startsWith("失敗（");
       agentLine(failed ? "✖ 失敗" : "✔ 完了", failed ? "agent-fail" : "agent-ok");
@@ -233,13 +240,14 @@
     }
   }
   function handleAgentLog(msg) {
+    const id = String(msg.id ?? "");
     if (msg.kind === "text") {
-      agentText(msg.delta || "");
+      agentText(id, msg.delta || "");
     } else if (msg.kind === "tool_start") {
-      agentTextRow = null;
+      agentTextRows.delete(id);
       agentLine("▶ " + (msg.name || "") + (msg.args ? " " + msg.args : ""));
     } else if (msg.kind === "tool_end") {
-      agentTextRow = null;
+      agentTextRows.delete(id);
       agentLine(
         "  " + (msg.ok ? "✔" : "✖") + " " + (msg.name || "") +
         " (" + (msg.duration_ms ?? 0) + "ms)" +
@@ -398,6 +406,8 @@
           cleanupAudio();
           ws = null;
           agentActive.clear();
+          agentTextRows.clear();
+          agentFinished.clear();
           setAgentBusy(false);
           setState("idle");
           $toggle.textContent = "会話を始める";

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import os
@@ -143,6 +144,34 @@ def _summarize(value, limit: int = 160) -> str:
     return text[:limit]
 
 
+_AGENT_DIR_LOCK = threading.Lock()
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    try:
+        if path.is_file() and path.read_bytes() == data:
+            return
+    except Exception:
+        pass
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.05)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+
+
 class PiSubagent:
     """Single persistent pi RPC process with a FIFO one-at-a-time task queue."""
 
@@ -191,32 +220,36 @@ class PiSubagent:
 
     # --- agent dir isolation ---
     def _prepare_agent_dir(self) -> None:
-        self.agent_dir.mkdir(parents=True, exist_ok=True)
-        settings_path = self.agent_dir / "settings.json"
-        existing: dict = {}
-        if settings_path.is_file():
+        with _AGENT_DIR_LOCK:
+            self.agent_dir.mkdir(parents=True, exist_ok=True)
+            settings_path = self.agent_dir / "settings.json"
+            existing: dict = {}
+            if settings_path.is_file():
+                try:
+                    loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception:
+                    existing = {}
+            settings = {**DEFAULT_SETTINGS, **existing}
+            _atomic_write(
+                settings_path, json.dumps(settings, ensure_ascii=False, indent=2).encode("utf-8")
+            )
+            for name in ("models.json", "mcp.json"):
+                src = self.source_agent_dir / name
+                if src.is_file():
+                    _atomic_write(self.agent_dir / name, src.read_bytes())
+            src_auth = self.source_agent_dir / "auth.json"
             try:
-                loaded = json.loads(settings_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except Exception:
-                existing = {}
-        settings = {**DEFAULT_SETTINGS, **existing}
-        settings_path.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
-        for name in ("models.json", "mcp.json"):
-            src = self.source_agent_dir / name
-            if src.is_file():
-                shutil.copyfile(src, self.agent_dir / name)
-        src_auth = self.source_agent_dir / "auth.json"
-        try:
-            auth = json.loads(src_auth.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise RuntimeError(f"auth source unreadable: {type(exc).__name__}") from None
-        if not isinstance(auth, dict) or "litellm" not in auth:
-            raise RuntimeError("auth source missing litellm entry")
-        (self.agent_dir / "auth.json").write_text(
-            json.dumps({"litellm": auth["litellm"]}, ensure_ascii=False), encoding="utf-8"
-        )
+                auth = json.loads(src_auth.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise RuntimeError(f"auth source unreadable: {type(exc).__name__}") from None
+            if not isinstance(auth, dict) or "litellm" not in auth:
+                raise RuntimeError("auth source missing litellm entry")
+            _atomic_write(
+                self.agent_dir / "auth.json",
+                json.dumps({"litellm": auth["litellm"]}, ensure_ascii=False).encode("utf-8"),
+            )
 
     # --- process / RPC plumbing ---
     def _next_id(self) -> str:
@@ -549,11 +582,13 @@ class PiSubagent:
             LOG.warning("subagent on_done failed: %s", type(exc).__name__)
 
     # --- public API ---
-    def submit(self, task: str, *, on_event=None, on_done) -> str:
-        self._ensure_worker()
-        with self._lock:
-            self._task_counter += 1
-            tid = f"task-{self._task_counter}"
+    def submit(self, task: str, *, on_event=None, on_done, task_id: str | None = None) -> str:
+        if task_id is not None:
+            tid = task_id
+        else:
+            with self._lock:
+                self._task_counter += 1
+                tid = f"task-{self._task_counter}"
         item = {
             "id": tid,
             "task": task,
@@ -562,7 +597,18 @@ class PiSubagent:
             "settled": threading.Event(),
             "aborted": False,
         }
-        self._tasks.put(item)
+        with self._lock:
+            closed = self._closing.is_set()
+            if not closed:
+                self._ensure_worker()
+                self._tasks.put(item)
+        if closed:
+            try:
+                on_done(
+                    {"ok": False, "result": "", "error": "closed", "task": task, "id": tid}
+                )
+            except Exception as exc:
+                LOG.warning("subagent on_done failed: %s", type(exc).__name__)
         return tid
 
     def prewarm(self) -> None:
@@ -576,9 +622,10 @@ class PiSubagent:
             LOG.warning("subagent prewarm failed: %s", type(exc).__name__)
 
     def close(self) -> None:
-        if not self._closing.is_set():
-            self._closing.set()
-            self._tasks.put(None)
+        with self._lock:
+            if not self._closing.is_set():
+                self._closing.set()
+                self._tasks.put(None)
         worker = self._worker
         if worker is not None and worker is not threading.current_thread() and worker.is_alive():
             worker.join(timeout=3.0)
@@ -617,3 +664,261 @@ class PiSubagent:
                     pass
             self._pending.clear()
         self._worker = None
+
+
+
+class PiSubagentPool:
+    """Fixed-size pool of PiSubagent workers, one task per worker at a time."""
+
+    def __init__(self, max_workers: int | None = None, factory=None):
+        if max_workers is None:
+            raw = os.environ.get("AIZUCHI_AGENT_CONCURRENCY")
+            try:
+                max_workers = int(raw) if raw else 2
+            except ValueError:
+                max_workers = 2
+        self.max_workers = max(1, min(4, int(max_workers)))
+        self._factory = factory or PiSubagent
+        self._lock = threading.Lock()
+        self._entries: list[dict] = []
+        self._pending: collections.deque = collections.deque()
+        self._counter = 0
+        self._closed = False
+
+    def _pick_free_locked(self):
+        for entry in self._entries:
+            if not entry["busy"] and not entry["prewarming"]:
+                return entry
+        return None
+
+    def _pop_pending_locked(self):
+        if self._closed or not self._pending:
+            return None
+        entry = self._pick_free_locked()
+        if entry is None:
+            return None
+        item = self._pending.popleft()
+        entry["busy"] = True
+        entry["item"] = item
+        return entry, item
+
+    def _clear_entry_locked(self, entry: dict, item: dict) -> None:
+        if entry.get("item") is item:
+            entry["item"] = None
+            entry["busy"] = False
+
+    def submit(self, task: str, *, on_event=None, on_done) -> str:
+        with self._lock:
+            self._counter += 1
+            tid = f"task-{self._counter}"
+            item = {
+                "id": tid,
+                "task": task,
+                "on_event": on_event or (lambda event: None),
+                "on_done": on_done,
+                "notified": False,
+            }
+            closed_res = None
+            dispatch = None
+            if self._closed:
+                item["notified"] = True
+                closed_res = {
+                    "ok": False,
+                    "result": "",
+                    "error": "closed",
+                    "task": task,
+                    "id": tid,
+                }
+            else:
+                entry = self._pick_free_locked()
+                if entry is not None:
+                    entry["busy"] = True
+                    entry["item"] = item
+                    dispatch = (entry, item)
+                elif len(self._entries) < self.max_workers:
+                    try:
+                        worker = self._factory()
+                    except Exception as exc:
+                        item["notified"] = True
+                        closed_res = {
+                            "ok": False,
+                            "result": "",
+                            "error": f"submit failed: {type(exc).__name__}",
+                            "task": task,
+                            "id": tid,
+                        }
+                    else:
+                        entry = {
+                            "worker": worker,
+                            "busy": True,
+                            "item": item,
+                            "prewarmed": False,
+                            "prewarming": False,
+                        }
+                        self._entries.append(entry)
+                        dispatch = (entry, item)
+                else:
+                    self._pending.append(item)
+        if closed_res is not None:
+            self._call_on_done(item, closed_res)
+        elif dispatch is not None:
+            self._dispatch(*dispatch)
+        return tid
+
+    def _call_on_done(self, item: dict, res: dict) -> None:
+        try:
+            item["on_done"](res)
+        except Exception as exc:
+            LOG.warning("pool on_done failed: %s", type(exc).__name__)
+
+    def _dispatch(self, entry: dict, item: dict) -> None:
+        worker = entry["worker"]
+        while True:
+            with self._lock:
+                closed_now = self._closed
+                closed_item = None
+                if closed_now:
+                    if not item["notified"]:
+                        item["notified"] = True
+                        closed_item = item
+                    self._clear_entry_locked(entry, item)
+            if closed_now:
+                if closed_item is not None:
+                    self._call_on_done(
+                        closed_item,
+                        {
+                            "ok": False,
+                            "result": "",
+                            "error": "closed",
+                            "task": closed_item["task"],
+                            "id": closed_item["id"],
+                        },
+                    )
+                return
+
+            def wrapped(res, item=item, entry=entry):
+                self._worker_done(entry, item, res)
+
+            try:
+                worker.submit(
+                    item["task"],
+                    on_event=item["on_event"],
+                    on_done=wrapped,
+                    task_id=item["id"],
+                )
+                return
+            except Exception as exc:
+                failed_res = {
+                    "ok": False,
+                    "result": "",
+                    "error": f"submit failed: {type(exc).__name__}",
+                    "task": item["task"],
+                    "id": item["id"],
+                }
+                failed_item = None
+                next_pair = None
+                with self._lock:
+                    if not item["notified"]:
+                        item["notified"] = True
+                        failed_item = item
+                    self._clear_entry_locked(entry, item)
+                    next_pair = self._pop_pending_locked()
+                if failed_item is not None:
+                    self._call_on_done(failed_item, failed_res)
+                if next_pair is None:
+                    return
+                entry, item = next_pair
+
+    def _worker_done(self, entry: dict, item: dict, res) -> None:
+        result = dict(res) if isinstance(res, dict) else {}
+        result["id"] = item["id"]
+        next_pair = None
+        with self._lock:
+            if item["notified"]:
+                return
+            item["notified"] = True
+            self._clear_entry_locked(entry, item)
+            if not self._closed:
+                next_pair = self._pop_pending_locked()
+        if next_pair is not None:
+            self._dispatch(*next_pair)
+        self._call_on_done(item, result)
+
+    def prewarm(self) -> None:
+        claimed = []
+        with self._lock:
+            if self._closed:
+                return
+            while len(self._entries) < self.max_workers:
+                try:
+                    worker = self._factory()
+                except Exception as exc:
+                    LOG.warning("pool prewarm spawn failed: %s", type(exc).__name__)
+                    break
+                self._entries.append(
+                    {
+                        "worker": worker,
+                        "busy": False,
+                        "item": None,
+                        "prewarmed": False,
+                        "prewarming": False,
+                    }
+                )
+            for entry in self._entries:
+                if not entry["prewarmed"] and not entry["prewarming"] and not entry["busy"]:
+                    entry["prewarming"] = True
+                    claimed.append(entry)
+        for entry in claimed:
+            ok = False
+            try:
+                entry["worker"].prewarm()
+                ok = True
+            except Exception as exc:
+                LOG.warning("pool prewarm failed: %s", type(exc).__name__)
+            pair = None
+            with self._lock:
+                entry["prewarming"] = False
+                if ok:
+                    entry["prewarmed"] = True
+                if not self._closed and not entry["busy"]:
+                    pair = self._pop_pending_locked()
+            if pair is not None:
+                self._dispatch(*pair)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            pending = list(self._pending)
+            self._pending.clear()
+            entries = list(self._entries)
+            closing_items = []
+            for item in pending:
+                if not item["notified"]:
+                    item["notified"] = True
+                    closing_items.append(item)
+            for entry in entries:
+                if entry["busy"]:
+                    item = entry.get("item")
+                    entry["busy"] = False
+                    entry["item"] = None
+                    if item is not None and not item["notified"]:
+                        item["notified"] = True
+                        closing_items.append(item)
+        for item in closing_items:
+            self._call_on_done(
+                item,
+                {
+                    "ok": False,
+                    "result": "",
+                    "error": "closed",
+                    "task": item["task"],
+                    "id": item["id"],
+                },
+            )
+        for entry in entries:
+            try:
+                entry["worker"].close()
+            except Exception as exc:
+                LOG.warning("pool close failed: %s", type(exc).__name__)
