@@ -144,13 +144,17 @@ def test_cmd_default_and_overrides(monkeypatch):
     monkeypatch.delenv("STT_DEVICE", raising=False)
     monkeypatch.delenv("SPEECH_CPP_BIN", raising=False)
     cmd = stt._speechcpp_cmd()
-    assert cmd[1:4] == ["worker", "haas-ja-v1.5:q8_0", "--no-warmup"]
+    assert cmd[1:4] == ["worker", "haas-ja-v1.5:q8_0", "--threads"]
+    assert cmd[4] == "2"
     assert "--device" not in cmd
     monkeypatch.setenv("STT_MODEL", "custom:q8_0")
     monkeypatch.setenv("STT_DEVICE", "cpu")
+    monkeypatch.setenv("STT_THREADS", "4")
     cmd = stt._speechcpp_cmd()
     assert cmd[1:4] == ["worker", "custom:q8_0", "--device"]
-    assert cmd[4:6] == ["cpu", "--no-warmup"]
+    assert cmd[4:8] == ["cpu", "--threads", "4", "--no-warmup"]
+    monkeypatch.setenv("STT_THREADS", "0")
+    assert "--threads" not in stt._speechcpp_cmd()
 
 
 def test_worker_protocol_roundtrip_and_reuse(tmp_path, monkeypatch):
@@ -376,6 +380,7 @@ def test_close_during_slow_start_leaves_no_process(tmp_path):
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert errors
+    assert proc is not None
     assert proc.poll() is not None
     assert worker.proc is None
 

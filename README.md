@@ -148,6 +148,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `BC_TEXT_PARTIAL_WINDOW_SEC` | `3.0` | 部分 STT に渡す直近音声バッファの最大長 (秒) |
 | `BC_TEXT_MAX_AGE_SEC` | `2.5` | 部分 STT 結果を有効とみなす鮮度 (秒、snapshot 時刻基準) |
 | `BC_TEXT_PARTIAL_TIMEOUT_SEC` | `2.0` | 部分 STT 1回のタイムアウト。超えたらその回はスキップ (再起動・フォールバックなし) |
+| `BC_TEXT_THREADS` | `2` | 文脈 BC ONNX の intra-op スレッド数 (inter=1 固定) |
 | `MAAI_COMBINED` | `1` | `1` で bc_type+vap+nod の 3 モデル同時 (`MaaiMultiple`)、`0` で従来の単一 bc_type |
 | `MAAI_SIZE` | `medium` | MaAI サイズ (`medium+` も可、単一モデル時) |
 | `MAAI_DEVICE` | `cpu` | MaAI デバイス |
@@ -156,7 +157,9 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `MAAI_NOD_MODEL` | `vendor/maai_models/vap-nod_mimi_state_dict_erica_12.5hz_20000msec.pt` | nod ローカルチェックポイント (combined 時) |
 | `VAP_NOD_EVENT_INTERVAL_SEC` | `0.4` | `signals` (vap/nod) イベントの最小送信間隔 (秒) |
 | `MAAI_NEMOTRON_DIR` | `vendor/maai_nemotron` | MaAI ONNX 実体ディレクトリ |
-| `MAAI_MIMI_THREADS` / `MAAI_NEMOTRON_THREADS` / `MAAI_ALLOW_SPINNING` / `MAAI_NEMOTRON_PRECISION` | 未設定 (maai 既定) | CPU 推論チューニング用 (任意) |
+| `MAAI_MIMI_THREADS` | `min(8, CPU数)` | MaAI Mimi ONNX の intra-op スレッド数 (v3 サブ・共有エンコーダ共通。未設定だと ONNX 既定の全コア × 複数セッションで飽和するため既定で上限を設ける) |
+| `MAAI_MIMI_INTER_THREADS` | `1` | MaAI Mimi ONNX の inter-op スレッド数 |
+| `MAAI_NEMOTRON_THREADS` / `MAAI_ALLOW_SPINNING` / `MAAI_NEMOTRON_PRECISION` | 未設定 (maai 既定) | CPU 推論チューニング用 (任意) |
 | `TTS_BACKEND` | `speechcpp` | `speechcpp` (既定) / `irodori` (Python fallback) / `stub` |
 | `SPEECH_CPP_BIN` | `shutil.which("speech")` → `%LOCALAPPDATA%\Programs\speech.cpp\current\speech.exe` | speech.exe |
 | `SPEECH_CPP_MODEL` | `irodori-tts-v5-mf:q8_0` | speech.cpp モデル名 (`irodori-tts-mf` = v4.1 F16 も可) |
@@ -178,6 +181,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `STT_BACKEND` | `speechcpp` | STT バックエンド (`speechcpp` 常駐ワーカー / `faster-whisper`)。speechcpp 失敗時は faster-whisper にフォールバック |
 | `STT_MODEL` | `haas-ja-v1.5:q8_0` | `speechcpp` ワーカーのモデル (0.68GB 日本語専用) |
 | `STT_DEVICE` | 未設定 | `speechcpp` ワーカーで `--device NAME` を渡す (未設定なら worker 既定) |
+| `STT_THREADS` | `2` | `speechcpp` の `--threads`。未指定だと perf core 全開で 1 回 5 CPU-s 食い MaAI を飢えさせるため既定 2 (`0` で無指定) |
 | `SPEECH_ASR_TIMEOUT_SEC` | `30` | speechcpp STT の起動+試行全体のタイムアウト秒 |
 | `SPEECH_STT_STARTUP_FAIL_THRESHOLD` | `2` | 起動失敗が続いたら speechcpp を一時スキップする回数 |
 | `SPEECH_STT_STARTUP_COOLDOWN_SEC` | `30` | speechcpp 起動失敗後に faster-whisper 直行する秒数 |

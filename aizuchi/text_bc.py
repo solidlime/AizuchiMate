@@ -57,6 +57,7 @@ def env_float_guarded(
     raw = os.environ.get(name)
     if raw is None or raw == "":
         return default
+    value = default
     try:
         value = float(raw)
     except (TypeError, ValueError):
@@ -94,8 +95,13 @@ class TextBcModel:
             self.max_len = int(labels.get("max_len", 64))
             self._tokenizer = Tokenizer.from_file(str(d / "tokenizer.json"))
             self._tokenizer.enable_truncation(self.max_len, strategy="longest_first")
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = int(os.environ.get("BC_TEXT_THREADS") or 2)
+            opts.inter_op_num_threads = 1
             self._session = ort.InferenceSession(
-                str(d / "aizuchi.int8.onnx"), providers=["CPUExecutionProvider"]
+                str(d / "aizuchi.int8.onnx"),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
             )
         except Exception as exc:
             raise RuntimeError(f"text BC model load failed: {d}") from exc

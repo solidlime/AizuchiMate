@@ -117,13 +117,16 @@ class MaaiBcEngine:
         extra: dict[str, Any] = {}
         if (nemotron_dir / "ring_state.pt").is_file():
             extra["nemotron_onnx_dir"] = str(nemotron_dir)
-        # Optional CPU runtime tuning (env-driven; unset keeps maai defaults).
-        for env_key, arg_key in (
-            ("MAAI_MIMI_THREADS", "mimi_onnx_cpu_intra_threads"),
-            ("MAAI_NEMOTRON_THREADS", "nemotron_onnx_cpu_intra_threads"),
-        ):
-            if os.environ.get(env_key):
-                extra[arg_key] = int(os.environ[env_key])
+        # Cap ONNX intra-op threads: MaaiMultiple loads several Mimi ONNX
+        # sessions (one per v3 sub-model + one shared) and ONNX defaults to
+        # every core per session, which starves the engine under concurrent
+        # STT/TTS load on many-core machines.
+        extra["mimi_onnx_cpu_intra_threads"] = int(
+            os.environ.get("MAAI_MIMI_THREADS") or min(8, os.cpu_count() or 8)
+        )
+        extra["mimi_onnx_cpu_inter_threads"] = int(os.environ.get("MAAI_MIMI_INTER_THREADS") or 1)
+        if os.environ.get("MAAI_NEMOTRON_THREADS"):
+            extra["nemotron_onnx_cpu_intra_threads"] = int(os.environ["MAAI_NEMOTRON_THREADS"])
         if os.environ.get("MAAI_ALLOW_SPINNING") == "1":
             extra["mimi_onnx_allow_spinning"] = True
         if os.environ.get("MAAI_NEMOTRON_PRECISION"):

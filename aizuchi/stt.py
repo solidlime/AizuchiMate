@@ -215,6 +215,11 @@ def _speechcpp_cmd() -> list[str]:
     cmd = [binary, "worker", model]
     if device:
         cmd += ["--device", device]
+    # haas worker はスレッド数未指定だと perf core 全開で 1 回 5 CPU-s 食う (2026-12-29 実測)。
+    # partial STT を 0.5s 間隔で回すと MaAI を飢えさせるため、既定 2 スレッド (軽量・速度ほぼ同じ)。
+    threads = (os.environ.get("STT_THREADS") or "2").strip()
+    if threads and threads != "0":
+        cmd += ["--threads", threads]
     cmd.append("--no-warmup")
     return cmd
 
