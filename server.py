@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections import deque
 import logging
+import math
 import os
 import queue
 import re
@@ -37,6 +38,7 @@ from aizuchi.text_bc import (
     env_float_guarded,
     get_text_bc_model,
     model_files_present,
+    normalize_text,
     partial_stt_loop,
     resolve_text_bc,
 )
@@ -124,15 +126,20 @@ DELEGATE_TOOL = {
                 "task": {
                     "type": "string",
                     "description": "依頼内容（目的・調べるべき点・制約を具体的に）",
-                }
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "description": "この依頼の応答タイムアウト秒（必須）。短い調査 60〜180、複数ソース/PC作業 300〜600、上限 1800。必ず指定すること。",
+                },
             },
-            "required": ["task"],
+            "required": ["task", "timeout_sec"],
         },
     },
 }
 DELEGATE_PROMPT = (
     "調べ物・最新情報・PC操作・ツールが必要なら delegate_task を使ってサブエージェントに依頼する。"
     "使うときはまず「ちょっと調べてくるね。」等の短いセリフだけを言ってから delegate_task を呼ぶ。"
+    "delegate_task には timeout_sec を必ず指定する（短い調査 60〜180、複数ソース/PC作業 300〜600、上限 1800）。"
     "結果が届いたら（システムから通知される）1〜3文で要点を報告する。"
     "通常の雑談は今まで通り自分で返す。"
 )
@@ -332,6 +339,33 @@ def _llm_attempt_stream(
     sync_tool_calls()
 
 
+def _agent_timeout_bounds() -> tuple[float, float]:
+    defaults = (10.0, 1800.0)
+    vals = []
+    for name, default in zip(
+        ("AIZUCHI_AGENT_TIMEOUT_MIN_SEC", "AIZUCHI_AGENT_TIMEOUT_MAX_SEC"), defaults
+    ):
+        raw = os.environ.get(name)
+        if raw is None or raw == "":
+            vals.append(default)
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = float("nan")
+        if not math.isfinite(value) or value <= 0:
+            LOG.warning("%s=%r invalid; using defaults %s/%s", name, raw, *defaults)
+            return defaults
+        vals.append(value)
+    min_sec, max_sec = vals
+    if min_sec > max_sec:
+        LOG.warning(
+            "AIZUCHI_AGENT_TIMEOUT_MIN_SEC > MAX_SEC; using defaults %s/%s", *defaults
+        )
+        return defaults
+    return min_sec, max_sec
+
+
 def generate_reply_stream(history: list[dict], user_text: str, delegations: list | None = None):
     """Yield sentence chunks; falls back to non-stream generate_reply after 2 empty attempts."""
     if generate_reply is not _ORIGINAL_GENERATE_REPLY:
@@ -395,13 +429,32 @@ def generate_reply_stream(history: list[dict], user_text: str, delegations: list
                             continue
                         try:
                             args = json.loads(fn.get("arguments") or "{}")
-                            task = args.get("task") if isinstance(args, dict) else None
                         except Exception:
-                            task = None
+                            args = {}
+                        if not isinstance(args, dict):
+                            args = {}
+                        task = args.get("task")
                         if not isinstance(task, str) or not task.strip():
                             LOG.warning("delegate_task arguments invalid")
                             continue
-                        delegations.append({"name": "delegate_task", "task": task.strip()})
+                        timeout_raw = args.get("timeout_sec")
+                        try:
+                            invalid = (
+                                not isinstance(timeout_raw, (int, float))
+                                or isinstance(timeout_raw, bool)
+                                or not math.isfinite(timeout_raw)
+                                or timeout_raw <= 0
+                            )
+                        except OverflowError:  # 極端な巨大整数
+                            invalid = True
+                        if invalid:
+                            LOG.warning("delegate_task timeout_sec invalid")
+                            continue
+                        min_sec, max_sec = _agent_timeout_bounds()
+                        timeout_sec = float(min(max(float(timeout_raw), min_sec), max_sec))
+                        delegations.append(
+                            {"name": "delegate_task", "task": task.strip(), "timeout_sec": timeout_sec}
+                        )
                     appended = len(delegations) - before
                 if appended == 0 and not yielded:
                     yield LLM_FALLBACK
@@ -909,25 +962,35 @@ class Session:
                 self.emit({"type": "state", "value": "listening"})
 
     def _analysis_loop(self) -> None:
-        threshold = float(os.environ.get("VAD_THRESHOLD", DEFAULT_VAD_THRESHOLD))
-        detector = TurnDetector(threshold=threshold, silence_sec=float(os.environ.get("VAD_SILENCE_SEC", "0.8")))
-        gate = BcGate(
-            cooldown_sec=_env_float("BC_COOLDOWN_SEC", 0.9),
-            speech_window_sec=_env_float("BC_SPEECH_WINDOW_SEC", 0.8),
+        threshold = env_float_guarded("VAD_THRESHOLD", DEFAULT_VAD_THRESHOLD, min_value=0.0)
+        detector = TurnDetector(
+            threshold=threshold,
+            silence_sec=env_float_guarded("VAD_SILENCE_SEC", 0.8, min_value=0.0),
         )
-        bargein_threshold = float(os.environ.get("BARGEIN_THRESHOLD", "0.03"))
-        bargein_min_samples = float(os.environ.get("BARGEIN_MIN_SPEECH_SEC", "0.4")) * SAMPLE_RATE
-        deadtime_sec = _env_float("BARGEIN_DEADTIME_SEC", 0.4)
+        gate = BcGate(
+            cooldown_sec=env_float_guarded("BC_COOLDOWN_SEC", 0.9, min_value=0.0),
+            speech_window_sec=env_float_guarded("BC_SPEECH_WINDOW_SEC", 0.8, min_value=0.0),
+            min_speech_sec=env_float_guarded("BC_MIN_SPEECH_SEC", 1.0, min_value=0.0),
+        )
+        bargein_threshold = env_float_guarded("BARGEIN_THRESHOLD", 0.03, min_value=0.0)
+        bargein_min_samples = (
+            env_float_guarded("BARGEIN_MIN_SPEECH_SEC", 0.4, min_value=0.0) * SAMPLE_RATE
+        )
+        deadtime_sec = env_float_guarded("BARGEIN_DEADTIME_SEC", 0.4, min_value=0.0)
         deadtime_until = 0.0
-        signal_interval = _env_float("VAP_NOD_EVENT_INTERVAL_SEC", 0.4)
+        signal_interval = env_float_guarded("VAP_NOD_EVENT_INTERVAL_SEC", 0.4, min_value=0.0)
         last_signal: float | None = None
         aec = EchoCanceller()
         engine = self.engine
-        same_code_cooldown_sec = _env_float("BC_SAME_CODE_COOLDOWN_SEC", 2.5)
+        same_code_cooldown_sec = env_float_guarded("BC_SAME_CODE_COOLDOWN_SEC", 6.0, min_value=0.0)
+        text_min_chars = int(env_float_guarded("BC_TEXT_MIN_CHARS", 4, min_value=0))
         last_bc: float | None = None
         last_code: str | None = None
         last_code_anchor: float | None = None
         last_voice: float | None = None
+        speech_onset: float | None = None
+        last_state: str | None = None
+        last_gen: int | None = None
         pending_ts: deque[float] = deque(maxlen=128)
         recent: deque[tuple[float, np.ndarray]] = deque(maxlen=int(round(2.0 / FRAME_SEC)))
         barge_run: list[tuple[float, np.ndarray]] = []
@@ -964,6 +1027,11 @@ class Session:
                             gen = self._gen
                         blocked = frame_ts < deadtime_until or aec.suppress_detection
                         listening = not blocked and state == "listening" and active
+                        if state != last_state or gen != last_gen:
+                            last_state = state
+                            last_gen = gen
+                            speech_onset = None
+                            pending_ts.clear()
                         interruptible = not blocked and state == "speaking" and active
                         audio = clean if listening else np.zeros(len(clean), dtype=np.float32)
                         frame = clean
@@ -1023,7 +1091,11 @@ class Session:
                         if listening:
                             if rms(frame) > threshold:
                                 last_voice = frame_ts
+                                if speech_onset is None:
+                                    speech_onset = frame_ts
                             if detector.push(frame):
+                                speech_onset = None
+                                pending_ts.clear()
                                 self._clear_partial()
                                 utt = detector.take_utterance()
                                 with self._state_lock:
@@ -1108,11 +1180,12 @@ class Session:
                                 last_bc_time=last_bc,
                                 last_voice_time=last_voice,
                                 should_backchannel=should,
+                                speech_onset_time=speech_onset,
                             ):
                                 resolved = resolve_text_bc(code, None)
                                 text_info = None
                                 partial_text = self._fresh_partial_text(now)
-                                if partial_text:
+                                if partial_text and len(normalize_text(partial_text)) >= text_min_chars:
                                     model = self._get_text_bc_model()
                                     if model is not None:
                                         try:
@@ -1172,14 +1245,13 @@ class Session:
                                     "role": role,
                                     "clip": f"/clips/{emit_code}.wav",
                                     "p_bc": p_bc,
-                                    "bc_source": "text" if is_text else "acoustic",
+                                    "bc_source": resolved["source"],
                                     "_t_arrival": anchor,
                                 }
-                                if is_text:
-                                    msg["acoustic_code"] = code
-                                    msg["acoustic_name"] = bc["name"]
-                                    msg["acoustic_role"] = bc["role"]
-                                    msg["acoustic_p_bc"] = bc["p_bc"]
+                                msg["acoustic_code"] = code
+                                msg["acoustic_name"] = bc["name"]
+                                msg["acoustic_role"] = bc["role"]
+                                msg["acoustic_p_bc"] = bc["p_bc"]
                                 if text_info is not None:
                                     msg["text_class"] = text_info["class"]
                                     msg["text_prob"] = round(float(text_info["prob"]), 4)
@@ -1228,15 +1300,18 @@ class Session:
         )
         if not rep.get("_agent_done_emitted"):
             rep["_agent_done_emitted"] = True
-            self.emit(
-                {
-                    "type": "agent_task",
-                    "id": rep.get("id"),
-                    "status": "done",
-                    "goal": goal,
-                    "result": result_text[:2000],
-                }
-            )
+            done_msg = {
+                "type": "agent_task",
+                "id": rep.get("id"),
+                "status": "done",
+                "goal": goal,
+                "result": result_text[:2000],
+                "ok": ok,
+                "error": error,
+            }
+            if rep.get("timeout_sec") is not None:
+                done_msg["timeout_sec"] = rep["timeout_sec"]
+            self.emit(done_msg)
         spoken: list[str] = []
         stream = None
         requeued = False
@@ -1503,29 +1578,22 @@ class Session:
                             task = str(delegation.get("task") or "").strip()
                             if not task:
                                 continue
+                            timeout_sec = float(delegation["timeout_sec"])
                             with self._state_lock:
                                 still = not self._closed and not self._stop.is_set()
                             if not still:
                                 break
-                            holder = {"id": None}
+                            holder = {
+                                "id": None,
+                                "queued": False,
+                                "started": False,
+                                "started_emitted": False,
+                                "ready": False,
+                                "pending_events": [],
+                                "pending_done": None,
+                            }
 
-                            # Tasks live for the WS session, not a turn generation:
-                            # barge-in and stop/start (pause/resume) keep the confirmed
-                            # tool call running and report its result after resume.
-                            def on_event(ev, holder=holder):
-                                with self._state_lock:
-                                    allowed = not self._closed and not self._stop.is_set()
-                                if allowed:
-                                    self.emit(
-                                        {"type": "agent_log", "id": holder["id"], **ev},
-                                        log=False,
-                                    )
-
-                            def on_done(res, task=task, holder=holder):
-                                with self._state_lock:
-                                    allowed = not self._closed and not self._stop.is_set()
-                                if not allowed:
-                                    return
+                            def queue_report(res, task=task, holder=holder, timeout_sec=timeout_sec):
                                 self.report_q.put(
                                     {
                                         "id": res.get("id") or holder["id"],
@@ -1534,12 +1602,73 @@ class Session:
                                         "result": str(res.get("result") or ""),
                                         "error": str(res.get("error") or ""),
                                         "task": str(res.get("task") or task),
+                                        "timeout_sec": timeout_sec,
                                     }
                                 )
 
+                            def emit_started(holder=holder, task=task, timeout_sec=timeout_sec):
+                                if not holder["ready"] or holder["started_emitted"]:
+                                    return
+                                if self._closed or self._stop.is_set():
+                                    return
+                                holder["started_emitted"] = True
+                                self.emit(
+                                    {
+                                        "type": "agent_task",
+                                        "id": holder["id"],
+                                        "status": "started",
+                                        "goal": task,
+                                        "timeout_sec": timeout_sec,
+                                    }
+                                )
+                                for ev in holder["pending_events"]:
+                                    self.emit(
+                                        {"type": "agent_log", "id": holder["id"], **ev},
+                                        log=False,
+                                    )
+                                holder["pending_events"].clear()
+                                if holder["pending_done"] is not None:
+                                    res = holder["pending_done"]
+                                    holder["pending_done"] = None
+                                    queue_report(res, task=task, holder=holder, timeout_sec=timeout_sec)
+
+                            def on_started(tid, holder=holder, task=task, timeout_sec=timeout_sec):
+                                with self._state_lock:
+                                    holder["started"] = True
+                                    if holder["ready"]:
+                                        emit_started(holder=holder, task=task, timeout_sec=timeout_sec)
+
+                            # Tasks live for the WS session, not a turn generation:
+                            # barge-in and stop/start (pause/resume) keep the confirmed
+                            # tool call running and report its result after resume.
+                            def on_event(ev, holder=holder):
+                                with self._state_lock:
+                                    if self._closed or self._stop.is_set():
+                                        return
+                                    if holder["started_emitted"]:
+                                        self.emit(
+                                            {"type": "agent_log", "id": holder["id"], **ev},
+                                            log=False,
+                                        )
+                                    else:
+                                        holder["pending_events"].append(ev)
+
+                            def on_done(res, task=task, holder=holder, timeout_sec=timeout_sec):
+                                with self._state_lock:
+                                    if self._closed or self._stop.is_set():
+                                        return
+                                    if holder["started_emitted"] or holder["ready"]:
+                                        queue_report(res)
+                                    else:
+                                        holder["pending_done"] = res
+
                             try:
                                 task_id = _get_subagent().submit(
-                                    task, on_event=on_event, on_done=on_done
+                                    task,
+                                    timeout_sec=timeout_sec,
+                                    on_event=on_event,
+                                    on_done=on_done,
+                                    on_started=on_started,
                                 )
                             except Exception as exc:
                                 LOG.warning("agent submit failed: %s", type(exc).__name__)
@@ -1547,15 +1676,28 @@ class Session:
                             holder["id"] = task_id
                             with self._state_lock:
                                 allowed = not self._closed and not self._stop.is_set()
-                            if allowed:
-                                self.emit(
-                                    {
-                                        "type": "agent_task",
-                                        "id": task_id,
-                                        "status": "started",
-                                        "goal": task,
-                                    }
-                                )
+                                if allowed:
+                                    holder["queued"] = True
+                                    self.emit(
+                                        {
+                                            "type": "agent_task",
+                                            "id": task_id,
+                                            "status": "queued",
+                                            "goal": task,
+                                            "timeout_sec": timeout_sec,
+                                        }
+                                    )
+                                    holder["ready"] = True
+                                    if holder["started"]:
+                                        emit_started(
+                                            holder=holder, task=task, timeout_sec=timeout_sec
+                                        )
+                                    elif holder["pending_done"] is not None:
+                                        res = holder["pending_done"]
+                                        holder["pending_done"] = None
+                                        queue_report(
+                                            res, task=task, holder=holder, timeout_sec=timeout_sec
+                                        )
             except Exception as exc:
                 LOG.warning("turn failed: %s", type(exc).__name__)
                 with self._state_lock:
@@ -1833,24 +1975,6 @@ def _preload_stt() -> None:
         preload_stt()
     except Exception as exc:
         LOG.warning("STT preload failed: %s: %s", type(exc).__name__, exc)
-
-
-@app.on_event("startup")
-def _preload_subagent() -> None:
-    if (
-        os.environ.get("PYTEST_CURRENT_TEST")
-        or os.environ.get("AIZUCHI_AGENT_PRELOAD", "1") == "0"
-        or not _agent_enabled()
-    ):
-        return
-
-    def run() -> None:
-        try:
-            _get_subagent().prewarm()
-        except Exception as exc:
-            LOG.warning("subagent preload failed: %s", type(exc).__name__)
-
-    threading.Thread(target=run, daemon=True).start()
 
 
 @app.on_event("startup")

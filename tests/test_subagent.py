@@ -54,9 +54,13 @@ for raw in sys.stdin:
     if typ == "get_state":
         send({"type": "response", "id": cid, "command": "get_state", "success": True, "data": {"sessionId": "fake"}})
     elif typ == "new_session":
+        if os.environ.get("FAKE_RPC_SLOWNEW"):
+            time.sleep(0.8)
         send({"type": "response", "id": cid, "command": "new_session", "success": True, "data": {"cancelled": False}})
     elif typ == "get_last_assistant_text":
         msg = active["message"] or ""
+        if "slowlast" in msg:
+            time.sleep(0.8)
         data = {} if "empty" in msg else {"text": "結果:" + msg}
         send({"type": "response", "id": cid, "command": "get_last_assistant_text", "success": True,
               "data": data})
@@ -84,6 +88,24 @@ for raw in sys.stdin:
         if "cancelfail" in msg:
             send({"type": "response", "id": cid, "command": "prompt", "success": True,
                   "data": {"disposition": "cancelled"}})
+            continue
+        if "slowlast" in msg:
+            send({"type": "response", "id": cid, "command": "prompt", "success": True,
+                  "data": {"disposition": "started"}})
+            def later_settle(m=msg):
+                time.sleep(0.7)
+                send({"type": "agent_settled", "aborted": False})
+                with lock:
+                    active["id"] = None
+            threading.Thread(target=later_settle, daemon=True).start()
+            continue
+        if "promptdelay" in msg:
+            def later_resp(m=msg, i=cid):
+                time.sleep(0.8)
+                send({"type": "response", "id": i, "command": "prompt", "success": True,
+                      "data": {"disposition": "started"}})
+                finish(m, i)
+            threading.Thread(target=later_resp, daemon=True).start()
             continue
         send({"type": "response", "id": cid, "command": "prompt", "success": True,
               "data": {"disposition": "started"}})
@@ -357,6 +379,26 @@ def test_close_stops_thread_and_process(tmp_path, monkeypatch):
     sub.close()
 
 
+def test_prompt_response_delay_hits_task_deadline_as_timeout(tmp_path, monkeypatch):
+    sub = _make(tmp_path, monkeypatch, timeout=30)
+    done = []
+    t0 = time.monotonic()
+    try:
+        sub.submit(
+            "promptdelay task",
+            on_event=lambda e: None,
+            on_done=done.append,
+            timeout_sec=0.3,
+        )
+        assert _wait(lambda: len(done) == 1, timeout=3.0)
+        assert time.monotonic() - t0 < 1.6
+        assert done[0]["ok"] is False
+        assert done[0]["error"] == "timeout"
+        assert sub._proc is None
+    finally:
+        sub.close()
+
+
 class FakeWorker:
     def __init__(self):
         self.submitted = []
@@ -366,11 +408,17 @@ class FakeWorker:
         self.prewarm_gate: threading.Event | None = None
         self.prewarm_started: threading.Event | None = None
 
-    def submit(self, task, *, on_event=None, on_done, task_id=None):
+    def submit(self, task, *, timeout_sec, on_event=None, on_done, task_id=None):
         if "submitfail" in task:
             raise RuntimeError("boom")
         self.submitted.append(
-            {"task": task, "on_event": on_event, "on_done": on_done, "id": task_id}
+            {
+                "task": task,
+                "timeout_sec": timeout_sec,
+                "on_event": on_event,
+                "on_done": on_done,
+                "id": task_id,
+            }
         )
         return task_id
 
@@ -411,38 +459,43 @@ def _pool(max_workers=2):
 def test_pool_parallel_and_pending_fifo():
     pool, made = _pool(2)
     done = []
-    id1 = pool.submit("one", on_done=done.append)
-    id2 = pool.submit("two", on_done=done.append)
-    id3 = pool.submit("three", on_done=done.append)
+    id1 = pool.submit("one", timeout_sec=60, on_done=done.append)
+    id2 = pool.submit("two", timeout_sec=60, on_done=done.append)
+    id3 = pool.submit("three", timeout_sec=60, on_done=done.append)
     assert len(made) == 2
     assert [w.submitted[0]["task"] for w in made] == ["one", "two"]
     assert all(len(w.submitted) == 1 for w in made)
     assert [id1, id2, id3] == ["task-1", "task-2", "task-3"]
+    assert all(w.submitted[0]["timeout_sec"] == 60.0 for w in made)
 
     made[0].finish(0)
-    assert [e["task"] for e in made[0].submitted] == ["one", "three"]
+    assert made[0].closed is True
+    assert len(made) == 3
+    assert [e["task"] for e in made[0].submitted] == ["one"]
+    assert made[2].submitted[0]["task"] == "three"
     assert len(made[1].submitted) == 1
-    assert len(made) == 2
     by_id = {d["id"]: d for d in done}
     assert by_id["task-1"]["result"] == "結果:one"
 
     made[1].finish(0)
-    made[0].finish(1)
+    made[2].finish(0)
     deadline = time.time() + 2.0
     while time.time() < deadline and len(done) < 3:
         time.sleep(0.01)
     assert {d["id"] for d in done} == {"task-1", "task-2", "task-3"}
     assert all(d["ok"] for d in done)
+    assert made[1].closed is True and made[2].closed is True
 
 
 def test_pool_ids_unique_and_done_id_overridden():
     pool, made = _pool(1)
     done = []
-    tid = pool.submit("x", on_done=done.append)
+    tid = pool.submit("x", timeout_sec=60, on_done=done.append)
     assert tid == "task-1"
     made[0].finish(0, res_id="worker-id")
     assert done[0]["id"] == "task-1"
-    assert pool.submit("y", on_done=done.append) == "task-2"
+    assert pool.submit("y", timeout_sec=60, on_done=done.append) == "task-2"
+    assert len(made) == 2 and made[1].submitted[0]["task"] == "y"
 
 
 @pytest.mark.parametrize("raw,expected", [("0", 1), ("99", 4), ("3", 3)])
@@ -461,9 +514,9 @@ def test_pool_env_concurrency_default(monkeypatch):
 def test_pool_close_pending_and_after_close():
     pool, made = _pool(1)
     done = []
-    pool.submit("one", on_done=done.append)
-    pool.submit("two", on_done=done.append)
-    pool.submit("three", on_done=done.append)
+    pool.submit("one", timeout_sec=60, on_done=done.append)
+    pool.submit("two", timeout_sec=60, on_done=done.append)
+    pool.submit("three", timeout_sec=60, on_done=done.append)
     pool.close()
     pool.close()
     assert {d["id"] for d in done} == {"task-1", "task-2", "task-3"}
@@ -471,50 +524,47 @@ def test_pool_close_pending_and_after_close():
     assert made[0].closed is True
 
     after = []
-    tid = pool.submit("late", on_done=after.append)
+    tid = pool.submit("late", timeout_sec=60, on_done=after.append)
     assert tid == "task-4"
     assert after[0]["id"] == "task-4"
     assert after[0]["error"] == "closed"
 
 
-def test_pool_prewarm_idempotent():
+def test_pool_no_worker_before_submit():
     pool, made = _pool(2)
-    pool.prewarm()
-    assert len(made) == 2
-    assert [w.prewarm_calls for w in made] == [1, 1]
-    pool.prewarm()
-    assert len(made) == 2
-    assert [w.prewarm_calls for w in made] == [1, 1]
+    assert made == []
+    assert not hasattr(pool, "prewarm")
 
 
-def test_pool_prewarm_error_logged_not_raised():
-    made = []
-
-    def bad_factory():
-        w = FakeWorker()
-        w.prewarm_error = RuntimeError("nope")
-        made.append(w)
-        return w
-
-    pool = subagent_mod.PiSubagentPool(max_workers=1, factory=bad_factory)
-    pool.prewarm()
-    assert len(made) == 1 and made[0].prewarm_calls == 1
-
-
-def test_pool_submit_failure_returns_worker_and_advances_pending():
+def test_pool_new_worker_per_task_closed_on_done():
     pool, made = _pool(1)
     done = []
-    pool.submit("one", on_done=done.append)
-    pool.submit("submitfail-two", on_done=done.append)
-    pool.submit("three", on_done=done.append)
+    pool.submit("x", timeout_sec=60, on_done=done.append)
+    assert len(made) == 1
+    made[0].finish(0)
+    assert made[0].closed is True
+    pool.submit("y", timeout_sec=60, on_done=done.append)
+    assert len(made) == 2 and made[1].submitted[0]["task"] == "y"
+    made[1].finish(0)
+    assert made[1].closed is True
+    assert [d["id"] for d in done] == ["task-1", "task-2"]
+
+
+def test_pool_submit_failure_closes_worker_and_advances_pending():
+    pool, made = _pool(1)
+    done = []
+    pool.submit("one", timeout_sec=60, on_done=done.append)
+    pool.submit("submitfail-two", timeout_sec=60, on_done=done.append)
+    pool.submit("three", timeout_sec=60, on_done=done.append)
     made[0].finish(0)
     by_id = {d["id"]: d for d in done}
     assert by_id["task-2"]["ok"] is False
     assert by_id["task-2"]["error"] == "submit failed: RuntimeError"
     assert by_id["task-2"]["task"] == "submitfail-two"
     assert by_id["task-2"]["result"] == ""
-    assert made[0].submitted[-1]["task"] == "three"
-    made[0].finish(len(made[0].submitted) - 1)
+    assert made[1].closed is True
+    assert len(made) == 3 and made[2].submitted[0]["task"] == "three"
+    made[2].finish(0)
     by_id = {d["id"]: d for d in done}
     assert by_id["task-3"]["ok"] is True
 
@@ -532,33 +582,35 @@ def test_subagent_submit_custom_task_id(tmp_path, monkeypatch):
         sub.close()
 
 
-def test_pool_submit_after_prewarm_dispatches_immediately():
+def test_pool_submit_dispatches_new_worker_immediately():
     pool, made = _pool(2)
-    pool.prewarm()
-    assert len(made) == 2
     done = []
-    tid = pool.submit("x", on_done=done.append)
+    tid = pool.submit("x", timeout_sec=45, on_done=done.append)
     assert tid == "task-1"
+    assert len(made) == 1
     assert made[0].submitted and made[0].submitted[0]["task"] == "x"
+    assert made[0].submitted[0]["timeout_sec"] == 45.0
     made[0].finish(0)
     assert done and done[0]["id"] == "task-1" and done[0]["ok"] is True
+    assert made[0].closed is True
 
 
 def test_pool_duplicate_done_callback_does_not_double_free():
     pool, made = _pool(1)
     done = []
-    pool.submit("one", on_done=done.append)
-    pool.submit("two", on_done=done.append)
-    pool.submit("three", on_done=done.append)
+    pool.submit("one", timeout_sec=60, on_done=done.append)
+    pool.submit("two", timeout_sec=60, on_done=done.append)
+    pool.submit("three", timeout_sec=60, on_done=done.append)
     made[0].finish(0)
     made[0].finish(0)
     assert len(done) == 1
-    assert [s["task"] for s in made[0].submitted] == ["one", "two"]
-    made[0].finish(1)
-    made[0].finish(1)
+    assert [s["task"] for s in made[0].submitted] == ["one"]
+    assert made[1].submitted[0]["task"] == "two"
+    made[1].finish(0)
+    made[1].finish(0)
     assert len(done) == 2
-    assert [s["task"] for s in made[0].submitted] == ["one", "two", "three"]
-    made[0].finish(2)
+    assert made[2].submitted[0]["task"] == "three"
+    made[2].finish(0)
     assert [d["id"] for d in done] == ["task-1", "task-2", "task-3"]
 
 
@@ -576,69 +628,63 @@ def test_pool_factory_exception_notifies_and_recovers():
 
     pool = subagent_mod.PiSubagentPool(max_workers=1, factory=factory)
     done = []
-    tid = pool.submit("one", on_done=done.append)
+    tid = pool.submit("one", timeout_sec=60, on_done=done.append)
     assert tid == "task-1"
     assert len(done) == 1
     assert done[0]["id"] == "task-1"
     assert done[0]["error"] == "submit failed: RuntimeError"
     assert done[0]["ok"] is False
-    tid2 = pool.submit("two", on_done=done.append)
+    tid2 = pool.submit("two", timeout_sec=60, on_done=done.append)
     assert tid2 == "task-2"
     assert made and made[0].submitted[0]["task"] == "two"
     made[0].finish(0)
     assert any(d["id"] == "task-2" and d["ok"] for d in done)
 
 
-def test_pool_prewarm_concurrent_not_double_and_drains_pending():
-    gate = threading.Event()
-    started = threading.Event()
-    made = []
-
-    def factory():
-        w = FakeWorker()
-        w.prewarm_gate = gate
-        w.prewarm_started = started
-        made.append(w)
-        return w
-
-    pool = subagent_mod.PiSubagentPool(max_workers=2, factory=factory)
-    t1 = threading.Thread(target=pool.prewarm)
-    t2 = threading.Thread(target=pool.prewarm)
-    t1.start()
-    t2.start()
-    assert started.wait(2.0)
+def test_pool_concurrency_limit_and_pending_progress():
+    pool, made = _pool(2)
     done = []
-    pool.submit("x", on_done=done.append)
-    assert all(not w.submitted for w in made)
-    gate.set()
-    t1.join(2.0)
-    t2.join(2.0)
-    assert [w.prewarm_calls for w in made] == [1, 1]
-    subbed = [w for w in made if w.submitted]
-    assert len(subbed) == 1 and subbed[0].submitted[0]["task"] == "x"
-    subbed[0].finish(0)
-    assert done and done[0]["id"] == "task-1" and done[0]["ok"] is True
-    pool.prewarm()
-    assert [w.prewarm_calls for w in made] == [1, 1]
+    for t in ("one", "two", "three", "four"):
+        pool.submit(t, timeout_sec=60, on_done=done.append)
+    assert len(made) == 2
+    assert [w.submitted[0]["task"] for w in made] == ["one", "two"]
+    made[0].finish(0)
+    assert len(made) == 3 and made[2].submitted[0]["task"] == "three"
+    assert made[0].closed is True
+    made[1].finish(0)
+    assert len(made) == 4 and made[3].submitted[0]["task"] == "four"
+    assert made[1].closed is True
+    made[2].finish(0)
+    made[3].finish(0)
+    assert {d["id"] for d in done} == {"task-1", "task-2", "task-3", "task-4"}
+    assert all(w.closed for w in made)
 
 
-def test_pool_prewarm_failure_leaves_worker_usable():
+def test_pool_per_task_timeout_and_pending_progress(tmp_path, monkeypatch):
     made = []
 
     def factory():
-        w = FakeWorker()
-        w.prewarm_error = RuntimeError("nope")
+        d = tmp_path / f"w{len(made)}"
+        d.mkdir()
+        w = _make(d, monkeypatch, timeout=30)
         made.append(w)
         return w
 
     pool = subagent_mod.PiSubagentPool(max_workers=1, factory=factory)
-    pool.prewarm()
-    assert len(made) == 1
     done = []
-    pool.submit("x", on_done=done.append)
-    assert made[0].submitted and made[0].submitted[0]["task"] == "x"
-    made[0].finish(0)
-    assert done and done[0]["ok"] is True
+    try:
+        pool.submit("slow task", timeout_sec=0.3, on_done=done.append)
+        pool.submit("hello", timeout_sec=5, on_done=done.append)
+        assert _wait(lambda: len(done) == 2, timeout=10.0)
+        by_id = {d["id"]: d for d in done}
+        assert by_id["task-1"]["ok"] is False
+        assert "timeout" in by_id["task-1"]["error"].lower()
+        assert by_id["task-2"]["ok"] is True
+        assert by_id["task-2"]["result"] == "結果:hello"
+        assert len(made) == 2
+        assert all(w._proc is None for w in made)
+    finally:
+        pool.close()
 
 
 def test_pool_close_submit_race_notifies_once():
@@ -655,7 +701,7 @@ def test_pool_close_submit_race_notifies_once():
 
         def submitter():
             for j in range(5):
-                ids.append(pool.submit(f"t{j}", on_done=on_done))
+                ids.append(pool.submit(f"t{j}", timeout_sec=60, on_done=on_done))
                 time.sleep(0)
 
         def closer():
@@ -684,3 +730,77 @@ def test_subagent_submit_after_close_notifies_closed(tmp_path, monkeypatch):
     assert tid == "task-1"
     assert done and done[0]["id"] == "task-1" and done[0]["error"] == "closed"
     assert sub._worker is None
+
+
+def test_pool_on_started_called_once_at_dispatch():
+    pool, made = _pool(1)
+    started = []
+    done = []
+    pool.submit("one", timeout_sec=60, on_done=done.append, on_started=started.append)
+    pool.submit("two", timeout_sec=60, on_done=done.append, on_started=started.append)
+    assert started == ["task-1"]
+    assert len(made) == 1
+    made[0].finish(0)
+    assert started == ["task-1", "task-2"]
+    assert len(made) == 2 and made[1].submitted[0]["task"] == "two"
+    made[1].finish(0)
+    made[1].finish(0)
+    assert started == ["task-1", "task-2"]
+    assert {d["id"] for d in done} == {"task-1", "task-2"}
+
+
+def test_pool_on_started_not_called_for_closed_pending():
+    pool, made = _pool(1)
+    started = []
+    done = []
+    pool.submit("one", timeout_sec=60, on_done=done.append, on_started=started.append)
+    pool.submit("two", timeout_sec=60, on_done=done.append, on_started=started.append)
+    pool.close()
+    assert started == ["task-1"]
+    assert {d["id"] for d in done} == {"task-1", "task-2"}
+    assert all(d["error"] == "closed" for d in done)
+
+
+def test_timeout_before_prompt_does_not_wait_abort_grace(tmp_path, monkeypatch):
+    marker = tmp_path / "abort_marker.txt"
+    monkeypatch.setenv("FAKE_RPC_SLOWNEW", "1")
+    monkeypatch.setenv("FAKE_RPC_MARKER", str(marker))
+    sub = _make(tmp_path, monkeypatch)
+    done = []
+    t0 = time.monotonic()
+    try:
+        sub.submit(
+            "new_session consumes deadline",
+            on_event=lambda e: None,
+            on_done=done.append,
+            timeout_sec=0.2,
+        )
+        assert _wait(lambda: len(done) == 1, timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+        assert done[0]["ok"] is False
+        assert done[0]["error"] == "timeout"
+        assert not marker.exists() or marker.read_text(encoding="utf-8") == ""
+        assert sub._proc is None
+    finally:
+        sub.close()
+
+
+def test_cleanup_rpc_past_deadline_reports_timeout(tmp_path, monkeypatch):
+    sub = _make(tmp_path, monkeypatch)
+    done = []
+    t0 = time.monotonic()
+    try:
+        sub.submit(
+            "slowlast task",
+            on_event=lambda e: None,
+            on_done=done.append,
+            timeout_sec=1.0,
+        )
+        assert _wait(lambda: len(done) == 1, timeout=3.0)
+        assert time.monotonic() - t0 < 2.0
+        assert done[0]["ok"] is False
+        assert done[0]["error"] == "timeout"
+        assert sub._proc is None
+    finally:
+        sub.close()

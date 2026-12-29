@@ -10,6 +10,7 @@ def _args(**kw):
         last_bc_time=None,
         last_voice_time=9.9,
         should_backchannel=True,
+        speech_onset_time=8.0,
     )
     base.update(kw)
     return base
@@ -36,8 +37,22 @@ def test_default_cooldown_and_speech_window():
     g = BcGate()
     assert g.cooldown_sec == pytest.approx(0.9)
     assert g.speech_window_sec == pytest.approx(0.8)
+    assert g.min_speech_sec == pytest.approx(1.0)
     assert g.should_emit(**_args(now=10.89, last_voice_time=10.8, last_bc_time=10.0)) is False
     assert g.should_emit(**_args(now=10.9, last_voice_time=10.8, last_bc_time=10.0)) is True
+
+
+def test_min_speech_sec_blocks_early_emit():
+    g = BcGate()
+    assert g.should_emit(**_args(now=10.0, speech_onset_time=9.5)) is False
+    assert g.should_emit(**_args(now=10.0, speech_onset_time=9.0)) is True
+    assert g.should_emit(**_args(now=10.0, speech_onset_time=None)) is False
+
+
+def test_min_speech_sec_custom():
+    g = BcGate(min_speech_sec=0.5)
+    assert g.should_emit(**_args(now=10.0, speech_onset_time=9.6)) is False
+    assert g.should_emit(**_args(now=10.0, speech_onset_time=9.5)) is True
 
 
 def test_suppressed_without_recent_voice_or_trigger():

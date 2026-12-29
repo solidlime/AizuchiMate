@@ -183,7 +183,7 @@ def resolve_text_bc(maai_code: str | None, result: dict | None, min_conf: float 
     if complete is not None and float(complete) >= complete_max:
         return {"code": None, "source": "text_complete", **info}
     if prob < min_conf:
-        return {"code": maai_code, "source": "acoustic", **info}
+        return {"code": "C1", "source": "lowconf", **info}
     if cls == "none":
         return {"code": None, "source": "text_suppress", **info}
     clip = TEXT_BC_CLIP.get(cls) if cls else None

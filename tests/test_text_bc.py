@@ -58,16 +58,17 @@ def test_resolve_text_bc_branches():
     assert r["class"] == "empathy" and r["prob"] == pytest.approx(0.9)
 
     r = text_bc.resolve_text_bc("C7", _result("empathy", 0.3))
-    assert r["code"] == "C7" and r["source"] == "acoustic"
+    assert r["code"] == "C1" and r["source"] == "lowconf"
+    assert r["class"] == "empathy" and r["prob"] == pytest.approx(0.3)
 
     r = text_bc.resolve_text_bc("C7", _result("none", 0.3))
-    assert r["code"] == "C7" and r["source"] == "acoustic"
+    assert r["code"] == "C1" and r["source"] == "lowconf"
 
 
 def test_resolve_text_bc_default_min_conf_0_40(monkeypatch):
     monkeypatch.delenv("BC_TEXT_MIN_CONF", raising=False)
     r = text_bc.resolve_text_bc("C7", _result("empathy", 0.39, complete=0.5))
-    assert r["code"] == "C7" and r["source"] == "acoustic"
+    assert r["code"] == "C1" and r["source"] == "lowconf"
     r = text_bc.resolve_text_bc("C7", _result("empathy", 0.40, complete=0.5))
     assert r["code"] == "C10" and r["source"] == "text"
 
@@ -101,8 +102,8 @@ def test_resolve_text_bc_complete_max_env(monkeypatch):
 
 def test_resolve_text_bc_min_conf_env(monkeypatch):
     monkeypatch.setenv("BC_TEXT_MIN_CONF", "0.95")
-    r = text_bc.resolve_text_bc("C1", _result("empathy", 0.9))
-    assert r["code"] == "C1" and r["source"] == "acoustic"
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9))
+    assert r["code"] == "C1" and r["source"] == "lowconf"
     r = text_bc.resolve_text_bc("C1", _result("empathy", 0.96))
     assert r["code"] == "C10" and r["source"] == "text"
 
@@ -401,7 +402,7 @@ def test_resolve_text_bc_survives_bad_env(monkeypatch):
         r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9))
         assert r["code"] == "C10" and r["source"] == "text"
         r = text_bc.resolve_text_bc("C7", _result("empathy", 0.3))
-        assert r["code"] == "C7" and r["source"] == "acoustic"
+        assert r["code"] == "C1" and r["source"] == "lowconf"
         assert text_bc.resolve_text_bc("C7", None)["code"] == "C7"
 
 

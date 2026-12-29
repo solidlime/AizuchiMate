@@ -3,6 +3,7 @@ import threading
 import time
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 import server
@@ -68,7 +69,12 @@ def _tool_lines(preface=None, include_after=False):
         _chunk(
             {
                 "tool_calls": [
-                    {"index": 0, "function": {"arguments": "sk\":\"東京の天気\"}"}}
+                    {
+                        "index": 0,
+                        "function": {
+                            "arguments": "sk\":\"東京の天気\",\"timeout_sec\":120}"
+                        },
+                    }
                 ]
             }
         )
@@ -101,10 +107,22 @@ class FakeManager:
         self.submissions = []
         self.prewarmed = False
         self.closed = False
+        self.auto_start = True
 
-    def submit(self, task, *, on_event, on_done):
+    def submit(self, task, *, timeout_sec, on_event, on_done, on_started=None):
         tid = f"task-{len(self.submissions) + 1}"
-        self.submissions.append({"id": tid, "task": task, "on_event": on_event, "on_done": on_done})
+        self.submissions.append(
+            {
+                "id": tid,
+                "task": task,
+                "timeout_sec": timeout_sec,
+                "on_event": on_event,
+                "on_done": on_done,
+                "on_started": on_started,
+            }
+        )
+        if on_started is not None and self.auto_start:
+            on_started(tid)
         return tid
 
     def prewarm(self):
@@ -166,7 +184,9 @@ def test_stream_collects_delegation_and_suppresses_trailing_content(tmp_path, mo
     delegations = []
     out = list(server.generate_reply_stream([], "調べて", delegations=delegations))
     assert out == ["ちょっと調べてくるね。"]
-    assert delegations == [{"name": "delegate_task", "task": "東京の天気"}]
+    assert delegations == [
+        {"name": "delegate_task", "task": "東京の天気", "timeout_sec": 120.0}
+    ]
     assert calls[0]["tools"][0]["function"]["name"] == "delegate_task"
     assert calls[0]["tool_choice"] == "auto"
     assert len(calls) == 1
@@ -199,20 +219,34 @@ def test_ws_zero_content_tool_call_speaks_fallback_and_submits(tmp_path, monkeyp
         ws.send_json({"type": "start"})
         assert ws.receive_json() == {"type": "state", "value": "listening"}
         _send_utterance(ws)
-        seen = _recv_until(ws, lambda m: m.get("type") == "agent_task")
+        seen = _recv_until(
+            ws,
+            lambda m: m.get("type") == "agent_task" and m.get("status") == "started",
+        )
         says = [m for m in seen if m.get("type") == "say"]
         assert [s["text"] for s in says] == ["ちょっと調べてくるね。"]
         assistant = [m for m in seen if m.get("type") == "assistant_text"]
         assert assistant == [{"type": "assistant_text", "text": "ちょっと調べてくるね。"}]
-        started = seen[-1]
-        assert started == {
-            "type": "agent_task",
-            "id": "task-1",
-            "status": "started",
-            "goal": "東京の天気",
-        }
+        tasks = [m for m in seen if m.get("type") == "agent_task"]
+        assert tasks == [
+            {
+                "type": "agent_task",
+                "id": "task-1",
+                "status": "queued",
+                "goal": "東京の天気",
+                "timeout_sec": 120.0,
+            },
+            {
+                "type": "agent_task",
+                "id": "task-1",
+                "status": "started",
+                "goal": "東京の天気",
+                "timeout_sec": 120.0,
+            },
+        ]
         assert len(fake_mgr.submissions) == 1
         assert fake_mgr.submissions[0]["task"] == "東京の天気"
+        assert fake_mgr.submissions[0]["timeout_sec"] == 120.0
         sess = server._current
         deadline = time.time() + 2.0
         while time.time() < deadline:
@@ -265,6 +299,9 @@ def test_ws_auto_report_after_done(tmp_path, monkeypatch):
             "status": "done",
             "goal": "東京の天気",
             "result": "東京は晴れ",
+            "ok": True,
+            "error": "",
+            "timeout_sec": 120.0,
         }
         assert {"type": "assistant_text", "text": "調べた結果、東京は晴れだったよ。"} in seen
         says = [m for m in seen if m.get("type") == "say"]
@@ -307,7 +344,10 @@ def test_ws_report_waits_until_listening(tmp_path, monkeypatch):
         ws.send_json({"type": "start"})
         assert ws.receive_json() == {"type": "state", "value": "listening"}
         _send_utterance(ws)
-        _recv_until(ws, lambda m: m.get("type") == "agent_task")
+        _recv_until(
+            ws,
+            lambda m: m.get("type") == "agent_task" and m.get("status") == "started",
+        )
         sub = fake_mgr.submissions[0]
         sub["on_done"]({"ok": True, "result": "結果", "error": "", "task": sub["task"], "id": "task-1"})
         time.sleep(0.35)
@@ -342,6 +382,8 @@ def test_report_failure_prompt_asks_apology(tmp_path, monkeypatch):
         seen = _recv_until(ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "done")
         done = seen[-1]
         assert done["result"] == "失敗（timeout）"
+        assert done["ok"] is False
+        assert done["error"] == "timeout"
         _recv_until(ws, lambda m: m.get("type") == "say")
         assert any("失敗（timeout）" in c and "詫び" in c for c in calls)
 
@@ -415,7 +457,10 @@ def test_multiple_delegations_are_parsed_and_submitted(tmp_path, monkeypatch):
                         {
                             "index": 0,
                             "id": "call_a",
-                            "function": {"name": "delegate_task", "arguments": '{"task":"東京の天気"}'},
+                            "function": {
+                                "name": "delegate_task",
+                                "arguments": '{"task":"東京の天気","timeout_sec":300}',
+                            },
                         }
                     ]
                 }
@@ -426,7 +471,10 @@ def test_multiple_delegations_are_parsed_and_submitted(tmp_path, monkeypatch):
                         {
                             "index": 1,
                             "id": "call_b",
-                            "function": {"name": "delegate_task", "arguments": '{"task":"大阪の天気"}'},
+                            "function": {
+                                "name": "delegate_task",
+                                "arguments": '{"task":"大阪の天気","timeout_sec":60}',
+                            },
                         }
                     ]
                 }
@@ -841,3 +889,236 @@ def test_close_discards_report_backlog_and_old_callbacks_do_not_leak(tmp_path, m
         assert new_emitted == []
         assert old_sess.report_q.empty()
         assert new_sess.report_q.empty()
+
+
+def test_delegate_tool_schema_requires_timeout_sec():
+    fn = server.DELEGATE_TOOL["function"]
+    assert fn["parameters"]["required"] == ["task", "timeout_sec"]
+    assert fn["parameters"]["properties"]["timeout_sec"]["type"] == "integer"
+    assert "timeout_sec" in server.DELEGATE_PROMPT
+
+
+def _delegations_for_args(args_json, tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        return FakeStreamResp(
+            [
+                _chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_t",
+                                "function": {
+                                    "name": "delegate_task",
+                                    "arguments": args_json,
+                                },
+                            }
+                        ]
+                    }
+                ),
+                "data: [DONE]",
+            ]
+        )
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    delegations = []
+    list(server.generate_reply_stream([], "調べて", delegations=delegations))
+    return delegations
+
+
+@pytest.mark.parametrize(
+    "args_json",
+    [
+        '{"task":"x"}',
+        '{"task":"x","timeout_sec":0}',
+        '{"task":"x","timeout_sec":-5}',
+        '{"task":"x","timeout_sec":"60"}',
+        '{"task":"x","timeout_sec":true}',
+        '{"task":"x","timeout_sec":NaN}',
+    ],
+)
+def test_delegate_invalid_timeout_is_skipped(args_json, tmp_path, monkeypatch):
+    delegations = _delegations_for_args(args_json, tmp_path, monkeypatch)
+    assert delegations == []
+
+
+def test_delegate_timeout_clamped_to_env_bounds(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIZUCHI_AGENT_TIMEOUT_MIN_SEC", "10")
+    monkeypatch.setenv("AIZUCHI_AGENT_TIMEOUT_MAX_SEC", "1800")
+    low = _delegations_for_args('{"task":"x","timeout_sec":1}', tmp_path, monkeypatch)
+    high = _delegations_for_args('{"task":"x","timeout_sec":9999}', tmp_path, monkeypatch)
+    assert low == [{"name": "delegate_task", "task": "x", "timeout_sec": 10.0}]
+    assert high == [{"name": "delegate_task", "task": "x", "timeout_sec": 1800.0}]
+
+
+def test_delegate_timeout_default_bounds(tmp_path, monkeypatch):
+    monkeypatch.delenv("AIZUCHI_AGENT_TIMEOUT_MIN_SEC", raising=False)
+    monkeypatch.delenv("AIZUCHI_AGENT_TIMEOUT_MAX_SEC", raising=False)
+    low = _delegations_for_args('{"task":"x","timeout_sec":1}', tmp_path, monkeypatch)
+    high = _delegations_for_args('{"task":"x","timeout_sec":9999}', tmp_path, monkeypatch)
+    assert low[0]["timeout_sec"] == 10.0
+    assert high[0]["timeout_sec"] == 1800.0
+
+
+def test_ws_agent_task_queued_then_started_on_dispatch_and_jsonl(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    two = _tool_lines(preface="ちょっと調べてくるね。")
+    fake_mgr = FakeManager()
+    fake_mgr.auto_start = False
+    _setup_ws(monkeypatch, fake_mgr, lambda req: two)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "queued"
+        )
+        assert seen[-1] == {
+            "type": "agent_task",
+            "id": "task-1",
+            "status": "queued",
+            "goal": "東京の天気",
+            "timeout_sec": 120.0,
+        }
+        sub = fake_mgr.submissions[0]
+        assert sub["on_started"] is not None
+        sub["on_started"]("task-1")
+        seen = _recv_until(ws, lambda m: m.get("type") == "agent_task")
+        assert seen[-1] == {
+            "type": "agent_task",
+            "id": "task-1",
+            "status": "started",
+            "goal": "東京の天気",
+            "timeout_sec": 120.0,
+        }
+        sub["on_done"](
+            {"ok": False, "result": "", "error": "closed", "task": sub["task"], "id": "task-1"}
+        )
+        ws.send_json({"type": "playback_done"})
+        seen = _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "done"
+        )
+        assert seen[-1]["ok"] is False and seen[-1]["error"] == "closed"
+        sess = server._current
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            lines = sess._log_path.read_text(encoding="utf-8").splitlines() if sess._log_path.is_file() else []
+            if any('"status": "done"' in line for line in lines):
+                break
+            time.sleep(0.02)
+        events = [json.loads(line) for line in lines]
+        agent = [e for e in events if e.get("type") == "agent_task"]
+        assert [e["status"] for e in agent] == ["queued", "started", "done"]
+        assert agent[-1]["ok"] is False and agent[-1]["error"] == "closed"
+
+
+def test_done_event_ok_true_even_if_result_starts_with_failure_prefix(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, lambda req: _content_lines("了解。"))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        sess = server._current
+        sess.report_q.put(
+            {
+                "id": "task-x",
+                "goal": "調べ物",
+                "ok": True,
+                "result": "失敗（という表現の成功結果）",
+                "error": "",
+                "task": "調べ物",
+            }
+        )
+        seen = _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "done"
+        )
+        done = seen[-1]
+        assert done["ok"] is True
+        assert done["error"] == ""
+        assert done["result"] == "失敗（という表現の成功結果）"
+        _recv_until(ws, lambda m: m.get("type") == "say")
+
+
+@pytest.mark.parametrize(
+    "min_raw,max_raw",
+    [
+        ("nan", "1800"),
+        ("0", "1800"),
+        ("-5", "1800"),
+        ("abc", "1800"),
+        ("10", "-1"),
+        ("10", "inf"),
+        ("50", "20"),
+    ],
+)
+def test_delegate_timeout_invalid_bounds_fallback_defaults(
+    min_raw, max_raw, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AIZUCHI_AGENT_TIMEOUT_MIN_SEC", min_raw)
+    monkeypatch.setenv("AIZUCHI_AGENT_TIMEOUT_MAX_SEC", max_raw)
+    low = _delegations_for_args('{"task":"x","timeout_sec":1}', tmp_path, monkeypatch)
+    high = _delegations_for_args('{"task":"x","timeout_sec":9999}', tmp_path, monkeypatch)
+    assert low[0]["timeout_sec"] == 10.0
+    assert high[0]["timeout_sec"] == 1800.0
+
+
+def test_immediate_dispatch_orders_queued_started_log_done(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+
+    class SyncImmediateManager(FakeManager):
+        def submit(self, task, *, timeout_sec, on_event, on_done, on_started=None):
+            tid = f"task-{len(self.submissions) + 1}"
+            self.submissions.append({"id": tid, "task": task, "timeout_sec": timeout_sec})
+            if on_started is not None:
+                on_started(tid)
+            if on_event is not None:
+                on_event({"kind": "text", "delta": "途中"})
+            if on_done is not None:
+                on_done(
+                    {"ok": True, "result": "完了", "error": "", "task": task, "id": tid}
+                )
+            return tid
+
+    fake_mgr = SyncImmediateManager()
+    _setup_ws(
+        monkeypatch,
+        fake_mgr,
+        lambda req: _tool_lines(preface="ちょっと調べてくるね。"),
+    )
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(ws, lambda m: m.get("type") == "agent_log")
+        sess = server._current
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            with sess._state_lock:
+                if sess.state == "speaking":
+                    break
+            time.sleep(0.01)
+        ws.send_json({"type": "playback_done"})
+        seen += _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "done"
+        )
+        ordered = [
+            m for m in seen if m.get("type") in ("agent_task", "agent_log")
+        ]
+        assert [(m["type"], m.get("status")) for m in ordered] == [
+            ("agent_task", "queued"),
+            ("agent_task", "started"),
+            ("agent_log", None),
+            ("agent_task", "done"),
+        ]
+        assert all(m["id"] == "task-1" for m in ordered)
+        lines = sess._log_path.read_text(encoding="utf-8").splitlines()
+        events = [json.loads(line) for line in lines]
+        tasks = [e for e in events if e.get("type") == "agent_task"]
+        assert [e["status"] for e in tasks] == ["queued", "started", "done"]
+        assert [e["id"] for e in tasks] == ["task-1", "task-1", "task-1"]

@@ -67,6 +67,7 @@ def _setup(monkeypatch, tmp_path, engine=None):
     say_wav.write_bytes(b"RIFFxxxx")
     monkeypatch.setattr(server, "synthesize_speech", lambda text: say_wav)
     monkeypatch.setenv("VAD_SILENCE_SEC", "5")
+    monkeypatch.setenv("BC_MIN_SPEECH_SEC", "0")
     return engine
 
 
@@ -118,6 +119,35 @@ def test_bc_emits_while_listening_and_user_speaking(monkeypatch, tmp_path):
     assert len(bcs) == 1
     assert bcs[0]["code"] == "C1"
     assert bcs[0]["clip"] == "/clips/C1.wav"
+
+
+def test_bc_min_speech_sec_suppresses_early_emit(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("BC_MIN_SPEECH_SEC", "1.0")
+    engine.every = 1
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        time.sleep(0.2)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "bc"]
+
+
+def test_bc_min_speech_sec_allows_after_threshold(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("BC_MIN_SPEECH_SEC", "1.0")
+    engine.every = 1
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        time.sleep(1.1)
+        ws.send_bytes(_loud())
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    bcs = [m for m in msgs if m.get("type") == "bc"]
+    assert len(bcs) == 1 and bcs[0]["code"] == "C1"
 
 
 def test_bc_cooldown_suppresses_second_within_1_2s(monkeypatch, tmp_path):
@@ -794,18 +824,21 @@ def test_bc_cooldown_default_0_9(monkeypatch, tmp_path):
         def __init__(self, *args, **kwargs):
             captured["cooldown_sec"] = kwargs.get("cooldown_sec")
             captured["speech_window_sec"] = kwargs.get("speech_window_sec")
+            captured["min_speech_sec"] = kwargs.get("min_speech_sec")
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(server, "BcGate", SpyGate)
     monkeypatch.delenv("BC_COOLDOWN_SEC", raising=False)
     monkeypatch.delenv("BC_SPEECH_WINDOW_SEC", raising=False)
     _setup(monkeypatch, tmp_path)
+    monkeypatch.delenv("BC_MIN_SPEECH_SEC", raising=False)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
     assert captured["cooldown_sec"] == pytest.approx(0.9)
     assert captured["speech_window_sec"] == pytest.approx(0.8)
+    assert captured["min_speech_sec"] == pytest.approx(1.0)
 
 
 def test_bc_timing_threshold_default_0_35(monkeypatch):
@@ -821,23 +854,74 @@ def test_bc_timing_threshold_default_0_35(monkeypatch):
     assert captured["timing_threshold"] == pytest.approx(0.35)
 
 
-def test_bc_same_code_cooldown_default_2_5(monkeypatch, tmp_path):
+def test_bc_same_code_cooldown_default_6_0(monkeypatch, tmp_path):
     captured = {}
-    orig = server._env_float
+    orig = server.env_float_guarded
 
     def spy(name, default, *args, **kwargs):
         if name == "BC_SAME_CODE_COOLDOWN_SEC":
             captured["default"] = default
         return orig(name, default, *args, **kwargs)
 
-    monkeypatch.setattr(server, "_env_float", spy)
+    monkeypatch.setattr(server, "env_float_guarded", spy)
     monkeypatch.delenv("BC_SAME_CODE_COOLDOWN_SEC", raising=False)
     _setup(monkeypatch, tmp_path)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
-    assert captured["default"] == pytest.approx(2.5)
+    assert captured["default"] == pytest.approx(6.0)
+
+
+def test_bc_env_nan_values_fall_back_to_defaults(monkeypatch, tmp_path):
+    captured = {}
+    orig = server.BcGate
+
+    class SpyGate(orig):
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(server, "BcGate", SpyGate)
+    monkeypatch.setenv("BC_COOLDOWN_SEC", "nan")
+    monkeypatch.setenv("BC_SPEECH_WINDOW_SEC", "nan")
+    monkeypatch.setenv("BC_MIN_SPEECH_SEC", "nan")
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("BC_MIN_SPEECH_SEC", "nan")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _drain_until_idle(ws)
+    assert captured["cooldown_sec"] == pytest.approx(0.9)
+    assert captured["speech_window_sec"] == pytest.approx(0.8)
+    assert captured["min_speech_sec"] == pytest.approx(1.0)
+
+
+def test_bc_pending_ts_cleared_on_state_reset(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("BC_MIN_SPEECH_SEC", "0")
+    engine.every = None
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        time.sleep(0.15)
+        ws.send_json({"type": "stop"})
+        while True:
+            msg = ws.receive_json()
+            if msg.get("type") == "state" and msg.get("value") == "idle":
+                break
+        _start(ws)
+        engine.every = 1
+        ws.send_bytes(_loud())
+        msg = ws.receive_json()
+        assert msg.get("type") == "bc"
+        assert msg.get("code") == "C1"
+
+
+def test_server_has_no_subagent_prewarm_at_startup():
+    assert not hasattr(server, "_preload_subagent")
 
 
 def test_bc_texts_sync_with_make_bc_clips():
@@ -1069,7 +1153,7 @@ def test_text_bc_none_suppresses_without_consuming_cooldown(monkeypatch, tmp_pat
     assert len(model.calls) == 2
 
 
-def test_text_bc_low_confidence_falls_back_to_acoustic(monkeypatch, tmp_path):
+def test_text_bc_low_confidence_returns_c1(monkeypatch, tmp_path):
     engine = _setup(monkeypatch, tmp_path)
     engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
     monkeypatch.setenv("BC_TEXT", "1")
@@ -1082,11 +1166,40 @@ def test_text_bc_low_confidence_falls_back_to_acoustic(monkeypatch, tmp_path):
         ws.send_bytes(_loud())
         bc = ws.receive_json()
         assert bc["type"] == "bc"
-        assert bc["code"] == "C7"
-        assert bc["bc_source"] == "acoustic"
+        assert bc["code"] == "C1"
+        assert bc["text"] == server.BC_TEXTS["C1"]
+        assert bc["bc_source"] == "lowconf"
+        assert bc["name"] == BC_INFO["short_name_ja"]
+        assert bc["role"] == BC_INFO["pragmatic_role_ja"]
+        assert bc["p_bc"] == pytest.approx(BC_INFO["p_bc"])
+        assert bc["acoustic_code"] == "C7"
+        assert bc["acoustic_name"] == BC_INFO["short_name_ja"]
+        assert bc["acoustic_role"] == BC_INFO["pragmatic_role_ja"]
+        assert bc["acoustic_p_bc"] == pytest.approx(BC_INFO["p_bc"])
         assert bc["text_class"] == "empathy"
         assert bc["text_prob"] == pytest.approx(0.3)
         _drain_until_idle(ws)
+
+
+def test_text_bc_short_partial_skips_model(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel({"class": "think", "prob": 0.9, "complete": 0.8, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("うーん。")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc"
+        assert bc["code"] == "C7"
+        assert bc["bc_source"] == "acoustic"
+        assert bc["acoustic_code"] == "C7"
+        assert "text_class" not in bc
+        _drain_until_idle(ws)
+    assert model.calls == []
 
 
 def test_text_bc_missing_partial_text_falls_back_to_acoustic(monkeypatch, tmp_path):
@@ -1103,6 +1216,8 @@ def test_text_bc_missing_partial_text_falls_back_to_acoustic(monkeypatch, tmp_pa
         assert bc["type"] == "bc"
         assert bc["code"] == "C7"
         assert bc["bc_source"] == "acoustic"
+        assert bc["acoustic_code"] == "C7"
+        assert bc["acoustic_name"] == BC_INFO["short_name_ja"]
         assert "text_class" not in bc
         _drain_until_idle(ws)
     assert model.calls == []
@@ -1124,6 +1239,8 @@ def test_text_bc_stale_partial_text_falls_back_to_acoustic(monkeypatch, tmp_path
         assert bc["type"] == "bc"
         assert bc["code"] == "C7"
         assert bc["bc_source"] == "acoustic"
+        assert bc["acoustic_code"] == "C7"
+        assert bc["acoustic_name"] == BC_INFO["short_name_ja"]
         assert "text_class" not in bc
         _drain_until_idle(ws)
     assert model.calls == []
@@ -1207,7 +1324,7 @@ def test_text_bc_model_missing_falls_back_to_acoustic(monkeypatch, tmp_path):
         assert bc["type"] == "bc"
         assert bc["code"] == "C7"
         assert bc["bc_source"] == "acoustic"
-        assert "acoustic_code" not in bc
+        assert bc["acoustic_code"] == "C7"
         _drain_until_idle(ws)
 
 

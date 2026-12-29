@@ -35,9 +35,15 @@ def _extract_signals(result: dict[str, Any]) -> dict[str, Any]:
 class BcGate:
     """Server-side backchannel gate: listening + user speaking + cooldown."""
 
-    def __init__(self, cooldown_sec: float = 0.9, speech_window_sec: float = 0.8):
+    def __init__(
+        self,
+        cooldown_sec: float = 0.9,
+        speech_window_sec: float = 0.8,
+        min_speech_sec: float = 1.0,
+    ):
         self.cooldown_sec = float(cooldown_sec)
         self.speech_window_sec = float(speech_window_sec)
+        self.min_speech_sec = float(min_speech_sec)
 
     def should_emit(
         self,
@@ -47,8 +53,11 @@ class BcGate:
         last_bc_time: float | None,
         last_voice_time: float | None,
         should_backchannel: bool,
+        speech_onset_time: float | None = None,
     ) -> bool:
         if not should_backchannel or state != "listening":
+            return False
+        if speech_onset_time is None or (now - speech_onset_time) + 1e-9 < self.min_speech_sec:
             return False
         if last_voice_time is None or (now - last_voice_time) > self.speech_window_sec:
             return False
