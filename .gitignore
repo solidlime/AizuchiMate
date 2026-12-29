@@ -15,3 +15,4 @@ vendor/maai_models/
 vendor/*.log
 data/
 vendor/modernbert_aizuchi/
+vendor/avatar/

@@ -200,6 +200,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `AIZUCHI_STT_PRELOAD` | `1` | `0` でサーバ startup 時の STT ワーカー preload を無効化 |
 | `AIZUCHI_MAAI_PRELOAD` | `1` | `0` でサーバ startup 時の共有 MaAI BC エンジン preload を無効化 |
 | `AIZUCHI_TTS_PRELOAD` | `1` | `0` でサーバ startup 時の TTS ワーカー preload を無効化 |
+| `AVATAR_DIR` | `vendor/avatar` | アバター配信ルート (`/api/chat/{persona}/avatar/manifest`, `/api/chat/{persona}/avatar/files/{path}`) が読むルートディレクトリ |
 
 サーバ startup 時は STT に加え、共有 MaAI BC エンジンと TTS ワーカーがバックグラウンドで先読みされる (uvicorn は即座に listen し、初回セッションのロード待ちを避ける)。BC エンジンはプロセス全体で 1 個をセッション間で `reset()` して使い回す。
 

@@ -5,6 +5,7 @@ import json
 from collections import deque
 import logging
 import math
+import mimetypes
 import os
 import queue
 import re
@@ -71,6 +72,7 @@ BC_TEXTS = {
     "C15": "あ、そうだった。", "C16": "えっと。",
 }
 AUDIO_RE = re.compile(r"^[A-Za-z0-9_.-]+\.wav$")
+AVATAR_PERSONA_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 SYSTEM_PROMPT = (
     "音声会話。返答は1〜2文の口語。箇条書き・Markdown・絵文字・括弧の補足は禁止。"
     "聞き取れない/曖昧なら聞き返す。"
@@ -107,6 +109,44 @@ async def get_audio(name: str):
     if not path.is_file():
         raise HTTPException(status_code=404)
     return FileResponse(path, media_type="audio/wav")
+
+
+def _avatar_persona_dir(persona: str) -> Path:
+    if not AVATAR_PERSONA_RE.match(persona):
+        raise HTTPException(status_code=404)
+    root = Path(os.environ.get("AVATAR_DIR") or (ROOT / "vendor" / "avatar"))
+    base = (root / persona).resolve()
+    if not base.is_relative_to(root.resolve()):
+        raise HTTPException(status_code=400)
+    return base
+
+
+@app.get("/api/chat/{persona}/avatar/manifest")
+async def get_avatar_manifest(persona: str):
+    path = _avatar_persona_dir(persona) / "manifest.json"
+    if not path.is_file():
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="application/json")
+
+
+@app.get("/api/chat/{persona}/avatar/files/{path:path}")
+async def get_avatar_file(persona: str, path: str):
+    base = _avatar_persona_dir(persona)
+    if (
+        not path
+        or "\\" in path
+        or "\x00" in path
+        or path.startswith("/")
+        or ".." in Path(path).parts
+    ):
+        raise HTTPException(status_code=400)
+    target = (base / path).resolve()
+    if not target.is_relative_to(base):
+        raise HTTPException(status_code=400)
+    if not target.is_file():
+        raise HTTPException(status_code=404)
+    media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    return FileResponse(target, media_type=media_type)
 
 
 from aizuchi.stt import (
