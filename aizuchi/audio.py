@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from typing import Callable
 import numpy as np
 
 SAMPLE_RATE = 16000
@@ -52,11 +53,15 @@ class TurnDetector:
         threshold: float = DEFAULT_VAD_THRESHOLD,
         silence_sec: float = 0.8,
         preroll_frames: int = 3,
+        hold_check: Callable[[], bool] | None = None,
+        hold_max_sec: float = 0.0,
     ):
         self.sample_rate = int(sample_rate)
         self.threshold = float(threshold)
         self.silence_samples_target = int(round(float(silence_sec) * self.sample_rate))
         self.preroll_frames = int(preroll_frames)
+        self.hold_check = hold_check
+        self.hold_max_samples = max(0, int(round(float(hold_max_sec) * self.sample_rate)))
         self.reset()
 
     def reset(self) -> None:
@@ -66,6 +71,8 @@ class TurnDetector:
         self._silence_samples = 0
         self.speech_samples = 0
         self._ready: np.ndarray | None = None
+        self._hold_checked = False
+        self._hold_active = False
 
     def push(self, frame) -> bool:
         a = np.asarray(frame, dtype=np.float32).reshape(-1)
@@ -79,23 +86,50 @@ class TurnDetector:
             self._chunks.append(a)
             self.speech_samples += a.size
             self._silence_samples = 0
+            self._hold_checked = False
+            self._hold_active = False
             return False
         if self._in_speech:
             self._chunks.append(a)
             self._silence_samples += a.size
-            if self._silence_samples >= self.silence_samples_target:
-                self._ready = (
-                    np.concatenate(self._chunks) if self._chunks else np.zeros(0, dtype=np.float32)
-                )
-                self._chunks = []
-                self._in_speech = False
-                self._silence_samples = 0
-                self.speech_samples = 0
-                self._pre.clear()
-                return True
+            if not self._hold_checked and self._silence_samples >= self.silence_samples_target:
+                self._hold_checked = True
+                self._hold_active = False
+                if self.hold_max_samples > 0 and self.hold_check is not None:
+                    try:
+                        self._hold_active = bool(self.hold_check())
+                    except Exception:
+                        self._hold_active = False
+                if not self._hold_active:
+                    return self._finalize()
+                return False
+            if (
+                self._hold_active
+                and self._silence_samples
+                >= self.silence_samples_target + self.hold_max_samples
+            ):
+                return self._finalize()
             return False
         self._pre.append(a)
         return False
+
+    def _finalize(self) -> bool:
+        if self._in_speech:
+            self._ready = (
+                np.concatenate(self._chunks) if self._chunks else np.zeros(0, dtype=np.float32)
+            )
+            self._chunks = []
+            self._in_speech = False
+            self._silence_samples = 0
+            self.speech_samples = 0
+            self._pre.clear()
+            self._hold_checked = False
+            self._hold_active = False
+        return True
+
+    @property
+    def holding(self) -> bool:
+        return self._hold_active
 
     def take_utterance(self) -> np.ndarray | None:
         utt = self._ready

@@ -2305,3 +2305,294 @@ def test_bargein_emits_empty_partial_text(monkeypatch, tmp_path):
             msgs.append(ws.receive_json())
         assert {"type": "state", "value": "listening"} in msgs
         _drain_until_idle(ws)
+
+
+def test_endpoint_hold_suffix_delays_turn_until_hold_max(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("ちょっと待ってね、なんだけど")
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(0.2)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "thinking"]
+    assert not [m for m in msgs if m.get("type") == "user_text"]
+    holds = [m for m in msgs if m.get("type") == "endpoint_hold"]
+    assert holds and holds[0]["reason"] == "suffix"
+    logs = list((tmp_path / "sessions").glob("*.jsonl"))
+    assert logs
+    recs = [json.loads(line) for line in logs[0].read_text(encoding="utf-8").splitlines()]
+    hold_recs = [r for r in recs if r.get("type") == "endpoint_hold"]
+    assert hold_recs and hold_recs[0]["reason"] == "suffix"
+    assert "text" not in hold_recs[0]
+    assert "complete" in hold_recs[0]
+
+
+def test_endpoint_hold_suffix_finalizes_after_hold_max(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("ちょっと待ってね、なんだけど")
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(7):
+            ws.send_bytes(_zero())
+        seen = []
+        while True:
+            m = ws.receive_json()
+            seen.append(m)
+            if m.get("type") == "user_text":
+                break
+        assert any(m.get("type") == "endpoint_hold" for m in seen)
+        assert any(m == {"type": "state", "value": "thinking"} for m in seen)
+        _drain_until_idle(ws)
+
+
+def test_endpoint_hold_complete_sentence_finalizes_without_hold(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        sess = server._current
+        assert sess is not None
+        sess._text_bc_model = FakeTextBcModel(
+            {"class": "none", "prob": 0.9, "complete": 0.95, "scores": {}}
+        )
+        _set_session_partial("今日は雨です。")
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        seen = []
+        while True:
+            m = ws.receive_json()
+            seen.append(m)
+            if m.get("type") == "user_text":
+                break
+        assert not [m for m in seen if m.get("type") == "endpoint_hold"]
+        _drain_until_idle(ws)
+
+
+def test_endpoint_hold_low_complete_prob_holds(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        sess = server._current
+        assert sess is not None
+        sess._text_bc_model = FakeTextBcModel(
+            {"class": "none", "prob": 0.9, "complete": 0.2, "scores": {}}
+        )
+        _set_session_partial("今日は雨です。")
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(0.2)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "thinking"]
+    holds = [m for m in msgs if m.get("type") == "endpoint_hold"]
+    assert holds and holds[0]["reason"] == "complete"
+    assert holds[0]["complete"] == pytest.approx(0.2)
+
+
+def test_endpoint_hold_resume_speech_keeps_single_turn(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    lengths = []
+
+    def fake_transcribe(audio):
+        lengths.append(len(audio))
+        return "こんにちは"
+
+    monkeypatch.setattr(server, "transcribe", fake_transcribe)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("なんだけど")
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        for _ in range(2):
+            ws.send_bytes(_loud())
+        for _ in range(7):
+            ws.send_bytes(_zero())
+        seen = []
+        while True:
+            m = ws.receive_json()
+            seen.append(m)
+            if m.get("type") == "user_text":
+                break
+        _drain_until_idle(ws)
+        seen += [m for m in []]
+    assert len(lengths) == 1
+    assert lengths[0] == (3 + 3 + 2 + 7) * 640
+    assert len([m for m in seen if m.get("type") == "user_text"]) == 1
+
+
+def test_endpoint_hold_disabled_by_env(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    monkeypatch.setenv("ENDPOINT_HOLD_ENABLED", "0")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("ちょっと待ってね、なんだけど")
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        seen = []
+        while True:
+            m = ws.receive_json()
+            seen.append(m)
+            if m.get("type") == "user_text":
+                break
+        assert not [m for m in seen if m.get("type") == "endpoint_hold"]
+        _drain_until_idle(ws)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ちょっと待ってね、なんだけど",
+        "行くけど",
+        "そうだけど",
+        "そうですが",
+        "寒いので",
+        "行くから",
+        "安くて",
+        "雨だし",
+        "行ったら",
+        "行くなら",
+        "行ければ",
+        "そうって",
+        "リンゴとか",
+        "行くけれども",
+        "行くけれど",
+    ],
+)
+def test_endpoint_hold_suffix_regex_matches_connectives(text):
+    stripped = server._ENDPOINT_HOLD_TRAIL_RE.sub("", text)
+    assert server._ENDPOINT_HOLD_SUFFIX_RE.search(stripped)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "今日は雨です。",
+        "そうだから",
+        "だから",
+        "行きます",
+        "了解",
+        "ありがとう",
+        "なるほど",
+        "待って",
+        "見て",
+        "どうして",
+        "なんで",
+        "いいや",
+        "よし",
+        "推し",
+        "駅で",
+        "赤や",
+        "読むし",
+    ],
+)
+def test_endpoint_hold_suffix_regex_rejects_complete(text):
+    stripped = server._ENDPOINT_HOLD_TRAIL_RE.sub("", text)
+    assert not server._ENDPOINT_HOLD_SUFFIX_RE.search(stripped)
+
+
+def test_endpoint_hold_allows_bc_during_hold(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "1.0")
+    monkeypatch.setenv("BC_SPEECH_WINDOW_SEC", "0.1")
+    monkeypatch.setenv("BC_COOLDOWN_SEC", "0")
+    monkeypatch.setenv("BC_SAME_CODE_COOLDOWN_SEC", "0")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    engine.infos_by_feed = {16: [dict(BC_INFO)]}
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("なんだけど")
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(13):
+            ws.send_bytes(_zero())
+        time.sleep(0.25)
+        msgs = _drain_until_idle(ws)
+    bcs = [m for m in msgs if m.get("type") == "bc"]
+    assert len(bcs) == 1 and bcs[0]["code"] == "C1"
+
+
+def test_endpoint_hold_state_reset_on_stop_and_close(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "1.0")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("なんだけど")
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(0.15)
+        sess = server._current
+        assert sess is not None
+        assert sess._turn_detector is not None and sess._turn_detector.holding
+        _drain_until_idle(ws)
+        time.sleep(0.05)
+        assert not sess._turn_detector.holding
+    time.sleep(0.05)
+    assert sess._turn_detector is None
+
+
+def test_endpoint_hold_records_hold_ms_in_timings(monkeypatch, tmp_path):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("なんだけど")
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(0.06)
+        for _ in range(4):
+            ws.send_bytes(_zero())
+        seen = []
+        while True:
+            m = ws.receive_json()
+            seen.append(m)
+            if m.get("type") == "say":
+                break
+        assert m["timings"]["hold_ms"] >= 30
+        assert m["timings"]["vad_silence_ms"] >= m["timings"]["hold_ms"]
+        _drain_until_idle(ws)

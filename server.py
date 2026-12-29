@@ -55,6 +55,12 @@ AUTH_PATH = Path(
     or (Path.home() / ".pi" / "agent" / "auth.json")
 )
 CLIP_RE = re.compile(r"^C([1-9]|1[0-6])\.wav$")
+_ENDPOINT_HOLD_TRAIL_RE = re.compile(r"[\s、。，,.．！!？?…‥・「」『』（）()]+$")
+_ENDPOINT_HOLD_SUFFIX_RE = re.compile(
+    r"(?:なんだけど|んだけど|だけど|けれども|けれど|けど|ですが|ますが|"
+    r"のに|ので|(?<!だ)から|くて|だし|たら|なら|れば|とか|"
+    r"[うるただくすつむぶぐぬ]って)$"
+)
 VALID_BC_CODES = {f'C{i}' for i in range(1, 17)}
 # Spoken text of clips/C1..C16.wav (keep in sync with scripts/make_bc_clips.py).
 BC_TEXTS = {
@@ -843,6 +849,7 @@ class Session:
         self._partial_emit_text: str = ""
         self._partial_emit_ts: float = 0.0
         self._text_bc_model = None
+        self._turn_detector = None
         self._text_bc_tried = False
         self._text_bc_preload_started = False
         self.sender_task: asyncio.Task | None = None
@@ -948,6 +955,46 @@ class Session:
                     return str(msg["content"])
         return None
 
+    def _endpoint_hold_check(self) -> bool:
+        with self._state_lock:
+            if self.state != "listening":
+                return False
+        partial = self._fresh_partial_text(time.monotonic())
+        usable = usable_partial_text(partial, 2)
+        if not usable:
+            return False
+        reason = None
+        complete = None
+        stripped = _ENDPOINT_HOLD_TRAIL_RE.sub("", usable)
+        if stripped and _ENDPOINT_HOLD_SUFFIX_RE.search(stripped):
+            reason = "suffix"
+        else:
+            model = self._text_bc_model
+            if model is not None:
+                try:
+                    result = model.classify(usable, prev=self._last_assistant_text())
+                except Exception as exc:
+                    LOG.warning("endpoint hold classify failed: %s", type(exc).__name__)
+                    result = None
+                if result is not None and result.get("complete") is not None:
+                    complete_max = env_float_guarded(
+                        "ENDPOINT_HOLD_COMPLETE_MAX", 0.5, min_value=0.0, max_value=1.0
+                    )
+                    value = float(result["complete"])
+                    complete = value
+                    if value < complete_max:
+                        reason = "complete"
+        if reason is None:
+            return False
+        self.emit(
+            {
+                "type": "endpoint_hold",
+                "reason": reason,
+                "complete": complete,
+            }
+        )
+        return True
+
     def _get_text_bc_model(self):
         if self._text_bc_model is not None:
             return self._text_bc_model
@@ -1021,10 +1068,16 @@ class Session:
 
     def _analysis_loop(self) -> None:
         threshold = env_float_guarded("VAD_THRESHOLD", DEFAULT_VAD_THRESHOLD, min_value=0.0)
+        hold_max_sec = env_float_guarded("ENDPOINT_HOLD_MAX_SEC", 2.5, min_value=0.0)
+        if os.environ.get("ENDPOINT_HOLD_ENABLED", "1") == "0":
+            hold_max_sec = 0.0
         detector = TurnDetector(
             threshold=threshold,
             silence_sec=env_float_guarded("VAD_SILENCE_SEC", 0.8, min_value=0.0),
+            hold_max_sec=hold_max_sec,
+            hold_check=self._endpoint_hold_check if hold_max_sec > 0 else None,
         )
+        self._turn_detector = detector
         gate = BcGate(
             cooldown_sec=env_float_guarded("BC_COOLDOWN_SEC", 0.9, min_value=0.0),
             speech_window_sec=env_float_guarded("BC_SPEECH_WINDOW_SEC", 0.8, min_value=0.0),
@@ -1046,6 +1099,7 @@ class Session:
         last_code: str | None = None
         last_code_anchor: float | None = None
         last_voice: float | None = None
+        hold_started_ts: float | None = None
         speech_onset: float | None = None
         last_state: str | None = None
         last_gen: int | None = None
@@ -1085,10 +1139,15 @@ class Session:
                             gen = self._gen
                         blocked = frame_ts < deadtime_until or aec.suppress_detection
                         listening = not blocked and state == "listening" and active
+                        if state != "listening" and (detector.holding or hold_started_ts is not None):
+                            detector.reset()
+                            hold_started_ts = None
                         if state != last_state or gen != last_gen:
                             last_state = state
                             last_gen = gen
                             speech_onset = None
+                            hold_started_ts = None
+                            detector.reset()
                             pending_ts.clear()
                         interruptible = not blocked and state == "speaking" and active
                         audio = clean if listening else np.zeros(len(clean), dtype=np.float32)
@@ -1135,6 +1194,7 @@ class Session:
                                         aec.stop_reference()
                                         deadtime_until = frame_ts + deadtime_sec
                                         blocked = True
+                                        hold_started_ts = None
                                         if self._vad_reset.is_set():
                                             detector.reset()
                                             self._vad_reset.clear()
@@ -1151,7 +1211,14 @@ class Session:
                                 last_voice = frame_ts
                                 if speech_onset is None:
                                     speech_onset = frame_ts
-                            if detector.push(frame):
+                            ready = detector.push(frame)
+                            if ready:
+                                hold_ms = (
+                                    round((frame_ts - hold_started_ts) * 1000.0, 1)
+                                    if hold_started_ts is not None
+                                    else 0.0
+                                )
+                                hold_started_ts = None
                                 speech_onset = None
                                 pending_ts.clear()
                                 utt = detector.take_utterance()
@@ -1169,10 +1236,16 @@ class Session:
                                                     {
                                                         "t_speech_end": last_voice if last_voice is not None else frame_ts,
                                                         "t_trigger": time.monotonic(),
+                                                        "hold_ms": hold_ms,
                                                     },
                                                     gen,
                                                 )
                                             )
+                            elif detector.holding:
+                                if hold_started_ts is None:
+                                    hold_started_ts = frame_ts
+                            else:
+                                hold_started_ts = None
                 infos = []
                 signals: list[dict] = []
                 if engine is not None:
@@ -1211,6 +1284,12 @@ class Session:
                 if item is None and not infos:
                     with self._state_lock:
                         hot = self.active and self.state == "listening"
+                        idle_state = self.state
+                    if idle_state != "listening" and (
+                        detector.holding or hold_started_ts is not None
+                    ):
+                        detector.reset()
+                        hold_started_ts = None
                     time.sleep(0.005 if hot else 0.01)
                     continue
                 if infos:
@@ -1236,7 +1315,9 @@ class Session:
                                 state=self.get_state(),
                                 now=anchor,
                                 last_bc_time=last_bc,
-                                last_voice_time=last_voice,
+                                last_voice_time=(
+                                    frame_ts if detector.holding else last_voice
+                                ),
                                 should_backchannel=should,
                                 speech_onset_time=speech_onset,
                             ):
@@ -1332,6 +1413,8 @@ class Session:
             except Exception as exc:
                 LOG.warning("analysis loop error: %s", type(exc).__name__)
                 time.sleep(0.01)
+        detector.reset()
+        self._turn_detector = None
         aec.stop_reference()
 
     def _discard_reports(self) -> None:
@@ -1576,6 +1659,9 @@ class Session:
                                     "total_ms": round((t_tts - t_stt0) * 1000.0, 1),
                                     "first_audio_ms": round((t_tts - speech_end) * 1000.0, 1),
                                 }
+                                hold_ms_value = round(float(turn_ctx.get("hold_ms", 0.0)), 1)
+                                if hold_ms_value > 0:
+                                    timings["hold_ms"] = hold_ms_value
                                 LOG.info("turn timings %s", timings)
                             else:
                                 timings = {
