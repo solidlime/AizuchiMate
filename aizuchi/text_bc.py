@@ -36,6 +36,10 @@ TEXT_BC_CLIP = {
 }
 
 
+MID_REPLY_CLASSES = {"work", "check", "agree", "correct", "ack", "think"}
+MID_ALLOWED_CLASSES = {"flow", "understand", "empathy", "hold", "cheer", "surprise"}
+ACOUSTIC_ALLOWED_CODES = {"C1", "C2", "C3", "C5", "C6", "C8"}
+
 _warned_keys: set[str] = set()
 
 
@@ -157,11 +161,19 @@ def get_text_bc_model() -> TextBcModel | None:
     return _model
 
 
+def usable_partial_text(text: str | None, min_chars: int | None = None) -> str | None:
+    if not text:
+        return None
+    if min_chars is None:
+        min_chars = int(env_float_guarded("BC_TEXT_MIN_CHARS", 4, min_value=0))
+    return text if len(normalize_text(text)) >= min_chars else None
+
+
 def resolve_text_bc(maai_code: str | None, result: dict | None, min_conf: float | None = None) -> dict:
     if result is None:
         return {
-            "code": maai_code,
-            "source": "acoustic",
+            "code": maai_code if maai_code in ACOUSTIC_ALLOWED_CODES else None,
+            "source": "acoustic" if maai_code in ACOUSTIC_ALLOWED_CODES else "acoustic_suppress",
             "class": None,
             "prob": None,
             "complete": None,
@@ -176,6 +188,7 @@ def resolve_text_bc(maai_code: str | None, result: dict | None, min_conf: float 
         if not math.isfinite(min_conf) or not (0.0 <= min_conf <= 1.0):
             min_conf = 0.40
     complete_max = env_float_guarded("BC_TEXT_COMPLETE_MAX", 0.9, min_value=0.0, max_value=1.0)
+    mid_complete = env_float_guarded("BC_TEXT_MID_COMPLETE", 0.85, min_value=0.0, max_value=1.0)
     cls = str(result.get("class") or "")
     prob = float(result.get("prob", 0.0))
     complete = result.get("complete")
@@ -186,9 +199,13 @@ def resolve_text_bc(maai_code: str | None, result: dict | None, min_conf: float 
         return {"code": "C1", "source": "lowconf", **info}
     if cls == "none":
         return {"code": None, "source": "text_suppress", **info}
+    if cls in MID_REPLY_CLASSES and (complete is None or float(complete) < mid_complete):
+        return {"code": None, "source": "text_mid_suppress", **info}
     clip = TEXT_BC_CLIP.get(cls) if cls else None
     if not clip:
-        return {"code": maai_code, "source": "acoustic", **info}
+        if maai_code in ACOUSTIC_ALLOWED_CODES:
+            return {"code": maai_code, "source": "acoustic", **info}
+        return {"code": None, "source": "acoustic_suppress", **info}
     return {"code": clip, "source": "text", **info}
 
 

@@ -498,7 +498,7 @@ def test_pool_ids_unique_and_done_id_overridden():
     assert len(made) == 2 and made[1].submitted[0]["task"] == "y"
 
 
-@pytest.mark.parametrize("raw,expected", [("0", 1), ("99", 4), ("3", 3)])
+@pytest.mark.parametrize("raw,expected", [("0", 1), ("99", 5), ("3", 3), ("5", 5)])
 def test_pool_env_concurrency(monkeypatch, raw, expected):
     monkeypatch.setenv("AIZUCHI_AGENT_CONCURRENCY", raw)
     pool = subagent_mod.PiSubagentPool(factory=FakeWorker)
@@ -508,7 +508,7 @@ def test_pool_env_concurrency(monkeypatch, raw, expected):
 def test_pool_env_concurrency_default(monkeypatch):
     monkeypatch.delenv("AIZUCHI_AGENT_CONCURRENCY", raising=False)
     pool = subagent_mod.PiSubagentPool(factory=FakeWorker)
-    assert pool.max_workers == 2
+    assert pool.max_workers == 5
 
 
 def test_pool_close_pending_and_after_close():

@@ -711,10 +711,10 @@ class PiSubagentPool:
         if max_workers is None:
             raw = os.environ.get("AIZUCHI_AGENT_CONCURRENCY")
             try:
-                max_workers = int(raw) if raw else 2
+                max_workers = int(raw) if raw else 5
             except ValueError:
-                max_workers = 2
-        self.max_workers = max(1, min(4, int(max_workers)))
+                max_workers = 5
+        self.max_workers = max(1, min(5, int(max_workers)))
         self._factory = factory or PiSubagent
         self._lock = threading.Lock()
         self._active: list[dict] = []

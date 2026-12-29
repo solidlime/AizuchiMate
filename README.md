@@ -8,7 +8,7 @@
 - `aizuchi/audio.py` — PCM16⇔float32、RMS、発話ターン検出 (VAD境界)
 - `aizuchi/aec.py` — 再生信号参照のエコーキャンセル (バルク遅延推定 + サブブロック NLMS、numpy のみ)
 - `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話開始から `BC_MIN_SPEECH_SEC=1.0` 秒経過 + 発話中 + クールダウン; サーバ既定は `BC_COOLDOWN_SEC=0.9` / `BC_SPEECH_WINDOW_SEC=0.8`)
-- `aizuchi/text_bc.py` — 文脈 BC 判定 (modernbert-ja-70m-aizuchi ONNX)。発話中 0.5s ごとの部分 STT + 直前のアシスタント発話から相槌クラスを判定しクラス専用クリップ C9..C16 等 (mapping は `TEXT_BC_CLIP`: understand=C9, empathy=C10, work=C11, agree=C12, cheer=C13, surprise=C14, correct=C15, check=C16, flow/hold=C1, ack=C4, think=C7) を差し替え (`none` 高確信・`complete >= BC_TEXT_COMPLETE_MAX` は抑制、低確信・部分テキスト無し・モデル不在/例外は MaAI 音響クラスにフォールバック)
+- `aizuchi/text_bc.py` — 文脈 BC 判定 (modernbert-ja-70m-aizuchi ONNX)。発話中 0.5s ごとの部分 STT + 直前のアシスタント発話から相槌クラスを判定しクラス専用クリップ C9..C16 等 (mapping は `TEXT_BC_CLIP`: understand=C9, empathy=C10, work=C11, agree=C12, cheer=C13, surprise=C14, correct=C15, check=C16, flow/hold=C1, ack=C4, think=C7) を差し替え (`none` 高確信・`complete >= BC_TEXT_COMPLETE_MAX` は抑制、低確信は中立 C1「うん。」、発話途中の work/check/agree/correct/ack/think は `complete < BC_TEXT_MID_COMPLETE` なら抑制、部分テキスト無し・モデル不在/例外は許可コード (C1/C2/C3/C5/C6/C8) の MaAI 音響クラスにフォールバック)
 - `aizuchi/nous.py` — Nous サーバからヘルタ人格 prompt (TTL 600s キャッシュ) と search injection (recall) を取得。失敗時はローカル fallback / 空文字で会話を止めない
 - `aizuchi/stt.py` — STT バックエンド選択 (speechcpp 常駐ワーカー / faster-whisper、既定 speechcpp)
 - `aizuchi/tts.py` — 文分割、TTS バックエンド選択 (speechcpp / irodori / stub、既定 speechcpp)
@@ -126,7 +126,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 
 | 変数 | 既定値 | 説明 |
 |---|---|---|
-| `AIZUCHI_LLM_MODEL` / `AZUCHI_LLM_MODEL` | `opencode-go/deepseek-v4.1-flash-fast` | LiteLLM のモデル名 (`max_tokens=512`、空/長さ超過は1回再試行→fallback) |
+| `AIZUCHI_LLM_MODEL` / `AZUCHI_LLM_MODEL` | `opencode-go/deepseek-v4.1-flash` | LiteLLM のモデル名 (通常 `max_tokens=512`、tool 有効時は `1024`=`AIZUCHI_LLM_TOOL_MAX_TOKENS`、空/長さ超過は1回再試行→fallback) |
 | `AIZUCHI_LLM_BASE_URL` / `LITELLM_BASE_URL` | `http://nas:4000/v1` | LiteLLM の base_url |
 | `AIZUCHI_AUTH_JSON` | `~/.pi/agent/auth.json` | `litellm.key` を実行時に読む JSON パス |
 | `WHISPER_MODEL` / `WHISPER_DEVICE` / `WHISPER_COMPUTE` | `large-v3` / `cuda` / `int8_float16` | STT 第一候補 |
@@ -149,6 +149,8 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `BC_TEXT_MIN_CONF` | `0.40` | 文脈 BC 判定の最低確信度 (未満は中立 C1「うん。」/ `bc_source=lowconf`) |
 | `BC_TEXT_MIN_CHARS` | `4` | 部分テキストの正規化後文字数がこれ未満なら文脈モデルを呼ばず音響相当として扱う |
 | `BC_TEXT_COMPLETE_MAX` | `0.9` | 文脈 BC の `complete` がこれ以上なら `text_complete` で抑制 (min_conf フォールバックより優先、音響フォールバックもしない) |
+| `BC_TEXT_MID_COMPLETE` | `0.85` | 発話途中クラス (work/check/agree/correct/ack/think) を許可する `complete` 下限。未満は `text_mid_suppress` (0〜1 に clamp) |
+| `PARTIAL_TEXT_EMIT_SEC` | `0.4` | 部分テキスト表示 (`partial_text` WS イベント) の更新間隔。空文字は即時クリア |
 | `BC_TEXT_PARTIAL_INTERVAL_SEC` | `0.5` | 発話中の部分 STT 実行間隔 (秒) |
 | `BC_TEXT_PARTIAL_WINDOW_SEC` | `3.0` | 部分 STT に渡す直近音声バッファの最大長 (秒) |
 | `BC_TEXT_MAX_AGE_SEC` | `2.5` | 部分 STT 結果を有効とみなす鮮度 (秒、snapshot 時刻基準) |
@@ -231,12 +233,12 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - 割り込み会話 (barge-in): `speaking` 中のみ mic フレームを ring buffer に保持する (`thinking` 中は TTS が鳴っていないため割り込まない)。RMS > `BARGEIN_THRESHOLD` の連続音声が `BARGEIN_MIN_SPEECH_SEC` 以上に達したら、`_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit する。拾った発話フレームは ring buffer から VAD に push し直し、そのまま新しい user turn として処理する。クライアントは `flush` 受信で再生中の音声とキューを破棄し (`playback_done` は送らない)、ログに「（割り込み）」を出す。
 - エコーキャンセル: クライアントは再生開始時に `playback_start` (`url`, `kind`) を送り、サーバは WAV (`/clips/<name>` / `/audio/<name>`) を 16kHz mono float32 で参照として `EchoCanceller` に渡す。解析ループはマイクフレームを常に `EchoCanceller.process` に通した後の音声を VAD / TurnDetector / BC engine / barge-in 判定に使う。参照が無い・終了後はバイパス。barge-in 発火で `stop_reference()` して `BARGEIN_DEADTIME_SEC` のデッドタイムに入り、その間のフレームは VAD/TurnDetector/BC/barge-in に入れない (BC engine にはゼロを feed)。
 - LLM 応答は LiteLLM の SSE (`stream: true`) を文単位で処理し、最初の文が届いた時点で `assistant_text` → `state:speaking` → TTS → `say` を出す。文分割は既存 `split_sentences` と同じ `。！？!?\n` を区切りとし、yield した文の連結は `_limit_llm_text` と等価 (文間の空白・改行は落とす)、最大 3 文でストリームを閉じる。中断チェックは文境界のみ (次の SSE delta 待ちの間は barge-in 後も次ターンを取り出せず read timeout 60s まで待ちうる)。`reasoning_content` は発話に使わない。ストリームで content が 1 文字も得られず 2 回失敗したら既存の非ストリーム `generate_reply` にフォールバックする。`assistant_text` は文単位で複数回 emit され、2 文目以降は `append: true` が付く (クライアントは直前の AI 行に連結)。
-- サーバ→クライアント JSON イベント: `state`, `bc`, `signals`, `user_text`, `assistant_text`, `say`, `flush`, `error`。`signals` は combined モード時のみ、`listening` かつ active の間 `VAP_NOD_EVENT_INTERVAL_SEC` 間隔で最新フレームの vap (`p_now`/`p_future`/`vad` 各2話者) と nod (`p_bc`/`p_nod_short`/`p_nod_long`/`p_nod_long_p`) を載せる。
-- BC は `listening` かつ直近 `BC_SPEECH_WINDOW_SEC` (既定 0.8s) 以内にユーザー発話 (RMS>threshold) があり、前回 BC から `BC_COOLDOWN_SEC` (既定 0.9s) 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms`, `bc_source` (`text`/`acoustic`/`lowconf`) を含む。発話開始から `BC_MIN_SPEECH_SEC` (既定 1.0s) 未満は発火せず、直前と同一コードは `BC_SAME_CODE_COOLDOWN_SEC` (既定 6.0s) 連発を抑制する。文脈モデルが判定に使われた場合は `text_class`, `text_prob`, `text_complete` も付く。text 差し替え時は `name`/`role`/`p_bc` も差し替え後のクリップに揃え (`name`=`role`=text クラス名、`p_bc`=その確率)、非 text (acoustic / lowconf) では `name`/`role`/`p_bc` は従来通り MaAI 音響のもの。元の MaAI 音響値は常に `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` に付く。サーバは音声を合成せずパスだけを送る。
+- サーバ→クライアント JSON イベント: `state`, `bc`, `signals`, `user_text`, `partial_text`, `assistant_text`, `say`, `flush`, `error`。`partial_text` は部分 STT の途中結果 (空文字はクリア、会話ログには保存しない)。通常の発話終了では空を送らず `user_text` 受信で途中行を確定バブルに昇格し、STT dropped・無音/雑音のターン終了・barge-in・stop/flush・state リセット・close では空文字でクリアする。`signals` は combined モード時のみ、`listening` かつ active の間 `VAP_NOD_EVENT_INTERVAL_SEC` 間隔で最新フレームの vap (`p_now`/`p_future`/`vad` 各2話者) と nod (`p_bc`/`p_nod_short`/`p_nod_long`/`p_nod_long_p`) を載せる。
+- BC は `listening` かつ直近 `BC_SPEECH_WINDOW_SEC` (既定 0.8s) 以内にユーザー発話 (RMS>threshold) があり、前回 BC から `BC_COOLDOWN_SEC` (既定 0.9s) 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms`, `bc_source` (`text`/`acoustic`/`lowconf`; 抑制判定は `acoustic_suppress`/`text_mid_suppress`/`text_complete`/`text_suppress`), `speech_elapsed_sec`, `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` を含み、文脈モデルが判定に使われた場合は `partial_text` も付く。発話開始から `BC_MIN_SPEECH_SEC` (既定 1.0s) 未満は発火せず、直前と同一コードは `BC_SAME_CODE_COOLDOWN_SEC` (既定 6.0s) 連発を抑制する。文脈モデルが判定に使われた場合は `text_class`, `text_prob`, `text_complete` も付く。text 差し替え時は `name`/`role`/`p_bc` も差し替え後のクリップに揃え (`name`=`role`=text クラス名、`p_bc`=その確率)、非 text (acoustic / lowconf) では `name`/`role`/`p_bc` は従来通り MaAI 音響のもの。元の MaAI 音響値は常に `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` に付く。サーバは音声を合成せずパスだけを送る。
 - Nous 連携: system メッセージ = `persona_prompt()` + 音声スタイル指示 + (`recall(user_text)` があれば区切って添付)。ユーザーターンごとに recall を 1 回呼び、失敗・タイムアウトは握りつぶして通常応答を続ける。
 - 解析スレッドはキュー待ちで寝ずに非ブロッキング poll (hot 時 5ms / 待機時 10ms) で MaAI 結果を拾う (Windows のブロッキング timeout による ~15ms 遅延を回避)。`engine` 無し/待機中も必ず sleep し、例外は info 単位・ループ単位でログして継続する。
 - `start`/`stop` は世代カウンタ `_gen` を進め、旧世代のターンは STT/LLM/TTS の各チェックポイントと `speaking` 遷移・`say` emit・history 更新を同じロック下で拒否される。一方サブエージェントのタスク (進捗 `agent_log` / 完了レポート) はターン世代ではなく WS セッションの生存に紐づき、barge-in・stop/start では破棄しない (WS 切断・evict・`close()` でのみ破棄)。`stop` 中や非 `listening` 時に届いたレポート、および生成中でまだ emit を始めていないレポートは `report_q` に戻して待ち、`emit` 開始後の barge-in は途中終了して再キューしない。
-- 文脈 BC: 部分テキストは `normalize_text` 後の文字数が `BC_TEXT_MIN_CHARS` (既定 4) 未満なら使わない (`うーん` 等の短い相槌で文脈モデルを走らせない)。`listening` 中、直近 0.8s 以内に音声がある間だけ AEC 済みフレームを `PartialAudioBuffer` に貯め、別スレッドが `BC_TEXT_PARTIAL_INTERVAL_SEC` ごとにバッファ revision が進んだ時だけ `transcribe_partial` (speechcpp ワーカーの非ブロッキング軽量経路、リトライ・再起動・faster-whisper フォールバックなし、最大 `BC_TEXT_PARTIAL_TIMEOUT_SEC`) で部分文字起こしする。BC emit 直前に `TextBcModel.classify(partial_text, prev=直前のassistant発話)` → `resolve_text_bc` でクラスをクラス専用クリップ (C9..C16 等) に差し替え、差し替え後のクリップ実在も確認する。`complete >= BC_TEXT_COMPLETE_MAX` は `text_complete` として先に抑制し (低確信でも音響フォールバックしない)、`none` 高確信と併せて emit せずクールダウンも消費しない。部分テキストは発話ごとの世代 `_partial_epoch` で管理し、発話確定・barge-in・非 listening・start/stop 遷移でも世代を進めてクリアする (transcribe 中に clear された古い結果は破棄、鮮度は snapshot 時刻基準)。モデルは `Session.run()` でバックグラウンド先読みし、解析ループをブロックしない。発話確定・barge-in・非 listening・鮮度切れ・モデル不在/例外・部分テキストの不在は音響フォールバック。低確信 (`prob < BC_TEXT_MIN_CONF`) は音響クラスへ戻さず中立 C1「うん。」(`bc_source=lowconf`) にする。部分 STT スレッドは `BC_TEXT=0`・モデル不在・speechcpp 以外・pytest 中 (`PYTEST_CURRENT_TEST`) は起動せず、バッファ push も行わない。env 値が不正 (非数値/NaN/inf/範囲外) のときは既定値に丸める。
+- 文脈 BC: 部分テキストは `normalize_text` 後の文字数が `BC_TEXT_MIN_CHARS` (既定 4) 未満なら使わない (`うーん` 等の短い相槌で文脈モデルを走らせない)。`listening` 中、直近 0.8s 以内に音声がある間だけ AEC 済みフレームを `PartialAudioBuffer` に貯め、別スレッドが `BC_TEXT_PARTIAL_INTERVAL_SEC` ごとにバッファ revision が進んだ時だけ `transcribe_partial` (speechcpp ワーカーの非ブロッキング軽量経路、リトライ・再起動・faster-whisper フォールバックなし、最大 `BC_TEXT_PARTIAL_TIMEOUT_SEC`) で部分文字起こしする。BC emit 直前に `TextBcModel.classify(partial_text, prev=直前のassistant発話)` → `resolve_text_bc` でクラスをクラス専用クリップ (C9..C16 等) に差し替え、差し替え後のクリップ実在も確認する。`complete >= BC_TEXT_COMPLETE_MAX` は `text_complete` として先に抑制し (低確信でも音響フォールバックしない)、`none` 高確信と併せて emit せずクールダウンも消費しない。部分テキストは発話ごとの世代 `_partial_epoch` で管理し、発話確定・barge-in・非 listening・start/stop 遷移でも世代を進めてクリアする (transcribe 中に clear された古い結果は破棄、鮮度は snapshot 時刻基準)。モデルは `Session.run()` でバックグラウンド先読みし、解析ループをブロックしない。発話確定・barge-in・非 listening・鮮度切れ・モデル不在/例外・部分テキストの不在は音響フォールバック。低確信 (`prob < BC_TEXT_MIN_CONF`) は音響クラスへ戻さず中立 C1「うん。」(`bc_source=lowconf`) にする。部分テキスト無し・モデル不在/例外・未知クラス等の音響フォールバックは C1/C2/C3/C5/C6/C8 のみ許可し、それ以外のコードは `acoustic_suppress` で emit しない (クールダウンも消費しない)。発話途中クラス (work/check/agree/correct/ack/think) は `complete >= BC_TEXT_MID_COMPLETE` でない限り `text_mid_suppress` で抑制し、既にテキスト差し替え済みでも部分テキストが短くなれば未差し替え扱いに戻す。`partial_text` は `PARTIAL_TEXT_EMIT_SEC` 間隔で WS に流し、画面ではユーザー行を点線の途中表示にし、BC チップで発火したあいづちを表示する。部分 STT スレッドは `BC_TEXT=0`・モデル不在・speechcpp 以外・pytest 中 (`PYTEST_CURRENT_TEST`) は起動せず、バッファ push も行わない。env 値が不正 (非数値/NaN/inf/範囲外) のときは既定値に丸める。
 - BC は `C1..C16` の範囲外やクリップ未存在なら emit しない。`/ws` は Origin が `http://127.0.0.1:8765` / `http://localhost:8765` (ポート込み) 以外なら拒否 (Origin 無しは許可、HTTP は `X-Content-Type-Options: nosniff`)。新しいタブで接続すると既存セッションを追い出して新しい方を採用し、前のタブの WebSocket は close code 4001 で切られる。旧セッションの後片付け (close / engine.close) が終わってから新セッションを開始する。
 - TTS の `_tts_lock` はインスタンス生成のみを保護し、合成の直列化は各バックエンド (`SpeechCppTts` / `IrodoriTts`) の `_lock` が行う。WS の `close()` はスレッド join を `asyncio.to_thread` で行い event loop を止めない。
 
@@ -265,7 +267,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 | VAD 無音待ち | 797 ms | 828 ms |
 | STT (旧 Whisper large-v3 時) | 578 ms | 11766 ms (初回ロード) |
 | STT (既定 speech.cpp worker haas-ja-v1.5:q8_0) | 26 ms (u01 実測) | 起動→ready 2.5 s (startup preload 済みなら warm) |
-| LLM (`opencode-go/deepseek-v4.1-flash-fast`) | 844 ms | 1300 ms |
+| LLM (`opencode-go/deepseek-v4.1-flash-fast`, 当時) | 844 ms | 1300 ms |
 | TTS (speech.cpp Irodori-TTS v4.1-Small-MF) | 94 ms | 1672 ms (ワーカー起動+モデルロード) |
 | 発話終了→say イベント (`total_ms`) | 1703 ms | 14735 ms |
 | 発話終了→最初の音声 (`first_audio_ms`) | 2500 ms | 15563 ms |
@@ -273,7 +275,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 上表の total_ms / first_audio_ms は Whisper large-v3 時代の smoke 実測 (既定 STT を speech.cpp worker に変更後の合計は未再計測)。旧 Irodori Python v4 の実測 (warm TTS 2437 ms / 初回 25203 ms) は `logs/smoke_result_cold_rework.json` に保存。
 
 - 短縮済み: speech.cpp ワーカー常駐で TTS warm 94ms (旧 Irodori Python 2437ms)、Whisper `beam_size=1` / `condition_on_previous_text=False`, 応答プロンプト 1〜2 文, BC は medium で 15〜31ms。
-- 既定 LLM は `opencode-go/deepseek-v4.1-flash-fast` (2026-12-29 変更; `deepseek-v4.1-flash` ~2.1s / `deepseek-v4-pro` ~8.6s も実測、音声会話には flash-fast が最速)。以前は `opencode-go/claude-haiku-5-5` (推論トークンで `gemini-4-argon` が `finish_reason=length` / 空 content になった問題の回避策)。`max_tokens=512`、空/長さ超過時は 1 回だけ再試行し、それでも空なら日本語 fallback 文を返す (ログには status と理由のみ、キーは出さない)。
+- 既定 LLM は `opencode-go/deepseek-v4.1-flash` (2026-12-30 変更; 課金節約のため従来の `flash-fast` から切替)。以前は `opencode-go/claude-haiku-5-5` (推論トークンで `gemini-4-argon` が `finish_reason=length` / 空 content になった問題の回避策)。通常 `max_tokens=512`、tool 有効時は `max_tokens=1024` (`AIZUCHI_LLM_TOOL_MAX_TOKENS` で上書き可)。空/長さ超過時は 1 回だけ再試行し、それでも空なら日本語 fallback 文を返す (ログには status と理由のみ、キーは出さない)。
 - 応答は SSE ストリーミングで文単位に TTS→`say` される (初文到着で発話開始、最大 3 文、`reasoning_content` は無視)。ストリームが空/失敗なら 2 回試行後に非ストリーム経路へフォールバックする。
 - TTS は speech.cpp 常駐で warm 約 0.1 秒、初回はワーカー起動+モデルロード込みで約 1.7 秒。**ターン全体を 50ms に収めることは現実的でない**ため、上記の区間実測を報告する。
 
@@ -285,7 +287,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - サーバー + Whisper large-v3 + speech.cpp ワーカー (ヘルタ声) 稼働中: **5781 MiB** (旧構成の smoke / browser check 後。既定 STT の speech.cpp haas-ja-v1.5:q8_0 は 0.68GB で Whisper large-v3 より軽い)
 - サーバー・ワーカー停止後: **1520 MiB**
 
-旧 Irodori Python ワーカー常駐 (モデルロード後 5065 MiB / 合成後 5193 MiB、起動前 1433 MiB) から置き換え。BC クリップ `clips/C1.wav`〜`C8.wav` は speech.cpp + ヘルタ声で再生成済み (48kHz、C1 1.04s / C2 1.68s / C3 1.28s / C4 1.12s / C5 1.56s / C6 1.56s / C7 1.08s / C8 0.96s)。
+旧 Irodori Python ワーカー常駐 (モデルロード後 5065 MiB / 合成後 5193 MiB、起動前 1433 MiB) から置き換え。BC クリップ `clips/C1.wav`〜`C8.wav` は speech.cpp + ヘルタ声で再生成済み (48kHz、C1 1.04s / C2 1.16s / C3 1.28s / C4 0.88s / C5 1.56s / C6 1.56s / C7 1.08s / C8 0.96s)。
 
 旧 Irodori Python fallback (`TTS_BACKEND=irodori`) の確認手順:
 
@@ -299,7 +301,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-245 passed。内訳:
+313 passed。内訳:
 
 - `tests/test_vad.py` — VAD境界 (無音→発話→無音、ゼロ入力は無視)
 - `tests/test_aec.py` — 遅延エコー除去 (ERLE 10dB 以上)・二重発話の保持・参照なし/停止後バイパス
@@ -346,7 +348,7 @@ Irodori ワーカー単体確認:
 
 会話用 LLM は会話だけを担当し、調べ物・最新情報の検索・PC 操作などはバックグラウンドの pi CLI サブエージェントに `delegate_task` ツールで委譲する。`delegate_task` の `timeout_sec` は必須（応答タイムアウト秒。目安: 短い調査 60〜180、複数ソース/PC作業 300〜600、上限 1800）。不正値・欠落時は委譲を採用しない。会話用 LLM は「ちょっと調べてくるね。」と短く言ってツールを呼び、サブエージェントの結果が届いたらシステム通知として自動でターンを起こし、1〜3 文で要約して報告する。
 
-- サブエージェントは常駐プロセスを持たない。既定は 2 並列（`AIZUCHI_AGENT_CONCURRENCY`、1〜4 に clamp）で、`submit` されると実行中タスク数が上限未満ならその場で新しい pi CLI プロセス（`--mode rpc`、JSONL）を起動し、上限に達しているタスクは FIFO で待つ。タスク完了時にそのプロセスを終了して枠を解放し、待機中のタスクがあれば新しいプロセスを生成して次へ進める。タスクごとに新しい pi プロセス・新しいセッション（`new_session`）を使い、レポートは完了順に 1 件ずつ発話する。起動時 prewarm は行わない。
+- サブエージェントは常駐プロセスを持たない。既定は 5 並列（`AIZUCHI_AGENT_CONCURRENCY`、1〜5 に clamp）で、`submit` されると実行中タスク数が上限未満ならその場で新しい pi CLI プロセス（`--mode rpc`、JSONL）を起動し、上限に達しているタスクは FIFO で待つ。タスク完了時にそのプロセスを終了して枠を解放し、待機中のタスクがあれば新しいプロセスを生成して次へ進める。タスクごとに新しい pi プロセス・新しいセッション（`new_session`）を使い、レポートは完了順に 1 件ずつ発話する。起動時 prewarm は行わない。
 - ツールは全開放（MCP を含む）。破壊的・不可逆な操作はしないようシステムプロンプトで指示する。
 - 子プロセスの設定はホームの `~/.pi/agent` から隔離した `data/pi-agent` を使う。起動時に `models.json` / `mcp.json` をコピーし、`auth.json` は litellm エントリだけをコピーする。セッションは `data/agent_sessions`、タスクごとに `new_session` で新規化する。この隔離は設定読み込みの範囲に限られ、全ツール開放のため bash 経由で `~/.pi/agent/auth.json` を技術的には読める（信頼済みローカル環境前提）。
 - 進捗（worker のテキスト断片、ツール開始/終了）は WS の `agent_log`、依頼開始/完了は `agent_task`（`queued`→`started`→`done`、`done` に `ok`/`error`）として UI の「エージェント（pi）」パネルに表示される。レポートはユーザー発話を優先し、`listening` かつ入力待ちが無いときに自発発話する。barge-in・stop/start では破棄せず、WS 切断・evict・`close()` でのみ破棄する。
@@ -371,12 +373,13 @@ Irodori ワーカー単体確認:
 | `AIZUCHI_AGENT_TIMEOUT_SEC` | `180` | `PiSubagent` を直接使う時の既定タイムアウト秒（プール経由は `delegate_task` の `timeout_sec` を必ず使用。超過で abort） |
 | `AIZUCHI_AGENT_TIMEOUT_MIN_SEC` | `10` | `delegate_task` の `timeout_sec` 下限 (clamp)。不正値・min>max は 10/1800 既定にフォールバック |
 | `AIZUCHI_AGENT_TIMEOUT_MAX_SEC` | `1800` | `delegate_task` の `timeout_sec` 上限 (clamp) |
-| `AIZUCHI_AGENT_CONCURRENCY` | `2` | 並列サブエージェントの最大ワーカー数（1〜4 に clamp） |
+| `AIZUCHI_AGENT_CONCURRENCY` | `5` | 並列サブエージェントの最大ワーカー数（1〜5 に clamp） |
+| `AIZUCHI_LLM_TOOL_MAX_TOKENS` | `1024` | tool 有効時（delegate_task）の `max_tokens`。通常時は 512 固定 |
 | `AIZUCHI_AGENT_CMD` | なし | 子プロセスをカスタムコマンドに差し替え（テスト用。標準引数の前に付く） |
 
 ### UI パネル
 
-初回の `agent_task` 受信で「エージェント（pi）」パネルが開く。依頼内容、worker のテキスト（`agent_log` の `text`）、ツール開始/終了行をターミナル風に表示し、完了で `✔ 完了` / `✖ 失敗` と結果先頭を出す。ヘッダのボタンで折りたためる。既存の会話ログはそのまま。
+初回の `agent_task` 受信で「エージェント（pi）」パネルが開く。依頼内容、worker のテキスト（`agent_log` の `text`）、ツール開始/終了行をターミナル風に表示し、完了で `✔ 完了` / `✖ 失敗` と結果先頭を出す。ヘッダのボタンで折りたためる。既存の会話ログはそのまま。会話ログではユーザー発話の途中結果を点線の「あなた」行として表示し、BC 発火時はあいづちの台詞をチップ表示する (確定で通常のユーザー行に置き換え)。
 
 ## 既知の制限・妥協点
 

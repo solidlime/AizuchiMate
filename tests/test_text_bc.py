@@ -48,7 +48,9 @@ def _result(cls="empathy", prob=0.9, complete: float | None = 0.8):
 
 def test_resolve_text_bc_branches():
     r = text_bc.resolve_text_bc("C7", None)
-    assert r["code"] == "C7" and r["source"] == "acoustic"
+    assert r["code"] is None and r["source"] == "acoustic_suppress"
+    r = text_bc.resolve_text_bc("C1", None)
+    assert r["code"] == "C1" and r["source"] == "acoustic"
 
     r = text_bc.resolve_text_bc("C7", _result("none", 0.9))
     assert r["code"] is None and r["source"] == "text_suppress"
@@ -106,6 +108,64 @@ def test_resolve_text_bc_min_conf_env(monkeypatch):
     assert r["code"] == "C1" and r["source"] == "lowconf"
     r = text_bc.resolve_text_bc("C1", _result("empathy", 0.96))
     assert r["code"] == "C10" and r["source"] == "text"
+
+
+def test_resolve_text_bc_mid_utterance_suppresses_reply_classes(monkeypatch):
+    monkeypatch.delenv("BC_TEXT_MID_COMPLETE", raising=False)
+    for cls in sorted(text_bc.MID_REPLY_CLASSES):
+        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.849))
+        assert r["code"] is None and r["source"] == "text_mid_suppress"
+        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=None))
+        assert r["code"] is None and r["source"] == "text_mid_suppress"
+        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.85))
+        assert r["source"] == "text" and r["code"] == text_bc.TEXT_BC_CLIP[cls]
+        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.9))
+        assert r["code"] is None and r["source"] == "text_complete"
+
+
+def test_resolve_text_bc_mid_utterance_allows_non_reply_classes(monkeypatch):
+    monkeypatch.delenv("BC_TEXT_MID_COMPLETE", raising=False)
+    for cls in sorted(text_bc.MID_ALLOWED_CLASSES):
+        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.2))
+        assert r["source"] == "text"
+        assert r["code"] == text_bc.TEXT_BC_CLIP[cls]
+
+
+def test_resolve_text_bc_mid_complete_env(monkeypatch):
+    monkeypatch.setenv("BC_TEXT_MID_COMPLETE", "0.7")
+    r = text_bc.resolve_text_bc("C7", _result("work", 0.9, complete=0.75))
+    assert r["source"] == "text" and r["code"] == "C11"
+    r = text_bc.resolve_text_bc("C7", _result("work", 0.9, complete=0.69))
+    assert r["source"] == "text_mid_suppress" and r["code"] is None
+
+
+def test_resolve_text_bc_unknown_class_uses_acoustic_allowlist():
+    for code in ('C4', 'C7'):
+        r = text_bc.resolve_text_bc(code, _result('mystery', 0.99, 0.8))
+        assert r['code'] is None and r['source'] == 'acoustic_suppress'
+        assert r['class'] == 'mystery' and r['prob'] == pytest.approx(0.99)
+    r = text_bc.resolve_text_bc('C1', _result('mystery', 0.99, 0.8))
+    assert r['code'] == 'C1' and r['source'] == 'acoustic'
+
+
+def test_acoustic_suppression_codes():
+    for code in sorted(text_bc.ACOUSTIC_ALLOWED_CODES):
+        r = text_bc.resolve_text_bc(code, None)
+        assert r["code"] == code and r["source"] == "acoustic"
+    for code in ("C4", "C7", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16"):
+        r = text_bc.resolve_text_bc(code, None)
+        assert r["code"] is None and r["source"] == "acoustic_suppress"
+
+
+def test_usable_partial_text_min_chars(monkeypatch):
+    monkeypatch.delenv("BC_TEXT_MIN_CHARS", raising=False)
+    assert text_bc.usable_partial_text(None) is None
+    assert text_bc.usable_partial_text("うーん") is None
+    assert text_bc.usable_partial_text("うーん。") is None
+    assert text_bc.usable_partial_text("今日の予定") == "今日の予定"
+    assert text_bc.usable_partial_text("あいうえ", min_chars=5) is None
+    monkeypatch.setenv("BC_TEXT_MIN_CHARS", "2")
+    assert text_bc.usable_partial_text("うーん") == "うーん"
 
 
 def test_partial_audio_buffer_push_snapshot_clear():
@@ -403,7 +463,8 @@ def test_resolve_text_bc_survives_bad_env(monkeypatch):
         assert r["code"] == "C10" and r["source"] == "text"
         r = text_bc.resolve_text_bc("C7", _result("empathy", 0.3))
         assert r["code"] == "C1" and r["source"] == "lowconf"
-        assert text_bc.resolve_text_bc("C7", None)["code"] == "C7"
+        assert text_bc.resolve_text_bc("C7", None)["code"] is None
+        assert text_bc.resolve_text_bc("C1", None)["code"] == "C1"
 
 
 def test_partial_buffer_survives_bad_window_env(monkeypatch):

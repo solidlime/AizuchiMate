@@ -41,6 +41,7 @@ from aizuchi.text_bc import (
     normalize_text,
     partial_stt_loop,
     resolve_text_bc,
+    usable_partial_text,
 )
 from aizuchi.tts import AUDIO_DIR, split_sentences, get_tts
 from aizuchi.subagent import PiSubagentPool
@@ -57,7 +58,7 @@ CLIP_RE = re.compile(r"^C([1-9]|1[0-6])\.wav$")
 VALID_BC_CODES = {f'C{i}' for i in range(1, 17)}
 # Spoken text of clips/C1..C16.wav (keep in sync with scripts/make_bc_clips.py).
 BC_TEXTS = {
-    "C1": "うん。", "C2": "うん、はい。", "C3": "へえ。", "C4": "わかった。",
+    "C1": "うん。", "C2": "ふうん。", "C3": "へえ。", "C4": "ああ。",
     "C5": "うーん。", "C6": "うんうん。", "C7": "そうだね。", "C8": "あっ。",
     "C9": "なるほど。", "C10": "そっか。", "C11": "任せて。",
     "C12": "たしかに。", "C13": "おー。", "C14": "え、そうなんだ。",
@@ -113,7 +114,7 @@ from aizuchi.stt import (
 
 
 # --- LLM (LiteLLM via httpx, key read at runtime) ---
-DEFAULT_LLM_MODEL = "opencode-go/deepseek-v4.1-flash-fast"
+DEFAULT_LLM_MODEL = "opencode-go/deepseek-v4.1-flash"
 LLM_FALLBACK = "ごめん、うまく答えられなかった。"
 DELEGATE_TOOL = {
     "type": "function",
@@ -339,6 +340,29 @@ def _llm_attempt_stream(
     sync_tool_calls()
 
 
+def _llm_tool_max_tokens() -> int:
+    raw = os.environ.get("AIZUCHI_LLM_TOOL_MAX_TOKENS")
+    if raw is None or raw == "":
+        return 1024
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        LOG.warning("AIZUCHI_LLM_TOOL_MAX_TOKENS=%r invalid; using 1024", raw)
+        return 1024
+    return value
+
+
+def _warn_invalid_delegate_args(reason: str, raw_args: str) -> None:
+    LOG.warning(
+        "delegate_task arguments invalid: reason=%s args_len=%d tail=%r",
+        reason,
+        len(raw_args),
+        raw_args[-40:],
+    )
+
+
 def _agent_timeout_bounds() -> tuple[float, float]:
     defaults = (10.0, 1800.0)
     vals = []
@@ -373,6 +397,7 @@ def generate_reply_stream(history: list[dict], user_text: str, delegations: list
         return
     use_tools = delegations is not None and _agent_enabled()
     tools = [DELEGATE_TOOL] if use_tools else None
+    max_tokens = _llm_tool_max_tokens() if use_tools else 512
     base_url, key, model = _llm_settings()
     messages = [
         {"role": "system", "content": _system_prompt(user_text)},
@@ -387,10 +412,18 @@ def generate_reply_stream(history: list[dict], user_text: str, delegations: list
         try:
             if use_tools:
                 stream = _llm_attempt_stream(
-                    base_url, key, model, messages, tools=tools, tool_calls=collected
+                    base_url,
+                    key,
+                    model,
+                    messages,
+                    max_tokens=max_tokens,
+                    tools=tools,
+                    tool_calls=collected,
                 )
             else:
-                stream = _llm_attempt_stream(base_url, key, model, messages)
+                stream = _llm_attempt_stream(
+                    base_url, key, model, messages, max_tokens=max_tokens
+                )
             try:
                 for delta in stream:
                     if collected:
@@ -427,15 +460,23 @@ def generate_reply_stream(history: list[dict], user_text: str, delegations: list
                         if fn.get("name") != "delegate_task":
                             LOG.warning("unknown tool_call ignored")
                             continue
+                        raw_args = fn.get("arguments") or "{}"
+                        if not isinstance(raw_args, str):
+                            raw_args = str(raw_args)
+                        parse_error = ""
                         try:
-                            args = json.loads(fn.get("arguments") or "{}")
-                        except Exception:
+                            args = json.loads(raw_args)
+                        except Exception as exc:
+                            parse_error = type(exc).__name__
                             args = {}
-                        if not isinstance(args, dict):
+                        if not parse_error and not isinstance(args, dict):
+                            parse_error = f"not-dict:{type(args).__name__}"
                             args = {}
-                        task = args.get("task")
+                        task = args.get("task") if isinstance(args, dict) else None
                         if not isinstance(task, str) or not task.strip():
-                            LOG.warning("delegate_task arguments invalid")
+                            _warn_invalid_delegate_args(
+                                parse_error or "task missing/invalid", raw_args
+                            )
                             continue
                         timeout_raw = args.get("timeout_sec")
                         try:
@@ -448,7 +489,7 @@ def generate_reply_stream(history: list[dict], user_text: str, delegations: list
                         except OverflowError:  # 極端な巨大整数
                             invalid = True
                         if invalid:
-                            LOG.warning("delegate_task timeout_sec invalid")
+                            _warn_invalid_delegate_args("timeout_sec invalid", raw_args)
                             continue
                         min_sec, max_sec = _agent_timeout_bounds()
                         timeout_sec = float(min(max(float(timeout_raw), min_sec), max_sec))
@@ -799,6 +840,8 @@ class Session:
         self._partial_buf = PartialAudioBuffer()
         self._partial_text: str | None = None
         self._partial_ts: float | None = None
+        self._partial_emit_text: str = ""
+        self._partial_emit_ts: float = 0.0
         self._text_bc_model = None
         self._text_bc_tried = False
         self._text_bc_preload_started = False
@@ -853,15 +896,20 @@ class Session:
             return False
         return model_files_present()
 
-    def _reset_partial_locked(self) -> None:
+    def _reset_partial_locked(self, emit: bool = True) -> None:
         self._partial_epoch += 1
         self._partial_text = None
         self._partial_ts = None
         self._partial_buf.clear()
+        if self._partial_emit_text:
+            self._partial_emit_text = ""
+            self._partial_emit_ts = 0.0
+            if emit:
+                self.emit({"type": "partial_text", "text": ""}, log=False)
 
-    def _clear_partial(self) -> None:
+    def _clear_partial(self, emit: bool = True) -> None:
         with self._state_lock:
-            self._reset_partial_locked()
+            self._reset_partial_locked(emit=emit)
 
     def _set_partial_text(self, text: str, ts: float, epoch: int) -> None:
         with self._state_lock:
@@ -871,6 +919,16 @@ class Session:
                 return
             self._partial_text = text
             self._partial_ts = ts
+            if not normalize_text(text):
+                return
+            if text == self._partial_emit_text:
+                return
+            interval = env_float_guarded("PARTIAL_TEXT_EMIT_SEC", 0.4, min_value=0.0)
+            if self._partial_emit_text and (ts - self._partial_emit_ts) < interval:
+                return
+            self._partial_emit_text = text
+            self._partial_emit_ts = ts
+            self.emit({"type": "partial_text", "text": text}, log=False)
 
     def _fresh_partial_text(self, now: float) -> str | None:
         max_age = env_float_guarded("BC_TEXT_MAX_AGE_SEC", 2.5, min_value=0.0)
@@ -1096,8 +1154,8 @@ class Session:
                             if detector.push(frame):
                                 speech_onset = None
                                 pending_ts.clear()
-                                self._clear_partial()
                                 utt = detector.take_utterance()
+                                self._clear_partial(emit=not (utt is not None and len(utt) > 0))
                                 with self._state_lock:
                                     if self.active and self._gen == gen and self.state == "listening":
                                         if utt is not None and len(utt) > 0:
@@ -1185,12 +1243,13 @@ class Session:
                                 resolved = resolve_text_bc(code, None)
                                 text_info = None
                                 partial_text = self._fresh_partial_text(now)
-                                if partial_text and len(normalize_text(partial_text)) >= text_min_chars:
+                                usable_partial = usable_partial_text(partial_text, text_min_chars)
+                                if usable_partial:
                                     model = self._get_text_bc_model()
                                     if model is not None:
                                         try:
                                             result = model.classify(
-                                                partial_text, prev=self._last_assistant_text()
+                                                usable_partial, prev=self._last_assistant_text()
                                             )
                                         except Exception as exc:
                                             LOG.warning(
@@ -1246,8 +1305,15 @@ class Session:
                                     "clip": f"/clips/{emit_code}.wav",
                                     "p_bc": p_bc,
                                     "bc_source": resolved["source"],
+                                    "speech_elapsed_sec": (
+                                        round(anchor - speech_onset, 3)
+                                        if speech_onset is not None
+                                        else None
+                                    ),
                                     "_t_arrival": anchor,
                                 }
+                                if partial_text:
+                                    msg["partial_text"] = partial_text
                                 msg["acoustic_code"] = code
                                 msg["acoustic_name"] = bc["name"]
                                 msg["acoustic_role"] = bc["role"]
@@ -1442,6 +1508,9 @@ class Session:
                     if not self.active or (gen is not None and self._gen != gen):
                         continue
                     if not user_text:
+                        self._partial_emit_text = ""
+                        self._partial_emit_ts = 0.0
+                        self.emit({"type": "partial_text", "text": ""}, log=False)
                         dropped_reason = getattr(user_text, "dropped_reason", None)
                         if dropped_reason:
                             self.emit(
@@ -1606,7 +1675,12 @@ class Session:
                                     }
                                 )
 
-                            def emit_started(holder=holder, task=task, timeout_sec=timeout_sec):
+                            def emit_started(
+                                holder=holder,
+                                task=task,
+                                timeout_sec=timeout_sec,
+                                queue_report=queue_report,
+                            ):
                                 if not holder["ready"] or holder["started_emitted"]:
                                     return
                                 if self._closed or self._stop.is_set():
@@ -1632,7 +1706,13 @@ class Session:
                                     holder["pending_done"] = None
                                     queue_report(res, task=task, holder=holder, timeout_sec=timeout_sec)
 
-                            def on_started(tid, holder=holder, task=task, timeout_sec=timeout_sec):
+                            def on_started(
+                                tid,
+                                holder=holder,
+                                task=task,
+                                timeout_sec=timeout_sec,
+                                emit_started=emit_started,
+                            ):
                                 with self._state_lock:
                                     holder["started"] = True
                                     if holder["ready"]:
@@ -1653,7 +1733,13 @@ class Session:
                                     else:
                                         holder["pending_events"].append(ev)
 
-                            def on_done(res, task=task, holder=holder, timeout_sec=timeout_sec):
+                            def on_done(
+                                res,
+                                task=task,
+                                holder=holder,
+                                timeout_sec=timeout_sec,
+                                queue_report=queue_report,
+                            ):
                                 with self._state_lock:
                                     if self._closed or self._stop.is_set():
                                         return

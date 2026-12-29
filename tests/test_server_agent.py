@@ -187,6 +187,7 @@ def test_stream_collects_delegation_and_suppresses_trailing_content(tmp_path, mo
     assert delegations == [
         {"name": "delegate_task", "task": "東京の天気", "timeout_sec": 120.0}
     ]
+    assert calls[0]["max_tokens"] == 1024
     assert calls[0]["tools"][0]["function"]["name"] == "delegate_task"
     assert calls[0]["tool_choice"] == "auto"
     assert len(calls) == 1
@@ -206,6 +207,7 @@ def test_stream_disabled_agent_does_not_attach_tools(tmp_path, monkeypatch):
     out = list(server.generate_reply_stream([], "こんにちは", delegations=delegations))
     assert out == ["やあ。"]
     assert delegations == []
+    assert calls[0]["max_tokens"] == 512
     assert "tools" not in calls[0]
     assert "tool_choice" not in calls[0]
 
@@ -1122,3 +1124,137 @@ def test_immediate_dispatch_orders_queued_started_log_done(tmp_path, monkeypatch
         tasks = [e for e in events if e.get("type") == "agent_task"]
         assert [e["status"] for e in tasks] == ["queued", "started", "done"]
         assert [e["id"] for e in tasks] == ["task-1", "task-1", "task-1"]
+
+
+def test_stream_tool_max_tokens_env_override(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    monkeypatch.setenv("AIZUCHI_LLM_TOOL_MAX_TOKENS", "2048")
+    calls = []
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        calls.append(json)
+        return FakeStreamResp(_tool_lines())
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    delegations = []
+    list(server.generate_reply_stream([], "調べて", delegations=delegations))
+    assert calls[0]["max_tokens"] == 2048
+    assert len(delegations) == 1
+
+
+def test_stream_parse_failure_skips_bad_call_keeps_valid(tmp_path, monkeypatch, caplog):
+    _auth(tmp_path, monkeypatch)
+
+    def handler(req):
+        return [
+            _chunk(
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_bad",
+                            "function": {
+                                "name": "delegate_task",
+                                "arguments": '{"task":"broken","timeout_sec":}',
+                            },
+                        },
+                        {
+                            "index": 1,
+                            "id": "call_ok",
+                            "function": {
+                                "name": "delegate_task",
+                                "arguments": '{"task":"有効な依頼","timeout_sec":60}',
+                            },
+                        },
+                    ]
+                }
+            ),
+            "data: [DONE]",
+        ]
+
+    _setup_ws(monkeypatch, FakeManager(), handler)
+    delegations = []
+    logging = __import__("logging")
+    with caplog.at_level(logging.WARNING):
+        list(server.generate_reply_stream([], "調べて", delegations=delegations))
+    assert delegations == [
+        {"name": "delegate_task", "task": "有効な依頼", "timeout_sec": 60.0}
+    ]
+    assert "JSONDecodeError" in caplog.text
+    assert "args_len=" in caplog.text and "tail=" in caplog.text
+
+
+def test_parallel_delegation_done_goals_do_not_cross(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+
+    def handler(req):
+        return [
+            _chunk({"content": "ちょっと調べてくるね。"}),
+            _chunk(
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_a",
+                            "function": {
+                                "name": "delegate_task",
+                                "arguments": '{"task":"天気","timeout_sec":300}',
+                            },
+                        },
+                        {
+                            "index": 1,
+                            "id": "call_b",
+                            "function": {
+                                "name": "delegate_task",
+                                "arguments": '{"task":"株価","timeout_sec":60}',
+                            },
+                        },
+                    ]
+                }
+            ),
+            "data: [DONE]",
+        ]
+
+    _setup_ws(monkeypatch, fake_mgr, handler)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        started = []
+        deadline = time.time() + 4.0
+        while time.time() < deadline and len(started) < 2:
+            msg = ws.receive_json()
+            if msg.get("type") == "agent_task" and msg.get("status") == "started":
+                started.append(msg)
+        assert [m["goal"] for m in started] == ["天気", "株価"]
+        subs = fake_mgr.submissions
+        subs[1]["on_done"]({"id": "task-2", "ok": True, "result": "株価結果", "error": "", "task": "株価"})
+        subs[0]["on_done"]({"id": "task-1", "ok": True, "result": "天気結果", "error": "", "task": "天気"})
+        sess = server._current
+        reps = [sess.report_q.get_nowait(), sess.report_q.get_nowait()]
+        assert [(r["id"], r["goal"], r["result"]) for r in reps] == [
+            ("task-2", "株価", "株価結果"),
+            ("task-1", "天気", "天気結果"),
+        ]
+    prompts = []
+
+    def fake_report_stream(history, text):
+        prompts.append(text)
+        yield "報告です。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_report_stream)
+    monkeypatch.setattr(
+        server, "synthesize_speech", lambda text: server.AUDIO_DIR / "test_say.wav"
+    )
+    for rep in reps:
+        sess = server.Session()
+        sess.active = True
+        sess.state = "listening"
+        monkeypatch.setattr(sess, "emit", lambda msg, log=True: None)
+        sess._handle_report(rep)
+        with sess._state_lock:
+            sess._stop.set()
+    assert "依頼: 株価" in prompts[0] and "株価結果" in prompts[0]
+    assert "依頼: 天気" in prompts[1] and "天気結果" in prompts[1]

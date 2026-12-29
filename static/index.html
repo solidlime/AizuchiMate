@@ -23,6 +23,8 @@
   .user { background: #1c3040; align-self: flex-end; max-width: 85%; }
   .assistant { background: #233d2f; max-width: 85%; }
   .bc { background: transparent; color: #8fb4cc; font-size: .85rem; padding: 0 4px; }
+  .user.partial { background: transparent; border: 1px dashed #4f7fa3; color: #cfe3f2; opacity: .85; }
+  .bc-chip { display: inline-block; margin: 0 3px; font-size: .75rem; color: #8fb4cc; background: #132330; border-radius: 999px; padding: 1px 7px; vertical-align: baseline; }
   .error { background: #4a1f1f; color: #ffb4b4; }
   #hint { color: #8fa6b8; font-size: .85rem; margin-top: 12px; }
   #agentPanel { margin-top: 16px; border: 1px solid #263a48; border-radius: 8px; background: #0b1015; overflow: hidden; font-family: "Cascadia Mono", Consolas, "Courier New", monospace; }
@@ -91,7 +93,7 @@
   const $agentStatus = document.getElementById("agentStatus");
   const $agentToggle = document.getElementById("agentToggle");
   let agentCollapsed = false;
-  const MAX_AGENT_PANES = 4;
+  const MAX_AGENT_PANES = 5;
   const PENDING_LOG_MAX = 200;
   const RESULT_MAX = 800;
   const agentTextRows = new Map();
@@ -99,7 +101,7 @@
   const agentFinished = new Set();
   const agentPanes = new Map();
   const agentQueued = new Map();
-  const agentPendingPanes = new Map(); // id -> { goal, logs, done } : started 済みだが 4 ペイン埋まりで未表示
+  const agentPendingPanes = new Map(); // id -> { goal, logs, done } : started 済みだが 5 ペイン埋まりで未表示
   const active = () => ws && ws.readyState === WebSocket.OPEN && capturing;
 
   let ws = null;
@@ -205,6 +207,95 @@
     div.textContent = text;
     $log.appendChild(div);
     div.scrollIntoView({ block: "end" });
+  }
+  let partialEl = null;
+  function clearPartial() {
+    if (!partialEl) return;
+    partialEl.el.remove();
+    partialEl = null;
+  }
+  function pushPartialTextSeg(text) {
+    const node = document.createElement("span");
+    node.textContent = text;
+    partialEl.flow.appendChild(node);
+    partialEl.segs.push({ kind: "text", node, text });
+  }
+  function updatePartialText(text) {
+    const segs = partialEl.segs;
+    const shown = segs.filter((s) => s.kind === "text").map((s) => s.text).join("");
+    if (!segs.length) {
+      pushPartialTextSeg(text);
+      return;
+    }
+    if (text.startsWith(shown)) {
+      const suffix = text.slice(shown.length);
+      const last = segs[segs.length - 1];
+      if (last.kind === "text") {
+        last.text += suffix;
+        last.node.textContent = last.text;
+      } else if (suffix) {
+        const leading = partialEl.rewritten && segs[0].kind === "text" ? segs[0] : null;
+        if (leading) {
+          leading.text += suffix;
+          leading.node.textContent = leading.text;
+        } else {
+          pushPartialTextSeg(suffix);
+        }
+      }
+      return;
+    }
+    for (const s of segs) if (s.kind === "text") s.node.remove();
+    const kept = segs.filter((s) => s.kind !== "text");
+    const node = document.createElement("span");
+    node.textContent = text;
+    const firstChip = kept.find((s) => s.kind === "chip");
+    if (firstChip) partialEl.flow.insertBefore(node, firstChip.node);
+    else partialEl.flow.appendChild(node);
+    partialEl.segs = [{ kind: "text", node, text }].concat(kept);
+    partialEl.rewritten = true;
+  }
+  function setPartial(text) {
+    const value = String(text || "");
+    if (!value) { clearPartial(); return; }
+    if (!partialEl) {
+      const el = document.createElement("div");
+      el.className = "line user partial";
+      const flow = document.createElement("span");
+      const prefix = document.createElement("span");
+      prefix.textContent = "あなた: ";
+      flow.appendChild(prefix);
+      el.appendChild(flow);
+      $log.appendChild(el);
+      partialEl = { el, flow, segs: [] };
+    }
+    updatePartialText(value);
+    partialEl.el.scrollIntoView({ block: "end" });
+  }
+  function finalizePartial(text) {
+    const value = String(text || "");
+    if (!partialEl) { addLine("user", "あなた: " + value); return; }
+    const el = partialEl.el;
+    updatePartialText(value);
+    el.className = "line user";
+    partialEl = null;
+  }
+  function addPartialChip(msg) {
+    if (!partialEl) return false;
+    const label = String(msg.text || msg.name || msg.code || "");
+    const elapsed = typeof msg.speech_elapsed_sec === "number" && Number.isFinite(msg.speech_elapsed_sec)
+      ? " +" + msg.speech_elapsed_sec.toFixed(1) + "s"
+      : "";
+    const chip = document.createElement("span");
+    chip.className = "bc-chip";
+    chip.textContent = "（" + label + elapsed + "）";
+    const src = msg.bc_source ?? "";
+    const cls = msg.text_class ?? msg.role ?? msg.name ?? "";
+    const prob = msg.p_bc ?? msg.text_prob;
+    chip.title = "source=" + src + " class=" + cls + " prob=" + (prob ?? "");
+    partialEl.flow.appendChild(chip);
+    partialEl.segs.push({ kind: "chip", node: chip });
+    partialEl.el.scrollIntoView({ block: "end" });
+    return true;
   }
   function setState(v) {
     const s = typeof v === "string" ? v : "idle";
@@ -496,6 +587,7 @@
   }
 
   function cleanupAudio() {
+    clearPartial();
     sessionToken += 1;
     capturing = false;
     if (currentAudio) {
@@ -585,9 +677,11 @@
           playing = false;
           lastPlayedKind = null;
           sessionToken += 1;
+          clearPartial();
           addLine("bc", "（割り込み）");
         }
-        else if (msg.type === "user_text") addLine("user", "あなた: " + msg.text);
+        else if (msg.type === "partial_text") setPartial(msg.text || "");
+        else if (msg.type === "user_text") finalizePartial(msg.text || "");
         else if (msg.type === "assistant_text") {
           if (msg.append) {
             const lines = $log.querySelectorAll(".line.assistant");
@@ -597,7 +691,8 @@
           } else addLine("assistant", "AI: " + msg.text);
         }
         else if (msg.type === "bc") {
-          addLine("bc", "（あいづち: " + (msg.text || msg.name || msg.code || "") + "）");
+          const bcLabel = msg.text || msg.name || msg.code || "";
+          if (!addPartialChip(msg)) addLine("bc", "（あいづち: " + bcLabel + "）");
           if (msg.clip) enqueue(msg.clip, "bc");
         } else if (msg.type === "say") {
           if (msg.url) enqueue(msg.url, "say");
@@ -606,6 +701,7 @@
         } else if (msg.type === "agent_log") {
           handleAgentLog(msg);
         } else if (msg.type === "error") {
+          clearPartial();
           addLine("error", "エラー: " + msg.message);
         }
       };
