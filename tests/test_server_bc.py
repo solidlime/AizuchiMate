@@ -816,7 +816,7 @@ def test_clip_route_accepts_c9_to_c16(monkeypatch, tmp_path):
     assert client.get("/clips/C0.wav").status_code == 404
 
 
-def test_bc_cooldown_default_0_9(monkeypatch, tmp_path):
+def test_bc_cooldown_default_0_7(monkeypatch, tmp_path):
     captured = {}
     orig = server.BcGate
 
@@ -836,12 +836,12 @@ def test_bc_cooldown_default_0_9(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
-    assert captured["cooldown_sec"] == pytest.approx(0.9)
+    assert captured["cooldown_sec"] == pytest.approx(0.7)
     assert captured["speech_window_sec"] == pytest.approx(0.8)
     assert captured["min_speech_sec"] == pytest.approx(1.0)
 
 
-def test_bc_timing_threshold_default_0_35(monkeypatch):
+def test_bc_timing_threshold_default_0_25(monkeypatch):
     monkeypatch.delenv("BC_TIMING_THRESHOLD", raising=False)
     captured = {}
 
@@ -851,10 +851,10 @@ def test_bc_timing_threshold_default_0_35(monkeypatch):
 
     monkeypatch.setattr(server, "MaaiBcEngine", SpyEngine)
     server._ORIGINAL_CREATE_BC_ENGINE()
-    assert captured["timing_threshold"] == pytest.approx(0.35)
+    assert captured["timing_threshold"] == pytest.approx(0.25)
 
 
-def test_bc_same_code_cooldown_default_6_0(monkeypatch, tmp_path):
+def test_bc_same_code_cooldown_default_4_0(monkeypatch, tmp_path):
     captured = {}
     orig = server.env_float_guarded
 
@@ -870,7 +870,7 @@ def test_bc_same_code_cooldown_default_6_0(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
-    assert captured["default"] == pytest.approx(6.0)
+    assert captured["default"] == pytest.approx(4.0)
 
 
 def test_bc_env_nan_values_fall_back_to_defaults(monkeypatch, tmp_path):
@@ -892,7 +892,7 @@ def test_bc_env_nan_values_fall_back_to_defaults(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
-    assert captured["cooldown_sec"] == pytest.approx(0.9)
+    assert captured["cooldown_sec"] == pytest.approx(0.7)
     assert captured["speech_window_sec"] == pytest.approx(0.8)
     assert captured["min_speech_sec"] == pytest.approx(1.0)
 
@@ -970,14 +970,16 @@ class FakeSignalEngine(FakeBcEngine):
         self._signals = []
         self.signal_every: int | None = None
         self._scount = 0
+        self.vap = {"p_now": [0.1, 0.2], "p_future": [0.3, 0.4], "vad": [0.5, 0.6]}
 
     def feed(self, samples):
         super().feed(samples)
         self._scount += 1
         if self.signal_every and self._scount % self.signal_every == 0:
+            vap = {k: list(v) for k, v in self.vap.items()}
             self._signals.append(
                 {
-                    "vap": {"p_now": [0.1, 0.2], "p_future": [0.3, 0.4], "vad": [0.5, 0.6]},
+                    "vap": vap,
                     "nod": {"p_bc": 0.7, "p_nod_short": 0.8, "p_nod_long": 0.9, "p_nod_long_p": 0.0},
                 }
             )
@@ -2596,3 +2598,165 @@ def test_endpoint_hold_records_hold_ms_in_timings(monkeypatch, tmp_path):
         assert m["timings"]["hold_ms"] >= 30
         assert m["timings"]["vad_silence_ms"] >= m["timings"]["hold_ms"]
         _drain_until_idle(ws)
+
+
+def test_endpoint_hold_vap_future_holds_without_partial_text(monkeypatch, tmp_path):
+    engine = FakeSignalEngine()
+    engine.signal_every = 1
+    engine.vap = {"p_now": [0.9, 0.1], "p_future": [0.6, 0.1], "vad": [0.9, 0.1]}
+    _setup(monkeypatch, tmp_path, engine)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        time.sleep(0.15)
+        engine.signal_every = None
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "thinking"]
+    holds = [m for m in msgs if m.get("type") == "endpoint_hold"]
+    assert holds and holds[0]["reason"] == "vap"
+    assert holds[0]["p_future"] == pytest.approx(0.6)
+    assert holds[0]["complete"] is None
+
+
+def test_endpoint_hold_vap_stale_does_not_hold(monkeypatch, tmp_path):
+    engine = FakeSignalEngine()
+    engine.signal_every = 1
+    engine.vap = {"p_now": [0.9, 0.1], "p_future": [0.6, 0.1], "vad": [0.9, 0.1]}
+    _setup(monkeypatch, tmp_path, engine)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    monkeypatch.setenv("ENDPOINT_HOLD_VAP_MAX_AGE_SEC", "0.05")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        time.sleep(0.15)
+        engine.signal_every = None
+        time.sleep(0.08)
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        seen = []
+        while True:
+            m = ws.receive_json()
+            seen.append(m)
+            if m.get("type") == "user_text":
+                break
+        _drain_until_idle(ws)
+    assert not [m for m in seen if m.get("type") == "endpoint_hold"]
+
+
+def test_endpoint_hold_vap_low_does_not_hold(monkeypatch, tmp_path):
+    engine = FakeSignalEngine()
+    engine.signal_every = 1
+    engine.vap = {"p_now": [0.1, 0.1], "p_future": [0.2, 0.1], "vad": [0.9, 0.1]}
+    _setup(monkeypatch, tmp_path, engine)
+    monkeypatch.setenv("VAD_SILENCE_SEC", "0.08")
+    monkeypatch.setenv("ENDPOINT_HOLD_MAX_SEC", "0.2")
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: None)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        for _ in range(3):
+            ws.send_bytes(_loud())
+        time.sleep(0.15)
+        engine.signal_every = None
+        for _ in range(3):
+            ws.send_bytes(_zero())
+        seen = []
+        while True:
+            m = ws.receive_json()
+            seen.append(m)
+            if m.get("type") == "user_text":
+                break
+        _drain_until_idle(ws)
+    assert not [m for m in seen if m.get("type") == "endpoint_hold"]
+
+
+def test_bc_vap_yield_suppresses_without_consuming_cooldown(monkeypatch, tmp_path):
+    engine = FakeSignalEngine()
+    engine.every = 1
+    engine.signal_every = 1
+    engine.vap = {"p_now": [0.8, 0.1], "p_future": [0.3, 0.9], "vad": [0.9, 0.1]}
+    _setup(monkeypatch, tmp_path, engine)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        time.sleep(0.1)
+        engine.vap = {"p_now": [0.8, 0.1], "p_future": [0.6, 0.1], "vad": [0.9, 0.1]}
+        ws.send_bytes(_loud())
+        time.sleep(0.1)
+        msgs = _drain_until_idle(ws)
+    bcs = [m for m in msgs if m.get("type") == "bc"]
+    assert len(bcs) == 1
+    assert bcs[0]["vap_p_now_user"] == pytest.approx(0.8)
+    assert bcs[0]["vap_p_future_user"] == pytest.approx(0.6)
+    assert bcs[0]["vap_p_future_assistant"] == pytest.approx(0.1)
+
+
+def test_new_vap_env_defaults_and_nan_guard(monkeypatch, tmp_path):
+    captured = {}
+    orig = server.env_float_guarded
+    names = {
+        "ENDPOINT_HOLD_VAP_MAX_AGE_SEC": 1.0,
+        "ENDPOINT_HOLD_VAP_PFUTURE": 0.35,
+        "ENDPOINT_HOLD_VAP_PNOW": 0.5,
+        "BC_VAP_MAX_AGE_SEC": 1.0,
+        "BC_VAP_YIELD_SUPPRESS": 0.5,
+        "BC_VAP_SPEAKING_MIN": 0.2,
+    }
+
+    def spy(name, default, *args, **kwargs):
+        value = orig(name, default, *args, **kwargs)
+        if name in names:
+            captured[name] = value
+        return value
+
+    for name in names:
+        monkeypatch.setenv(name, "nan")
+    monkeypatch.setattr(server, "env_float_guarded", spy)
+    _setup(monkeypatch, tmp_path)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _drain_until_idle(ws)
+    sess = server.Session()
+    sess.state = "listening"
+    sess._endpoint_hold_check()
+    for name, expected in names.items():
+        assert captured[name] == pytest.approx(expected), name
+
+
+def test_vap_cache_cleared_on_listening_departure():
+    sess = server.Session()
+    sess.state = "listening"
+    vap = {"p_now": [0.9, 0.1], "p_future": [0.8, 0.1], "vad": [0.9, 0.1]}
+    sess._vap_signal = vap
+    sess._vap_ts = time.monotonic()
+    with sess._state_lock:
+        sess._apply_state_locked("thinking")
+    assert sess._vap_signal is None
+    assert sess._vap_ts is None
+    with sess._state_lock:
+        sess._apply_state_locked("listening")
+        sess._vap_signal = vap
+        sess._vap_ts = time.monotonic()
+        sess._apply_state_locked("speaking")
+        sess._apply_state_locked("listening")
+        assert sess._vap_signal is None
+        assert sess._vap_ts is None
+    assert sess._fresh_vap_probs(time.monotonic(), 1.0) is None
+    emitted = []
+    sess.emit = lambda msg, log=True: emitted.append(msg)
+    assert sess._endpoint_hold_check() is False
+    assert emitted == []

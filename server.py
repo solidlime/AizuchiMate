@@ -688,7 +688,7 @@ def synthesize_speech(text: str) -> Path:
 
 
 def create_bc_engine():
-    return MaaiBcEngine(timing_threshold=float(os.environ.get("BC_TIMING_THRESHOLD", "0.35")))
+    return MaaiBcEngine(timing_threshold=float(os.environ.get("BC_TIMING_THRESHOLD", "0.25")))
 
 
 _ORIGINAL_CREATE_BC_ENGINE = create_bc_engine
@@ -917,6 +917,23 @@ def preload_workers() -> None:
                 LOG.warning("TTS preload failed: %s: %s", type(exc).__name__, exc)
 
 
+def _vap_probs(vap):
+    """Return (p_now_user, p_future_user, p_future_assistant) from a VAP dict."""
+    if not isinstance(vap, dict):
+        return None
+
+    def pick(key, idx):
+        seq = vap.get(key)
+        if not isinstance(seq, (list, tuple)) or len(seq) <= idx:
+            return None
+        try:
+            return float(seq[idx])
+        except (TypeError, ValueError):
+            return None
+
+    return (pick("p_now", 0), pick("p_future", 0), pick("p_future", 1))
+
+
 def create_text_bc_model():
     return get_text_bc_model()
 
@@ -977,6 +994,8 @@ class Session:
         self._partial_buf = PartialAudioBuffer()
         self._partial_text: str | None = None
         self._partial_ts: float | None = None
+        self._vap_signal: dict | None = None
+        self._vap_ts: float | None = None
         self._partial_emit_text: str = ""
         self._partial_emit_ts: float = 0.0
         self._text_bc_model = None
@@ -1086,20 +1105,49 @@ class Session:
                     return str(msg["content"])
         return None
 
+    def _fresh_vap_probs(self, now: float, max_age: float):
+        with self._state_lock:
+            if self.state != "listening":
+                return None
+            vap = self._vap_signal
+            ts = self._vap_ts
+        if vap is None or ts is None or (now - ts) > max_age:
+            return None
+        return _vap_probs(vap)
+
     def _endpoint_hold_check(self) -> bool:
         with self._state_lock:
             if self.state != "listening":
                 return False
-        partial = self._fresh_partial_text(time.monotonic())
+        now = time.monotonic()
+        vap_max_age = env_float_guarded("ENDPOINT_HOLD_VAP_MAX_AGE_SEC", 1.0, min_value=0.0)
+        vap_pfuture = env_float_guarded(
+            "ENDPOINT_HOLD_VAP_PFUTURE", 0.35, min_value=0.0, max_value=1.0
+        )
+        vap_pnow = env_float_guarded(
+            "ENDPOINT_HOLD_VAP_PNOW", 0.5, min_value=0.0, max_value=1.0
+        )
+        p_now = None
+        p_future = None
+        vap_hold = False
+        vap_probs = self._fresh_vap_probs(now, vap_max_age)
+        if vap_probs is not None:
+            p_now, p_future, _ = vap_probs
+            if (p_future is not None and p_future >= vap_pfuture) or (
+                p_now is not None and p_now >= vap_pnow
+            ):
+                vap_hold = True
+        partial = self._fresh_partial_text(now)
         usable = usable_partial_text(partial, 2)
-        if not usable:
-            return False
         reason = None
         complete = None
-        stripped = _ENDPOINT_HOLD_TRAIL_RE.sub("", usable)
-        if stripped and _ENDPOINT_HOLD_SUFFIX_RE.search(stripped):
-            reason = "suffix"
-        else:
+        if usable:
+            stripped = _ENDPOINT_HOLD_TRAIL_RE.sub("", usable)
+            if stripped and _ENDPOINT_HOLD_SUFFIX_RE.search(stripped):
+                reason = "suffix"
+        if reason is None and vap_hold:
+            reason = "vap"
+        if reason is None and usable:
             model = self._text_bc_model
             if model is not None:
                 try:
@@ -1122,6 +1170,8 @@ class Session:
                 "type": "endpoint_hold",
                 "reason": reason,
                 "complete": complete,
+                "p_future": p_future,
+                "p_now": p_now,
             }
         )
         return True
@@ -1157,8 +1207,12 @@ class Session:
         self.state = new_state
         if new_state == "listening":
             self._vad_reset.set()
+            self._vap_signal = None
+            self._vap_ts = None
         elif old_state == "listening":
             self._reset_partial_locked()
+            self._vap_signal = None
+            self._vap_ts = None
         return True
 
     def _handle_json(self, text: str) -> None:
@@ -1210,7 +1264,7 @@ class Session:
         )
         self._turn_detector = detector
         gate = BcGate(
-            cooldown_sec=env_float_guarded("BC_COOLDOWN_SEC", 0.9, min_value=0.0),
+            cooldown_sec=env_float_guarded("BC_COOLDOWN_SEC", 0.7, min_value=0.0),
             speech_window_sec=env_float_guarded("BC_SPEECH_WINDOW_SEC", 0.8, min_value=0.0),
             min_speech_sec=env_float_guarded("BC_MIN_SPEECH_SEC", 1.0, min_value=0.0),
         )
@@ -1224,7 +1278,14 @@ class Session:
         last_signal: float | None = None
         aec = EchoCanceller()
         engine = self.engine
-        same_code_cooldown_sec = env_float_guarded("BC_SAME_CODE_COOLDOWN_SEC", 6.0, min_value=0.0)
+        same_code_cooldown_sec = env_float_guarded("BC_SAME_CODE_COOLDOWN_SEC", 4.0, min_value=0.0)
+        vap_max_age = env_float_guarded("BC_VAP_MAX_AGE_SEC", 1.0, min_value=0.0)
+        vap_yield_suppress = env_float_guarded(
+            "BC_VAP_YIELD_SUPPRESS", 0.5, min_value=0.0, max_value=1.0
+        )
+        vap_speaking_min = env_float_guarded(
+            "BC_VAP_SPEAKING_MIN", 0.2, min_value=0.0, max_value=1.0
+        )
         text_min_chars = int(env_float_guarded("BC_TEXT_MIN_CHARS", 4, min_value=0))
         last_bc: float | None = None
         last_code: str | None = None
@@ -1399,6 +1460,13 @@ class Session:
                     pending_ts.clear()
                 if signals:
                     now = time.monotonic()
+                    latest_sig = signals[-1]
+                    vap = latest_sig.get("vap") if isinstance(latest_sig, dict) else None
+                    if isinstance(vap, dict) and vap:
+                        with self._state_lock:
+                            if self.state == "listening":
+                                self._vap_signal = vap
+                                self._vap_ts = now
                     if last_signal is None or (now - last_signal) >= signal_interval:
                         with self._state_lock:
                             sig_ok = self.active and self.state == "listening"
@@ -1425,6 +1493,7 @@ class Session:
                     continue
                 if infos:
                     now = time.monotonic()
+                    vap_probs = self._fresh_vap_probs(now, vap_max_age)
                     for info in infos:
                         try:
                             anchor = now
@@ -1442,6 +1511,25 @@ class Session:
                             if not (CLIPS_DIR / f"{code}.wav").is_file():
                                 LOG.warning("BC clip missing: %s", code)
                                 continue
+                            if vap_probs is not None:
+                                p_now_u, p_future_u, p_future_a = vap_probs
+                                if p_future_a is not None and p_future_a >= vap_yield_suppress:
+                                    LOG.debug(
+                                        "BC suppressed by VAP yield: p_future_assistant=%.3f",
+                                        p_future_a,
+                                    )
+                                    continue
+                                if (
+                                    p_now_u is not None
+                                    and p_now_u < vap_speaking_min
+                                    and (p_future_u is None or p_future_u < vap_yield_suppress)
+                                ):
+                                    LOG.debug(
+                                        "BC suppressed by VAP terminal: p_now_user=%.3f p_future_user=%s",
+                                        p_now_u,
+                                        p_future_u,
+                                    )
+                                    continue
                             if gate.should_emit(
                                 state=self.get_state(),
                                 now=anchor,
@@ -1530,6 +1618,14 @@ class Session:
                                 msg["acoustic_name"] = bc["name"]
                                 msg["acoustic_role"] = bc["role"]
                                 msg["acoustic_p_bc"] = bc["p_bc"]
+                                if vap_probs is not None:
+                                    p_now_u, p_future_u, p_future_a = vap_probs
+                                    if p_now_u is not None:
+                                        msg["vap_p_now_user"] = round(p_now_u, 4)
+                                    if p_future_u is not None:
+                                        msg["vap_p_future_user"] = round(p_future_u, 4)
+                                    if p_future_a is not None:
+                                        msg["vap_p_future_assistant"] = round(p_future_a, 4)
                                 if text_info is not None:
                                     msg["text_class"] = text_info["class"]
                                     msg["text_prob"] = round(float(text_info["prob"]), 4)

@@ -7,7 +7,7 @@
 - `server.py` — FastAPI サーバー。`/` (UI)、`/ws` (WebSocket)、`/clips/C1..C16.wav`、`/audio/<id>.wav`
 - `aizuchi/audio.py` — PCM16⇔float32、RMS、発話ターン検出 (VAD境界)
 - `aizuchi/aec.py` — 再生信号参照のエコーキャンセル (バルク遅延推定 + サブブロック NLMS、numpy のみ)
-- `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話開始から `BC_MIN_SPEECH_SEC=1.0` 秒経過 + 発話中 + クールダウン; サーバ既定は `BC_COOLDOWN_SEC=0.9` / `BC_SPEECH_WINDOW_SEC=0.8`)
+- `aizuchi/maai_bc.py` — MaAI bc_type ver3 ラッパー、BCゲート (listening + 発話開始から `BC_MIN_SPEECH_SEC=1.0` 秒経過 + 発話中 + クールダウン; サーバ既定は `BC_COOLDOWN_SEC=0.7` / `BC_SPEECH_WINDOW_SEC=0.8`)
 - `aizuchi/text_bc.py` — 文脈 BC 判定 (modernbert-ja-70m-aizuchi ONNX)。発話中 0.5s ごとの部分 STT + 直前のアシスタント発話から相槌クラスを判定しクラス専用クリップ C9..C16 等 (mapping は `TEXT_BC_CLIP`: understand=C9, empathy=C10, work=C11, agree=C12, cheer=C13, surprise=C14, correct=C15, check=C16, flow/hold=C1, ack=C4, think=C7) を差し替え (`none` 高確信・`complete >= BC_TEXT_COMPLETE_MAX` は抑制、低確信は中立 C1「うん。」、発話途中の work/check/agree/correct/ack/think は `complete < BC_TEXT_MID_COMPLETE` なら抑制、部分テキスト無し・モデル不在/例外は許可コード (C1/C2/C3/C5/C6/C8) の MaAI 音響クラスにフォールバック)
 - `aizuchi/nous.py` — Nous サーバからヘルタ人格 prompt (TTL 600s キャッシュ) と search injection (recall) を取得。失敗時はローカル fallback / 空文字で会話を止めない
 - `aizuchi/stt.py` — STT バックエンド選択 (speechcpp 常駐ワーカー / faster-whisper、既定 speechcpp)
@@ -38,13 +38,13 @@ STT は既定で speech.cpp ワーカーの `haas-ja-v1.5:q8_0` (日本語専用
 
 ### MaAI モデル
 
-既定は単一の `Maai(mode="bc_type")` (bc_type v3 medium)。`MAAI_COMBINED=1` で `MaaiMultiple` の 3 モデル同時構成 (bc_type v3 medium (22ms) + VAP v3 medium (22ms) + nod normal-ver2 (~20ms)) を有効にできる。VAP/nod の出力は現状 `signals` イベント (JSONL ログのみ、UI/判定では未使用) にしか使わず、CPU が約 3 倍 (combined 実測約 4.7 コア / RTF 0.75、bc 単体 OMP=2・MIMI=2 で約 1.5 コア / RTF 0.38) で 80ms 予算に余裕がないため、既定を単体にしている (avatar で nod を使う段階で戻す)。combined の 3 モデルは `device=cpu`、`frame_rate=12.5` (80ms/frame)、`context_len_sec=20`。必要な `vendor/maai_models/` のファイル:
+既定は `MaaiMultiple` の 3 モデル同時構成 (bc_type v3 medium (22ms) + VAP v3 medium (22ms) + nod normal-ver2 (~20ms))。`MAAI_COMBINED=0` で従来の単一 `Maai(mode="bc_type")` になる。VAP の `p_now`/`p_future` は `signals` イベントに加えて、ターン終了保留 (endpoint hold) と BC の yield 抑制 (ヘルタが話す番なら相槌を控える) に使う。トレードオフとして CPU が約 3 倍 (combined 実測約 4.7 コア / RTF 0.75、bc 単体 OMP=2・MIMI=2 で約 1.5 コア / RTF 0.38) かかり 80ms 予算に余裕がないので、重い環境では `MAAI_COMBINED=0` に落とす。combined の 3 モデルは `device=cpu`、`frame_rate=12.5` (80ms/frame)、`context_len_sec=20`。必要な `vendor/maai_models/` のファイル:
 
 - `vap_bc_type_v3_medium_jp.pt` (bc_type、`MAAI_LOCAL_MODEL` で上書き可)
 - `vap_v3_medium_mc_jp.pt` (vap、`MAAI_VAP_MODEL` で上書き可)
 - `vap-nod_mimi_state_dict_erica_12.5hz_20000msec.pt` (nod、`MAAI_NOD_MODEL` で上書き可)
 
-3 ファイルのいずれかが無い場合は warning を出して単一 `Maai(mode="bc_type")` にフォールバックする。combined の 3 モデルは medium 固定なので、`MAAI_LOCAL_MODEL` / `MAAI_VAP_MODEL` で上書きする場合も medium チェックポイントを指定すること。ロードは 15 秒前後 (HF キャッシュ済み; 初回 DL 時はもう少し長い)、推論は 1 frame (80ms 音声) あたり実測 mean 67.9 / median 63.0 / max 172ms (CPU)。`MAAI_COMBINED=1` を指定すると combined 構成になる (`MAAI_SIZE` / `MAAI_NEMOTRON_DIR` 等の単体設定はそのまま効く)。
+3 ファイルのいずれかが無い場合は warning を出して単一 `Maai(mode="bc_type")` にフォールバックする。combined の初期化が例外で失敗した場合も warning を出して単一構成で起動を続ける。combined の 3 モデルは medium 固定なので、`MAAI_LOCAL_MODEL` / `MAAI_VAP_MODEL` で上書きする場合も medium チェックポイントを指定すること。ロードは 15 秒前後 (HF キャッシュ済み; 初回 DL 時はもう少し長い)、推論は 1 frame (80ms 音声) あたり実測 mean 67.9 / median 63.0 / max 172ms (CPU)。`MAAI_COMBINED=0` を指定すると単一構成になる (`MAAI_SIZE` / `MAAI_NEMOTRON_DIR` 等の単体設定はそのまま効く)。
 
 単一モデル (既定) の既定は `size=medium` / `device=cpu`。PyTorch スレッドは `MAAI_TORCH_THREADS` (既定 2) で cap し (`OMP_NUM_THREADS`/`MKL_NUM_THREADS` も同値で setdefault、`torch.set_num_threads` / inter-op 1)、Mimi ONNX の intra-op は `MAAI_MIMI_THREADS` (既定 2)、Nemotron は `MAAI_NEMOTRON_THREADS` (既定 2) を使う。`vendor/maai_models/vap_bc_type_v3_medium_jp.pt` が存在すれば `local_model` として読み込む (オフライン可)。無い場合は maai が HF から自動 DL する。チェックポイントは `maai-kyoto/vap_bc_type_jp` の `vap_bc_type_v3_medium_jp.pt` を配置する。
 
@@ -139,14 +139,20 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `ENDPOINT_HOLD_ENABLED` | `1` | `0` でターン終了保留 (endpoint hold) を無効化 |
 | `ENDPOINT_HOLD_MAX_SEC` | `2.5` | 発話途中と判定したとき無音 `VAD_SILENCE_SEC` 超過後さらに待つ最大時間 (0 で無効) |
 | `ENDPOINT_HOLD_COMPLETE_MAX` | `0.5` | 文脈 BC の `complete` がこれ未満なら発話途中として保留 (0..1) |
+| `ENDPOINT_HOLD_VAP_MAX_AGE_SEC` | `1.0` | VAP による保留判定に使う最新 VAP の鮮度 (秒) |
+| `ENDPOINT_HOLD_VAP_PFUTURE` | `0.35` | ユーザーが次も話す確率 `p_future[0]` がこれ以上なら保留 (0..1) |
+| `ENDPOINT_HOLD_VAP_PNOW` | `0.5` | ユーザーが現在発話中の確率 `p_now[0]` がこれ以上なら保留 (0..1) |
 | `BARGEIN_THRESHOLD` | `0.03` | barge-in 判定の RMS 閾値 |
 | `BARGEIN_MIN_SPEECH_SEC` | `0.4` | barge-in とみなす連続音声の長さ |
 | `BARGEIN_DEADTIME_SEC` | `0.4` | barge-in で flush した後、残留エコーが抜けるまで VAD/TurnDetector/BC/barge-in を止める時間 |
-| `BC_COOLDOWN_SEC` | `0.9` | BC の最小間隔 |
+| `BC_COOLDOWN_SEC` | `0.7` | BC の最小間隔 |
 | `BC_SPEECH_WINDOW_SEC` | `0.8` | 直近この秒数以内にユーザー発話 (RMS>threshold) がある時だけ BC を出す (句間ポーズを拾う窓) |
 | `BC_MIN_SPEECH_SEC` | `1.0` | 発話開始 (VAD 音声開始) からこの秒数未満では BC を出さない (0 で無効) |
-| `BC_SAME_CODE_COOLDOWN_SEC` | `6.0` | 直前と同じ BC コードの連発を抑制する間隔 (0 で無効) |
-| `BC_TIMING_THRESHOLD` | `0.35` | `interpret_bc_type` の `timing_threshold` |
+| `BC_SAME_CODE_COOLDOWN_SEC` | `4.0` | 直前と同じ BC コードの連発を抑制する間隔 (0 で無効) |
+| `BC_TIMING_THRESHOLD` | `0.25` | `interpret_bc_type` の `timing_threshold` |
+| `BC_VAP_MAX_AGE_SEC` | `1.0` | BC の VAP ゲートに使う最新 VAP の鮮度 (秒) |
+| `BC_VAP_YIELD_SUPPRESS` | `0.5` | システムが次に話す確率 `p_future[1]` がこれ以上なら BC を抑制 (クールダウン非消費、0..1) |
+| `BC_VAP_SPEAKING_MIN` | `0.2` | ユーザー発話中 (`p_now[0]`) の下限。未満かつ継続予測も低ければ終端扱いで抑制 (0..1) |
 | `BC_TEXT` | `1` | `0` で文脈 BC (modernbert-ja-70m-aizuchi) と部分 STT スレッドを無効化 |
 | `BC_TEXT_MODEL_DIR` | `vendor/modernbert_aizuchi` | 文脈 BC モデルディレクトリ (`aizuchi.int8.onnx` / `tokenizer.json` / `labels.json`) |
 | `BC_TEXT_MIN_CONF` | `0.40` | 文脈 BC 判定の最低確信度 (未満は中立 C1「うん。」/ `bc_source=lowconf`) |
@@ -159,7 +165,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `BC_TEXT_MAX_AGE_SEC` | `2.5` | 部分 STT 結果を有効とみなす鮮度 (秒、snapshot 時刻基準) |
 | `BC_TEXT_PARTIAL_TIMEOUT_SEC` | `2.0` | 部分 STT 1回のタイムアウト。超えたらその回はスキップ (再起動・フォールバックなし) |
 | `BC_TEXT_THREADS` | `2` | 文脈 BC ONNX の intra-op スレッド数 (inter=1 固定) |
-| `MAAI_COMBINED` | `0` | `1` で bc_type+vap+nod の 3 モデル同時 (`MaaiMultiple`)、`0` (既定) で単一 bc_type |
+| `MAAI_COMBINED` | `1` | `1` (既定) で bc_type+vap+nod の 3 モデル同時 (`MaaiMultiple`)、`0` で単一 bc_type |
 | `MAAI_SIZE` | `medium` | MaAI サイズ (`medium+` も可、単一モデル時) |
 | `MAAI_DEVICE` | `cpu` | MaAI デバイス |
 | `MAAI_LOCAL_MODEL` | (medium は `vendor/maai_models/vap_bc_type_v3_medium_jp.pt` があれば自動) | ローカルチェックポイント (bc_type) |
@@ -237,12 +243,12 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - 割り込み会話 (barge-in): `speaking` 中のみ mic フレームを ring buffer に保持する (`thinking` 中は TTS が鳴っていないため割り込まない)。RMS > `BARGEIN_THRESHOLD` の連続音声が `BARGEIN_MIN_SPEECH_SEC` 以上に達したら、`_gen` を進めて旧ターンを無効化し、`flush` → `state:listening` を emit する。拾った発話フレームは ring buffer から VAD に push し直し、そのまま新しい user turn として処理する。クライアントは `flush` 受信で再生中の音声とキューを破棄し (`playback_done` は送らない)、ログに「（割り込み）」を出す。
 - エコーキャンセル: クライアントは再生開始時に `playback_start` (`url`, `kind`) を送り、サーバは WAV (`/clips/<name>` / `/audio/<name>`) を 16kHz mono float32 で参照として `EchoCanceller` に渡す。解析ループはマイクフレームを常に `EchoCanceller.process` に通した後の音声を VAD / TurnDetector / BC engine / barge-in 判定に使う。参照が無い・終了後はバイパス。barge-in 発火で `stop_reference()` して `BARGEIN_DEADTIME_SEC` のデッドタイムに入り、その間のフレームは VAD/TurnDetector/BC/barge-in に入れない (BC engine にはゼロを feed)。
 - LLM 応答は LiteLLM の SSE (`stream: true`) を文単位で処理し、最初の文が届いた時点で `assistant_text` → `state:speaking` → TTS → `say` を出す。文分割は既存 `split_sentences` と同じ `。！？!?\n` を区切りとし、yield した文の連結は `_limit_llm_text` と等価 (文間の空白・改行は落とす)、最大 3 文でストリームを閉じる。中断チェックは文境界のみ (次の SSE delta 待ちの間は barge-in 後も次ターンを取り出せず read timeout 60s まで待ちうる)。`reasoning_content` は発話に使わない。ストリームで content が 1 文字も得られず 2 回失敗したら既存の非ストリーム `generate_reply` にフォールバックする。`assistant_text` は文単位で複数回 emit され、2 文目以降は `append: true` が付く (クライアントは直前の AI 行に連結)。
-- サーバ→クライアント JSON イベント: `state`, `bc`, `signals`, `user_text`, `partial_text`, `assistant_text`, `say`, `flush`, `error`。`partial_text` は部分 STT の途中結果 (空文字はクリア、会話ログには保存しない)。通常の発話終了では空を送らず `user_text` 受信で途中行を確定バブルに昇格し、STT dropped・無音/雑音のターン終了・barge-in・stop/flush・state リセット・close では空文字でクリアする。`signals` は combined モード時のみ、`listening` かつ active の間 `VAP_NOD_EVENT_INTERVAL_SEC` 間隔で最新フレームの vap (`p_now`/`p_future`/`vad` 各2話者) と nod (`p_bc`/`p_nod_short`/`p_nod_long`/`p_nod_long_p`) を載せる。
-- BC は `listening` かつ直近 `BC_SPEECH_WINDOW_SEC` (既定 0.8s) 以内にユーザー発話 (RMS>threshold) があり、前回 BC から `BC_COOLDOWN_SEC` (既定 0.9s) 以上経過している時のみ `bc` イベントを送る。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms`, `bc_source` (`text`/`acoustic`/`lowconf`; 抑制判定は `acoustic_suppress`/`text_mid_suppress`/`text_complete`/`text_suppress`), `speech_elapsed_sec`, `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` を含み、文脈モデルが判定に使われた場合は `partial_text` も付く。発話開始から `BC_MIN_SPEECH_SEC` (既定 1.0s) 未満は発火せず、直前と同一コードは `BC_SAME_CODE_COOLDOWN_SEC` (既定 6.0s) 連発を抑制する。文脈モデルが判定に使われた場合は `text_class`, `text_prob`, `text_complete` も付く。text 差し替え時は `name`/`role`/`p_bc` も差し替え後のクリップに揃え (`name`=`role`=text クラス名、`p_bc`=その確率)、非 text (acoustic / lowconf) では `name`/`role`/`p_bc` は従来通り MaAI 音響のもの。元の MaAI 音響値は常に `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` に付く。サーバは音声を合成せずパスだけを送る。
+- サーバ→クライアント JSON イベント: `state`, `bc`, `signals`, `user_text`, `partial_text`, `assistant_text`, `say`, `flush`, `error`。`partial_text` は部分 STT の途中結果 (空文字はクリア、会話ログには保存しない)。通常の発話終了では空を送らず `user_text` 受信で途中行を確定バブルに昇格し、STT dropped・無音/雑音のターン終了・barge-in・stop/flush・state リセット・close では空文字でクリアする。`signals` は combined モード時のみ、`listening` かつ active の間 `VAP_NOD_EVENT_INTERVAL_SEC` 間隔で最新フレームの vap (`p_now`/`p_future`/`vad` 各2話者) と nod (`p_bc`/`p_nod_short`/`p_nod_long`/`p_nod_long_p`) を載せる。最新 vap は emit 間隔と無関係にセッションへ保存され、endpoint hold と BC の VAP ゲートに使う。
+- BC は `listening` かつ直近 `BC_SPEECH_WINDOW_SEC` (既定 0.8s) 以内にユーザー発話 (RMS>threshold) があり、前回 BC から `BC_COOLDOWN_SEC` (既定 0.7s) 以上経過している時のみ `bc` イベントを送る。VAP が新鮮 (`BC_VAP_MAX_AGE_SEC` 以内) なとき、`p_future[1]` (ヘルタが次に話す確率) が `BC_VAP_YIELD_SUPPRESS` 以上ならターンを譲ろうとしているので抑制し (クールダウン非消費)、`p_now[0]` が `BC_VAP_SPEAKING_MIN` 未満かつ `p_future[0]` も低ければ終端扱いで抑制する。VAP がある場合は `bc` イベントに `vap_p_now_user` / `vap_p_future_user` / `vap_p_future_assistant` を付ける (VAP なしならキーなし)。イベントは `code`, `name`, `role`, `clip` (事前生成 WAV のパス), `p_bc`, `latency_ms`, `bc_source` (`text`/`acoustic`/`lowconf`; 抑制判定は `acoustic_suppress`/`text_mid_suppress`/`text_complete`/`text_suppress`), `speech_elapsed_sec`, `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` を含み、文脈モデルが判定に使われた場合は `partial_text` も付く。発話開始から `BC_MIN_SPEECH_SEC` (既定 1.0s) 未満は発火せず、直前と同一コードは `BC_SAME_CODE_COOLDOWN_SEC` (既定 4.0s) 連発を抑制する。文脈モデルが判定に使われた場合は `text_class`, `text_prob`, `text_complete` も付く。text 差し替え時は `name`/`role`/`p_bc` も差し替え後のクリップに揃え (`name`=`role`=text クラス名、`p_bc`=その確率)、非 text (acoustic / lowconf) では `name`/`role`/`p_bc` は従来通り MaAI 音響のもの。元の MaAI 音響値は常に `acoustic_code`/`acoustic_name`/`acoustic_role`/`acoustic_p_bc` に付く。サーバは音声を合成せずパスだけを送る。
 - Nous 連携: system メッセージ = `persona_prompt()` (プロセス内で TTL 600s キャッシュ、期限切れで再取得。失敗時はローカル fallback を TTL 内キャッシュし次回再取得) + 音声スタイル指示 + delegate 指示。ユーザーターンごとに `recall(user_text)` を 1 回呼び、結果があれば LLM に渡す最後の user メッセージ末尾に【回想（Nous）】ブロックとしてタスク状況ブロックと同じ場所に添付する (system には入れず、`history` にも保存しない)。失敗・タイムアウトは握りつぶして通常応答を続ける。
 - 解析スレッドはキュー待ちで寝ずに非ブロッキング poll (hot 時 5ms / 待機時 10ms) で MaAI 結果を拾う (Windows のブロッキング timeout による ~15ms 遅延を回避)。`engine` 無し/待機中も必ず sleep し、例外は info 単位・ループ単位でログして継続する。
 - `start`/`stop` は世代カウンタ `_gen` を進め、旧世代のターンは STT/LLM/TTS の各チェックポイントと `speaking` 遷移・`say` emit・history 更新を同じロック下で拒否される。一方サブエージェントのタスク (進捗 `agent_log` / 完了レポート) はターン世代ではなく WS セッションの生存に紐づき、barge-in・stop/start では破棄しない (WS 切断・evict・`close()` でのみ破棄)。`stop` 中や非 `listening` 時に届いたレポート、および生成中でまだ emit を始めていないレポートは `report_q` に戻して待ち、`emit` 開始後の barge-in は途中終了して再キューしない。
-- ターン終了保留 (endpoint hold): 無音が `VAD_SILENCE_SEC` に達した時点で部分テキストの文末が接続表現 (けど/ので/から/くて/… 等) か、文脈 BC の `complete` が `ENDPOINT_HOLD_COMPLETE_MAX` 未満なら、ターンを確定せず最大 `ENDPOINT_HOLD_MAX_SEC` まで無音を蓄積する (保留中に発話が再開すれば同一発話として継続、保留上限で確定)。判定は保留候補ごとに1回だけ行い、`endpoint_hold` イベント (reason/complete のみ、部分テキストは含めない) をログに残す。保留中も BC ゲートの音声アンカーは保留フレームで更新する (`t_speech_end` は最後の発話フレームのまま)。保留で確定したターンの timings には `hold_ms` (保留開始〜確定) を追加し、`vad_silence_ms` は保留待ちを含む。モデル未ロード時は `complete` 判定をスキップし、保留判定内でモデルをロードしない。
+- ターン終了保留 (endpoint hold): 無音が `VAD_SILENCE_SEC` に達した時点で部分テキストの文末が接続表現 (けど/ので/から/くて/… 等) か、鮮度 `ENDPOINT_HOLD_VAP_MAX_AGE_SEC` 以内の VAP で `p_future[0]` が `ENDPOINT_HOLD_VAP_PFUTURE` 以上 (または `p_now[0]` が `ENDPOINT_HOLD_VAP_PNOW` 以上) か、文脈 BC の `complete` が `ENDPOINT_HOLD_COMPLETE_MAX` 未満なら、ターンを確定せず最大 `ENDPOINT_HOLD_MAX_SEC` まで無音を蓄積する (保留中に発話が再開すれば同一発話として継続、保留上限で確定)。判定の優先順は suffix → vap → complete。判定は保留候補ごとに1回だけ行い、`endpoint_hold` イベント (`reason`: `suffix`/`vap`/`complete`、`complete`/`p_future`/`p_now`、部分テキストは含めない) をログに残す。保留中も BC ゲートの音声アンカーは保留フレームで更新する (`t_speech_end` は最後の発話フレームのまま)。保留で確定したターンの timings には `hold_ms` (保留開始〜確定) を追加し、`vad_silence_ms` は保留待ちを含む。モデル未ロード時は `complete` 判定をスキップし、保留判定内でモデルをロードしない。
 - 文脈 BC: 部分テキストは `normalize_text` 後の文字数が `BC_TEXT_MIN_CHARS` (既定 4) 未満なら使わない (`うーん` 等の短い相槌で文脈モデルを走らせない)。`listening` 中、直近 0.8s 以内に音声がある間だけ AEC 済みフレームを `PartialAudioBuffer` に貯め、別スレッドが `BC_TEXT_PARTIAL_INTERVAL_SEC` ごとにバッファ revision が進んだ時だけ `transcribe_partial` (speechcpp ワーカーの非ブロッキング軽量経路、リトライ・再起動・faster-whisper フォールバックなし、最大 `BC_TEXT_PARTIAL_TIMEOUT_SEC`) で部分文字起こしする。BC emit 直前に `TextBcModel.classify(partial_text, prev=直前のassistant発話)` → `resolve_text_bc` でクラスをクラス専用クリップ (C9..C16 等) に差し替え、差し替え後のクリップ実在も確認する。`complete >= BC_TEXT_COMPLETE_MAX` は `text_complete` として先に抑制し (低確信でも音響フォールバックしない)、`none` 高確信と併せて emit せずクールダウンも消費しない。部分テキストは発話ごとの世代 `_partial_epoch` で管理し、発話確定・barge-in・非 listening・start/stop 遷移でも世代を進めてクリアする (transcribe 中に clear された古い結果は破棄、鮮度は snapshot 時刻基準)。モデルは `Session.run()` でバックグラウンド先読みし、解析ループをブロックしない。発話確定・barge-in・非 listening・鮮度切れ・モデル不在/例外・部分テキストの不在は音響フォールバック。低確信 (`prob < BC_TEXT_MIN_CONF`) は音響クラスへ戻さず中立 C1「うん。」(`bc_source=lowconf`) にする。部分テキスト無し・モデル不在/例外・未知クラス等の音響フォールバックは C1/C2/C3/C5/C6/C8 のみ許可し、それ以外のコードは `acoustic_suppress` で emit しない (クールダウンも消費しない)。発話途中クラス (work/check/agree/correct/ack/think) は `complete >= BC_TEXT_MID_COMPLETE` でない限り `text_mid_suppress` で抑制し、既にテキスト差し替え済みでも部分テキストが短くなれば未差し替え扱いに戻す。`partial_text` は `PARTIAL_TEXT_EMIT_SEC` 間隔で WS に流し、画面ではユーザー行を点線の途中表示にし、BC チップで発火したあいづちを表示する。部分 STT スレッドは `BC_TEXT=0`・モデル不在・speechcpp 以外・pytest 中 (`PYTEST_CURRENT_TEST`) は起動せず、バッファ push も行わない。env 値が不正 (非数値/NaN/inf/範囲外) のときは既定値に丸める。
 - BC は `C1..C16` の範囲外やクリップ未存在なら emit しない。`/ws` は Origin が `http://127.0.0.1:8765` / `http://localhost:8765` (ポート込み) 以外なら拒否 (Origin 無しは許可、HTTP は `X-Content-Type-Options: nosniff`)。新しいタブで接続すると既存セッションを追い出して新しい方を採用し、前のタブの WebSocket は close code 4001 で切られる。旧セッションの後片付け (close / engine.close) が終わってから新セッションを開始する。
 - TTS の `_tts_lock` はインスタンス生成のみを保護し、合成の直列化は各バックエンド (`SpeechCppTts` / `IrodoriTts`) の `_lock` が行う。WS の `close()` はスレッド join を `asyncio.to_thread` で行い event loop を止めない。
@@ -312,12 +318,12 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `tests/test_aec.py` — 遅延エコー除去 (ERLE 10dB 以上)・二重発話の保持・参照なし/停止後バイパス
 - `tests/test_stt_filter.py` — Whisper segment フィルタ (no_speech/logprob/compression_ratio/幻聴フレーズ/通常採用/閾値 env 上書き)
 - `tests/test_sentence_split.py` — 文分割 (句点・感嘆・疑問・記号なし)
-- `tests/test_bc_gate.py` — BCゲート (既定クールダウン0.9s・発話窓0.8s、speaking中抑制)
-- `tests/test_maai_combined.py` — MaaiMultiple 3モデル構成 (config内容、poll/poll_signals の順不同・numpy→float変換、既定は単体 bc_type、MAAI_COMBINED=1 で combined、モデル欠損フォールバック、Mimi/Nemotron/PyTorch スレッド既定 2)
+- `tests/test_bc_gate.py` — BCゲート (既定クールダウン0.7s・発話窓0.8s、speaking中抑制)
+- `tests/test_maai_combined.py` — MaaiMultiple 3モデル構成 (config内容、poll/poll_signals の順不同・numpy→float変換、既定は combined、MAAI_COMBINED=0 で単体 bc_type、モデル欠損・初期化失敗フォールバック、Mimi/Nemotron/PyTorch スレッド既定 2)
 - `tests/test_ws_protocol.py` — WSプロトコル状態遷移 (fake engine/TTS/LLM)
 - `tests/test_task_store.py` — delegate_task タスク状態ストア (create/mark_done/ack/pending_brief/永続化/起動時 stale 掃除・cancelled 除外)
 - `tests/test_server_agent.py` — サブエージェント委譲サーバ統合 (cancel 各状態/on_done cancelled 二重呼び出し/report_q 破棄/ack・list・ブリーフ注入/agent 無効化/起動時 stale 掃除/system prefix 安定と recall の last user 注入)
-- `tests/test_server_bc.py` — サーバ BC 経路 (発火・クールダウン (既定 0.9s)・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・新接続で旧セッション 4001 追い出し・旧後片付け後の新セッション開始・範囲外 BC skip・barge-in 発火/新ターン処理・短い物音では不発火・thinking 中は barge-in せず旧応答を返す・filler 非 emit と JSONL 会話ログ・barge-in 後デッドタイム・playback_start の参照ロードと AEC 経由処理・stt_dropped/user_text 追加フィールド・文脈 BC の差し替え/抑制/低確信・鮮度切れ・例外フォールバック・部分テキストクリア・差し替え先クリップ欠損 skip・モデル不在/未知クラス・suppress 後のクールダウン維持・prev 選択・epoch 競合の stale 書き込み破棄)
+- `tests/test_server_bc.py` — サーバ BC 経路 (発火・クールダウン (既定 0.7s)・speaking 中のゼロ投入/BC抑制・stop→start 世代切替・解析例外後継続・Origin 拒否・新接続で旧セッション 4001 追い出し・旧後片付け後の新セッション開始・範囲外 BC skip・barge-in 発火/新ターン処理・短い物音では不発火・thinking 中は barge-in せず旧応答を返す・filler 非 emit と JSONL 会話ログ・barge-in 後デッドタイム・playback_start の参照ロードと AEC 経由処理・stt_dropped/user_text 追加フィールド・文脈 BC の差し替え/抑制/低確信・鮮度切れ・例外フォールバック・部分テキストクリア・差し替え先クリップ欠損 skip・モデル不在/未知クラス・suppress 後のクールダウン維持・prev 選択・epoch 競合の stale 書き込み破棄)
 - `tests/test_text_bc.py` — 文脈 BC (テキスト正規化、`TEXT_BC_CLIP` 全クラス網羅、`resolve_text_bc` 4分岐と env ガード、`PartialAudioBuffer` 切り捨てと不正 window、`partial_stt_loop` の listen 判定/例外耐性/停止/epoch・不正 interval、モデル不在・無効化、実モデル smoke と truncation 検証)
 - `tests/test_nous.py` — Nous config キャッシュ・失敗時 fallback と空 recall・nous.json 無し/無効化・generate_reply の persona+injection 注入・Nous 失敗時も通常応答
 - `tests/test_llm.py` — LLM 既定モデル/max_tokens・環境変数上書き・空/長さ超過の1回再試行と fallback (キー非ログ、Nous は hermetic)

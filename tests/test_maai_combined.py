@@ -1,6 +1,7 @@
 import os
 import queue
 import sys
+import threading
 import types
 
 import numpy as np
@@ -197,7 +198,19 @@ def test_missing_required_file_falls_back_to_legacy(fake_maai, monkeypatch):
     assert eng.poll_signals() == []
 
 
-def test_default_is_legacy_single_model_with_capped_threads(fake_maai):
+def test_default_is_combined_with_capped_threads(fake_maai):
+    eng = maai_bc.MaaiBcEngine()
+    assert len(FakeMaaiMultiple.instances) == 1
+    assert not FakeMaai.instances
+    kw = FakeMaaiMultiple.instances[0].kwargs
+    assert [c["mode"] for c in kw["configs"]] == ["bc_type", "vap", "nod"]
+    assert kw["mimi_onnx_cpu_intra_threads"] == 2
+    assert kw["nemotron_onnx_cpu_intra_threads"] == 2
+    eng.close()
+
+
+def test_combined_zero_uses_legacy_with_capped_threads(fake_maai, monkeypatch):
+    monkeypatch.setenv("MAAI_COMBINED", "0")
     eng = maai_bc.MaaiBcEngine()
     assert len(FakeMaai.instances) == 1
     assert not FakeMaaiMultiple.instances
@@ -205,6 +218,19 @@ def test_default_is_legacy_single_model_with_capped_threads(fake_maai):
     assert kw["mode"] == "bc_type"
     assert kw["mimi_onnx_cpu_intra_threads"] == 2
     assert kw["nemotron_onnx_cpu_intra_threads"] == 2
+    eng.close()
+
+
+def test_combined_init_failure_falls_back_to_legacy(fake_maai, monkeypatch):
+    class BoomMultiple:
+        def __init__(self, **kwargs):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(fake_maai, "MaaiMultiple", BoomMultiple)
+    eng = maai_bc.MaaiBcEngine()
+    assert len(FakeMaai.instances) == 1
+    assert FakeMaai.instances[0].kwargs["mode"] == "bc_type"
+    assert eng.poll_signals() == []
     eng.close()
 
 
@@ -224,4 +250,90 @@ def test_torch_threads_capped(fake_maai, monkeypatch):
     assert ("inter", 1) in calls
     assert os.environ["OMP_NUM_THREADS"] == "2"
     assert os.environ["MKL_NUM_THREADS"] == "2"
+    eng.close()
+
+
+class SubscribingChunk(FakeChunk):
+    def __init__(self):
+        super().__init__()
+        self._subscriber_queues = []
+        self._lock = threading.Lock()
+
+    def subscribe(self):
+        q = queue.Queue()
+        with self._lock:
+            self._subscriber_queues.append(q)
+        return q
+
+    def put_chunk(self, a):
+        super().put_chunk(a)
+        with self._lock:
+            queues = list(self._subscriber_queues)
+        for q in queues:
+            q.put(list(a))
+
+
+@pytest.mark.parametrize(
+    "error_type,message",
+    [
+        (RuntimeError, "second sub-model load failed"),
+        (
+            ValueError,
+            "All sub-models must use the same frame. v3 models run at 12.5 Hz; "
+            "combine them with 12.5 Hz models only (model_type='normal-ver2').",
+        ),
+    ],
+)
+def test_combined_failure_paths_release_orphan_subscriptions(
+    fake_maai, monkeypatch, error_type, message
+):
+    monkeypatch.setattr(fake_maai.MaaiInput, "Chunk", SubscribingChunk)
+    orphans = []
+
+    class FailingMultiple:
+        def __init__(self, **kwargs):
+            orphans.append(kwargs["audio_ch1"].subscribe())
+            orphans.append(kwargs["audio_ch2"].subscribe())
+            orphans.append(kwargs["audio_ch1"].subscribe())
+            orphans.append(kwargs["audio_ch2"].subscribe())
+            raise error_type(message)
+
+    monkeypatch.setattr(fake_maai, "MaaiMultiple", FailingMultiple)
+    eng = maai_bc.MaaiBcEngine()
+    assert len(FakeMaai.instances) == 1
+    assert eng.chunk_user._subscriber_queues == []
+    assert eng.chunk_system._subscriber_queues == []
+    for _ in range(5):
+        eng.feed(np.zeros(160, dtype=np.float32))
+    assert all(q.empty() for q in orphans)
+    eng.close()
+
+
+def test_combined_start_failure_stops_and_releases_subscriptions(fake_maai, monkeypatch):
+    monkeypatch.setattr(fake_maai.MaaiInput, "Chunk", SubscribingChunk)
+    orphans = []
+    started = []
+
+    class StartFailMultiple:
+        def __init__(self, **kwargs):
+            orphans.append(kwargs["audio_ch1"].subscribe())
+            orphans.append(kwargs["audio_ch2"].subscribe())
+            self.stopped = False
+            started.append(self)
+
+        def start(self):
+            raise RuntimeError("start failed")
+
+        def stop(self, wait=False):
+            self.stopped = True
+
+    monkeypatch.setattr(fake_maai, "MaaiMultiple", StartFailMultiple)
+    eng = maai_bc.MaaiBcEngine()
+    assert len(FakeMaai.instances) == 1
+    assert started[0].stopped is True
+    assert eng.chunk_user._subscriber_queues == []
+    assert eng.chunk_system._subscriber_queues == []
+    for _ in range(5):
+        eng.feed(np.zeros(160, dtype=np.float32))
+    assert all(q.empty() for q in orphans)
     eng.close()

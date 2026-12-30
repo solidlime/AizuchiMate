@@ -35,11 +35,11 @@ def test_suppressed_when_not_listening():
 
 def test_default_cooldown_and_speech_window():
     g = BcGate()
-    assert g.cooldown_sec == pytest.approx(0.9)
+    assert g.cooldown_sec == pytest.approx(0.7)
     assert g.speech_window_sec == pytest.approx(0.8)
     assert g.min_speech_sec == pytest.approx(1.0)
-    assert g.should_emit(**_args(now=10.89, last_voice_time=10.8, last_bc_time=10.0)) is False
-    assert g.should_emit(**_args(now=10.9, last_voice_time=10.8, last_bc_time=10.0)) is True
+    assert g.should_emit(**_args(now=10.69, last_voice_time=10.6, last_bc_time=10.0)) is False
+    assert g.should_emit(**_args(now=10.7, last_voice_time=10.6, last_bc_time=10.0)) is True
 
 
 def test_min_speech_sec_blocks_early_emit():

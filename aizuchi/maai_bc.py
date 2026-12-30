@@ -16,6 +16,34 @@ def _round_list(values) -> list[float]:
     return [round(float(x), 4) for x in seq]
 
 
+def _snapshot_subscribers(chunk):
+    queues = getattr(chunk, "_subscriber_queues", None)
+    if queues is None:
+        return None
+    lock = getattr(chunk, "_lock", None)
+    if lock is not None:
+        with lock:
+            return list(queues)
+    return list(queues)
+
+
+def _restore_subscribers(chunk, snapshot) -> None:
+    if snapshot is None:
+        return
+    queues = getattr(chunk, "_subscriber_queues", None)
+    if queues is None:
+        return
+    try:
+        lock = getattr(chunk, "_lock", None)
+        if lock is not None:
+            with lock:
+                queues[:] = snapshot
+        else:
+            queues[:] = snapshot
+    except Exception:
+        pass
+
+
 def _extract_signals(result: dict[str, Any]) -> dict[str, Any]:
     vap = result.get("vap") or {}
     nod = result.get("nod") or {}
@@ -37,7 +65,7 @@ class BcGate:
 
     def __init__(
         self,
-        cooldown_sec: float = 0.9,
+        cooldown_sec: float = 0.7,
         speech_window_sec: float = 0.8,
         min_speech_sec: float = 1.0,
     ):
@@ -111,7 +139,7 @@ class MaaiBcEngine:
         device: str | None = None,
         lang: str = "jp",
         model_type: str = "ver3",
-        timing_threshold: float = 0.35,
+        timing_threshold: float = 0.25,
         top_k: int = 2,
     ):
         torch_threads = int(os.environ.get("MAAI_TORCH_THREADS") or 2)
@@ -165,7 +193,7 @@ class MaaiBcEngine:
         self._combined = False
         self._bc_buf: list[dict[str, Any]] = []
         self._sig_buf: list[dict[str, Any]] = []
-        if os.environ.get("MAAI_COMBINED", "0") == "1":
+        if os.environ.get("MAAI_COMBINED", "1") == "1":
             models_dir = ROOT / "vendor" / "maai_models"
             bc_path = local_model or str(models_dir / "vap_bc_type_v3_medium_jp.pt")
             vap_path = os.environ.get("MAAI_VAP_MODEL") or str(models_dir / "vap_v3_medium_mc_jp.pt")
@@ -176,43 +204,63 @@ class MaaiBcEngine:
             paths = (bc_path, vap_path, nod_path)
             missing = [p for p in paths if not Path(p).is_file()]
             if not missing:
-                self._combined = True
-                self.model = maai.MaaiMultiple(
-                    configs=[
-                        {
-                            "mode": "bc_type",
-                            "lang": lang,
-                            "model_type": "ver3",
-                            "size": "medium",
-                            "label": "bc_type",
-                            "local_model": bc_path,
-                        },
-                        {
-                            "mode": "vap",
-                            "lang": lang,
-                            "model_type": "ver3",
-                            "size": "medium",
-                            "label": "vap",
-                            "local_model": vap_path,
-                        },
-                        {
-                            "mode": "nod",
-                            "lang": lang,
-                            "model_type": "normal-ver2",
-                            "label": "nod",
-                            "local_model": nod_path,
-                        },
-                    ],
-                    audio_ch1=self.chunk_user,
-                    audio_ch2=self.chunk_system,
-                    frame_rate=12.5,
-                    context_len_sec=20,
-                    device=device or os.environ.get("MAAI_DEVICE", "cpu"),
-                    **extra,
-                )
-                self.model.start()
-                return
-            LOG.warning("MaAI combined models missing, falling back to legacy: %s", missing)
+                user_snapshot = _snapshot_subscribers(self.chunk_user)
+                system_snapshot = _snapshot_subscribers(self.chunk_system)
+                model = None
+                try:
+                    model = maai.MaaiMultiple(
+                        configs=[
+                            {
+                                "mode": "bc_type",
+                                "lang": lang,
+                                "model_type": "ver3",
+                                "size": "medium",
+                                "label": "bc_type",
+                                "local_model": bc_path,
+                            },
+                            {
+                                "mode": "vap",
+                                "lang": lang,
+                                "model_type": "ver3",
+                                "size": "medium",
+                                "label": "vap",
+                                "local_model": vap_path,
+                            },
+                            {
+                                "mode": "nod",
+                                "lang": lang,
+                                "model_type": "normal-ver2",
+                                "label": "nod",
+                                "local_model": nod_path,
+                            },
+                        ],
+                        audio_ch1=self.chunk_user,
+                        audio_ch2=self.chunk_system,
+                        frame_rate=12.5,
+                        context_len_sec=20,
+                        device=device or os.environ.get("MAAI_DEVICE", "cpu"),
+                        **extra,
+                    )
+                    model.start()
+                except Exception as exc:
+                    if model is not None:
+                        try:
+                            model.stop(wait=False)
+                        except Exception:
+                            pass
+                    _restore_subscribers(self.chunk_user, user_snapshot)
+                    _restore_subscribers(self.chunk_system, system_snapshot)
+                    LOG.warning(
+                        "MaAI combined init failed, falling back to legacy: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                else:
+                    self.model = model
+                    self._combined = True
+                    return
+            else:
+                LOG.warning("MaAI combined models missing, falling back to legacy: %s", missing)
         if local_model:
             extra["local_model"] = local_model
         self.model = maai.Maai(
