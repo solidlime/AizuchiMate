@@ -289,6 +289,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - 短縮済み: speech.cpp ワーカー常駐で TTS warm 94ms (旧 Irodori Python 2437ms)、Whisper `beam_size=1` / `condition_on_previous_text=False`, 応答プロンプト 1〜2 文, BC は medium で 15〜31ms。
 - 既定 LLM は `opencode-go/deepseek-v4.1-flash` (2026-12-30 変更; 課金節約のため従来の `flash-fast` から切替)。以前は `opencode-go/claude-haiku-5-5` (推論トークンで `gemini-4-argon` が `finish_reason=length` / 空 content になった問題の回避策)。通常 `max_tokens=512`、tool 有効時は `max_tokens=1024` (`AIZUCHI_LLM_TOOL_MAX_TOKENS` で上書き可)。空/長さ超過時は 1 回だけ再試行し、それでも空なら `LLMGenerationError` を送出する (ログには status と理由のみ、キーは出さない。固定 fallback 文は返さない)。
 - 応答は SSE ストリーミングで文単位に TTS→`say` される (初文到着で発話開始、最大 3 文、`reasoning_content` は無視)。ストリームが空/失敗なら 2 回試行後に `LLMGenerationError` を送出し、WS error を emit する（非ストリーム経路へのフォールバックはしない）。
+- content に漏れた DeepSeek の DSML ツールコール表現（`<｜DSML｜ ...>`、全角/半角バー両対応）や旧 `<｜tool▁...｜>` 特殊トークンは、ストリーム（delta 境界を跨いでも状態保持）・follow-up・非ストリーム共通で文分割前に除去する。DSML 内の `invoke`/`parameter` は tool call（id `dsml_N`、`string="false"` は JSON 値化）として best-effort 復元して既存のツール処理に乗せ、パース不能なブロックは件数と名前だけ警告して捨てる。マークアップのみで復元も実テキストも無い応答は空応答扱い（再試行→`LLMGenerationError`）。
 - TTS は speech.cpp 常駐で warm 約 0.1 秒、初回はワーカー起動+モデルロード込みで約 1.7 秒。**ターン全体を 50ms に収めることは現実的でない**ため、上記の区間実測を報告する。
 
 ## VRAM (speech.cpp ワーカー)

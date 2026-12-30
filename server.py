@@ -344,6 +344,214 @@ def _limit_llm_text(text: str) -> str:
     return text
 
 
+_DSML_BARS = ("\uff5c", "|")
+_DSML_PREFIX_RE = re.compile(r"<\s*[\uff5c|]\s*DSML\s*[\uff5c|]", re.I)
+_DSML_TAG_RE = re.compile(
+    r"^<(/?)\s*[\uff5c|]\s*DSML\s*[\uff5c|]\s*([^<>]*)>$", re.I
+)
+_LEGACY_TAG_RE = re.compile(r"^<[\uff5c|]([^<>]*)[\uff5c|]>$")
+
+
+def _special_tag_info(tag: str):
+    """Classify a <...> token: ("dsml"|"legacy", closing, rest) or None."""
+    m = _DSML_TAG_RE.match(tag)
+    if m:
+        return ("dsml", bool(m.group(1)), m.group(2).strip().casefold())
+    m = _LEGACY_TAG_RE.match(tag)
+    if m:
+        inner = m.group(1)
+        if "tool" in inner.casefold() or "\u2581" in inner:
+            return ("legacy", False, inner.casefold())
+    return None
+
+
+class _SpecialTokenFilter:
+    """Streaming filter dropping leaked DeepSeek DSML / legacy tool markup."""
+
+    _MAX_TAG = 256
+
+    def __init__(self):
+        self._state = "normal"
+        self._buf = ""
+        self._skip: tuple[str, str] | None = None
+
+    def _finish_tag(self, tag: str, out: list[str]) -> None:
+        info = _special_tag_info(tag)
+        if self._skip is not None:
+            if info is None:
+                return
+            tkind, closing, rest = info
+            kind, where = self._skip
+            if kind == "dsml" and tkind == "dsml" and closing and rest == where:
+                self._skip = None
+            elif kind == "legacy" and tkind == "legacy" and rest == where:
+                self._skip = None
+            return
+        if info is None:
+            out.append(tag)
+            return
+        tkind, closing, rest = info
+        if tkind == "dsml":
+            if not closing:
+                name = rest.split()[0] if rest else ""
+                if name:
+                    self._skip = ("dsml", name)
+            return
+        if not closing and rest.endswith("begin"):
+            self._skip = ("legacy", rest[: -len("begin")] + "end")
+
+    def feed(self, text: str) -> str:
+        out: list[str] = []
+        for ch in text:
+            if self._state == "normal":
+                if ch == "<":
+                    self._state = "lt"
+                    self._buf = "<"
+                elif self._skip is None:
+                    out.append(ch)
+                continue
+            if self._state == "lt":
+                if ch in _DSML_BARS or ch == "/":
+                    self._buf += ch
+                    self._state = "seed"
+                elif ch == "<":
+                    if self._skip is None:
+                        out.append("<")
+                else:
+                    if self._skip is None:
+                        out.append("<" + ch)
+                    self._state = "normal"
+                    self._buf = ""
+                continue
+            if self._state == "seed":
+                if self._buf == "</":
+                    if ch in _DSML_BARS:
+                        self._buf += ch
+                        self._state = "tag"
+                    elif ch == "<":
+                        if self._skip is None:
+                            out.append("</")
+                        self._buf = "<"
+                        self._state = "lt"
+                    else:
+                        if self._skip is None:
+                            out.append("</" + ch)
+                        self._state = "normal"
+                        self._buf = ""
+                elif ch == "<":
+                    self._buf = "<"
+                    self._state = "lt"
+                else:
+                    self._buf += ch
+                    self._state = "tag"
+                continue
+            if ch == ">":
+                tag = self._buf + ">"
+                self._buf = ""
+                self._state = "normal"
+                self._finish_tag(tag, out)
+            elif ch == "<":
+                self._buf = "<"
+                self._state = "lt"
+            else:
+                self._buf += ch
+                if len(self._buf) > self._MAX_TAG:
+                    self._buf = ""
+                    self._state = "normal"
+        return "".join(out)
+
+    def flush(self) -> str:
+        state, buf, skip = self._state, self._buf, self._skip
+        self._state = "normal"
+        self._buf = ""
+        self._skip = None
+        if skip is not None or not buf:
+            return ""
+        if state == "lt":
+            return buf
+        if state == "seed" and buf == "</":
+            return buf
+        return ""
+
+
+def _filter_special_tokens(text: str) -> str:
+    flt = _SpecialTokenFilter()
+    return flt.feed(text) + flt.flush()
+
+
+def _filtered_stream(stream, raw_parts: list[str] | None = None):
+    flt = _SpecialTokenFilter()
+    for delta in stream:
+        text = str(delta)
+        if raw_parts is not None:
+            raw_parts.append(text)
+        filtered = flt.feed(text)
+        if filtered:
+            yield filtered
+    tail = flt.flush()
+    if tail:
+        yield tail
+
+
+_DSML_INVOKE_NAME_RE = re.compile(
+    r"<\s*[\uff5c|]\s*DSML\s*[\uff5c|]\s*invoke\s+name\s*=\s*[\"']([^\"']+)[\"']",
+    re.I,
+)
+_DSML_INVOKE_RE = re.compile(
+    r"<\s*[\uff5c|]\s*DSML\s*[\uff5c|]\s*invoke\s+name\s*=\s*[\"']([^\"']+)[\"']\s*>"
+    r"(.*?)<\s*/\s*[\uff5c|]\s*DSML\s*[\uff5c|]\s*invoke\s*>",
+    re.S | re.I,
+)
+_DSML_PARAM_RE = re.compile(
+    r"<\s*[\uff5c|]\s*DSML\s*[\uff5c|]\s*parameter\s+name\s*=\s*[\"']([^\"']+)[\"']"
+    r"(?:\s+string\s*=\s*[\"'](true|false)[\"'])?\s*>"
+    r"(.*?)<\s*/\s*[\uff5c|]\s*DSML\s*[\uff5c|]\s*parameter\s*>",
+    re.S | re.I,
+)
+
+
+def _recover_dsml_tool_calls(raw: str) -> list[dict]:
+    """Recover tool calls leaked as DSML markup in content (best-effort)."""
+    if not raw or not _DSML_PREFIX_RE.search(raw):
+        return []
+    calls: list[dict] = []
+    for m in _DSML_INVOKE_RE.finditer(raw):
+        name = m.group(1).strip()
+        if not name:
+            continue
+        args: dict = {}
+        for pm in _DSML_PARAM_RE.finditer(m.group(2)):
+            pname = pm.group(1)
+            value = pm.group(3)
+            if (pm.group(2) or "true").lower() != "false":
+                args[pname] = value.strip()
+            else:
+                raw_val = value.strip()
+                try:
+                    args[pname] = json.loads(raw_val)
+                except Exception:
+                    args[pname] = raw_val
+        calls.append(
+            {
+                "index": len(calls),
+                "id": f"dsml_{len(calls)}",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            }
+        )
+    names = _DSML_INVOKE_NAME_RE.findall(raw)
+    if len(calls) < len(names) or (not calls and _DSML_PREFIX_RE.search(raw)):
+        bad = len(names) - len(calls) if names else 1
+        LOG.warning(
+            "DSML content block unparsable: count=%d names=%s",
+            max(bad, 1),
+            names[len(calls):] if names else [],
+        )
+    return calls
+
+
 def _llm_attempt(
     base_url: str,
     key: str,
@@ -373,7 +581,9 @@ def _llm_attempt(
         return "", f"http:{status}", status
     try:
         choice = resp.json()["choices"][0]
-        content = str(choice.get("message", {}).get("content") or "").strip()
+        content = _filter_special_tokens(
+            str(choice.get("message", {}).get("content") or "")
+        ).strip()
         finish = choice.get("finish_reason")
     except Exception as exc:
         return "", f"format:{type(exc).__name__}", status
@@ -689,11 +899,12 @@ def generate_reply_stream(
                 stream = _llm_attempt_stream(
                     base_url, key, model, messages, max_tokens=max_tokens
                 )
+            raw_parts: list[str] = []
             try:
-                for delta in stream:
-                    if delta.strip():
+                for text in _filtered_stream(stream, raw_parts if use_tools else None):
+                    if text.strip():
                         got_content = True
-                    buf += delta
+                    buf += text
                     while len(yielded) < 3:
                         stripped = buf.lstrip()
                         lead = _SENT_LEAD_RE.match(stripped)
@@ -714,6 +925,11 @@ def generate_reply_stream(
                 close = getattr(stream, "close", None)
                 if close:
                     close()
+            if use_tools:
+                for tc in _recover_dsml_tool_calls("".join(raw_parts)):
+                    tc["index"] = len(collected)
+                    tc["id"] = f"dsml_{len(collected)}"
+                    collected.append(tc)
             if collected:
                 appended = 0
                 processed: list[tuple[dict, str]] = []
@@ -1019,8 +1235,8 @@ def generate_reply_stream(
                         base_url, key, model, follow_messages, max_tokens=max_tokens
                     )
                     try:
-                        for delta in fstream:
-                            fbuf += delta
+                        for text in _filtered_stream(fstream):
+                            fbuf += text
                             while len(fy) < 3:
                                 stripped = fbuf.lstrip()
                                 lead = _SENT_LEAD_RE.match(stripped)

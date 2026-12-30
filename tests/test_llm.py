@@ -106,3 +106,20 @@ def test_nonempty_length_returns_limited_content_without_retry(tmp_path, monkeyp
     monkeypatch.setattr(server.httpx, "post", fake_post)
     assert server.generate_reply([], "長く話した") == "一文目だよ。二文目だよ。三文目だよ。"
     assert len(calls) == 1
+
+def test_generate_reply_strips_leaked_dsml_markup(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    bar = "\uff5c"
+    markup = (
+        f"<{bar}DSML{bar} calls>\n"
+        f'<{bar}DSML{bar} invoke name="set_avatar_emotion">\n'
+        f'<{bar}DSML{bar} parameter name="emotion" string="true">happy'
+        f"</{bar}DSML{bar} parameter>\n"
+        f"</{bar}DSML{bar} invoke>\n"
+        f"</{bar}DSML{bar} calls>"
+    )
+    monkeypatch.setattr(
+        server.httpx, "post", lambda *a, **k: FakeResp("やあ。\n" + markup)
+    )
+    assert server.generate_reply([], "こんにちは") == "やあ。"
+
