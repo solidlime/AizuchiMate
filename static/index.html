@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>aizuchi-voice</title>
+<title>AizuchiMate</title>
 <style>
   :root { color-scheme: dark; --avatar-scale: 60; }
   html, body { height: 100%; overflow: hidden; }
@@ -216,7 +216,7 @@
     const next = String(name || "").trim().slice(0, 30) || "ヘルタ";
     const prevs = [assistantName, "AI"].filter(Boolean);
     assistantName = next;
-    try { document.title = assistantName + " - aizuchi-voice"; } catch (_) {}
+    try { document.title = assistantName + " - AizuchiMate"; } catch (_) {}
     let changed = false;
     for (const row of logRows) {
       const entry = row && row.entry;

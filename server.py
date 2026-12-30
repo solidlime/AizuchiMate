@@ -82,7 +82,7 @@ SYSTEM_PROMPT = (
 LOG = logging.getLogger("aizuchi")
 LOG.setLevel(logging.INFO)
 
-app = FastAPI(title="aizuchi-voice")
+app = FastAPI(title="AizuchiMate")
 AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 

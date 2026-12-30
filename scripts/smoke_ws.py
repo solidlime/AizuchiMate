@@ -1,4 +1,4 @@
-"""End-to-end WebSocket smoke test for aizuchi-voice.
+"""End-to-end WebSocket smoke test for AizuchiMate.
 
 Usage:
     .venv/Scripts/python.exe scripts/smoke_ws.py [wav_path] [--url ws://127.0.0.1:8765/ws]

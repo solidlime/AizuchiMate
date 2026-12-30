@@ -1,4 +1,4 @@
-// Nous core.js の最小シム（aizuchi-voice 用）。
+// Nous core.js の最小シム（AizuchiMate 用）。
 // avatar-stage.js は apiToken() と get(url) だけを使う。
 export function apiToken() {
   return "";

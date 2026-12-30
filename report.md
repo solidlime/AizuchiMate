@@ -1,10 +1,10 @@
-# aizuchi-voice 完了レポート
+# AizuchiMate 完了レポート
 
-ローカル音声会話エージェント（声のあいづち付き）— `C:/Users/Owner/projects/aizuchi-voice`
+ローカル音声会話エージェント（声のあいづち付き）— `C:/Users/Owner/projects/AizuchiMate`
 
 ## 起動
 ```powershell
-cd C:\Users\Owner\projects\aizuchi-voice
+cd C:\Users\Owner\projects\AizuchiMate
 .venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8765
 ```
 → ブラウザで `http://127.0.0.1:8765/` を開き「会話を始める」。Irodori-TTS ワーカーはサーバーが自動起動する。

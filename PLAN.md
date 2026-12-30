@@ -1,4 +1,4 @@
-# aizuchi-voice — ローカル音声会話エージェント（声のあいづち付き）— PLAN v2 (Oracle BLOCK 指摘反映)
+# AizuchiMate — ローカル音声会話エージェント（声のあいづち付き）— PLAN v2 (Oracle BLOCK 指摘反映)
 
 ## 目的
 ブラウザ(localhost:8765)で話しかけると、AI が
@@ -8,7 +8,7 @@
 ## 環境（実測済み 2026-12-28）
 - RTX 4090 24GB（空き≈16GB）、Python 3.12.10、uv 0.13.7。
 - LiteLLM: http://nas:4000/v1、キーは `~/.pi/agent/auth.json` の `litellm.key`。既定モデル `opencode-go/gemini-4-argon`（実測OK）。
-- プロジェクト: `C:/Users/Owner/projects/aizuchi-voice`（.venv 作成済み: maai, faster-whisper, soundfile, numpy, fastapi, uvicorn, websockets, httpx, pytest 導入済み）
+- プロジェクト: `C:/Users/Owner/projects/AizuchiMate`（.venv 作成済み: maai, faster-whisper, soundfile, numpy, fastapi, uvicorn, websockets, httpx, pytest 導入済み）
 - MaAI の Chunk 入力: `audio_samples_per_frame = round(16000/frame_rate)`（bc_type ver3 = 12.5Hz → 1280）。`MaaiInput.Chunk.put_chunk(np.float32配列)` は任意長でよく、`Maai.process` が buffer に積んで 1280 貯まるごとに推論する。
 
 ## 並行モデル（Oracle BLOCK#1 必須）
@@ -64,7 +64,7 @@ hello/config メッセージ、clips.json、独立 llm.py、カバレッジ目�
 
 ## ファイル構成
 ```
-aizuchi-voice/
+AizuchiMate/
   PLAN.md  README.md  pyproject.toml(requirements.txt)
   server.py
   aizuchi/{__init__,audio,maai_bc,tts}.py
