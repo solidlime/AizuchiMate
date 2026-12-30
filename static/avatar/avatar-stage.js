@@ -193,7 +193,7 @@ export function expressionPartStates(expression) {
 
 export function emotionExpression(emotion) {
   const key = String(emotion ?? "").trim().toLowerCase();
-  return EMOTION_IDS[key] || "default";
+  return EMOTION_IDS[key] || (Object.hasOwn(EXPRESSIONS, key) ? key : "default");
 }
 
 export function prefersReducedMotion(win) {
@@ -273,6 +273,12 @@ export function createAvatarStage(container, opts = {}) {
   const pointerTarget = { x: 0, y: 0 };
   const pointerSmooth = { x: 0, y: 0 };
   let lastFrameMs = null;
+  // 発話開始/終了のハード切替で頭・体・腕が1フレームで飛ぶのを防ぐブレンド (0..1)
+  const SPEAK_ATTACK_TAU = 0.08;
+  const SPEAK_RELEASE_TAU = 0.18;
+  let speakBlend = 0;
+  const MOUTH_TAU = 0.1;
+  let mouthSmooth = 0;
   let touchReleaseTimer = null;
   let activeTouchId = null;
   const pointerHost = win || doc;
@@ -394,20 +400,35 @@ export function createAvatarStage(container, opts = {}) {
     const preset = presetById.get(EXPRESSIONS[expr]?.preset ?? expr);
     const ms = Number.isFinite(Number(ts)) ? Number(ts) : nowMs();
     const sec = ms / 1000;
+    const dt = lastFrameMs === null ? 1 / 60 : Math.max(0, Math.min(0.1, (ms - lastFrameMs) / 1000));
+    lastFrameMs = ms;
+    const targetSpeak = state.speaking ? 1 : 0;
+    if (reduced) {
+      speakBlend = targetSpeak;
+    } else {
+      const tau = targetSpeak > speakBlend ? SPEAK_ATTACK_TAU : SPEAK_RELEASE_TAU;
+      speakBlend += (targetSpeak - speakBlend) * (1 - Math.exp(-dt / tau));
+    }
     const idle = idleMotion(sec);
-    const gesture = reduced
-      ? {}
-      : gestureParams(sec, {
-          speaking: state.speaking,
-          expression: emotionExpression(state.emotion),
-        });
     const params = {
       ...baseParams,
       ...(preset || {}),
       ...(EXPRESSIONS[expr]?.params || {}),
       ...idle.params,
-      ...gesture,
     };
+    if (!reduced) {
+      const expression = emotionExpression(state.emotion);
+      const gStill = gestureParams(sec, { speaking: false, expression });
+      const gSpeak = gestureParams(sec, { speaking: true, expression });
+      const keys = new Set([...Object.keys(gStill), ...Object.keys(gSpeak)]);
+      for (const k of keys) {
+        // 片方に無いキーは idle 等を含む現在値（params[k]）を基準にして上書きしない
+        const baseV = params[k] ?? 0;
+        const stillV = gStill[k] ?? baseV;
+        const speakV = gSpeak[k] ?? baseV;
+        params[k] = stillV + (speakV - stillV) * speakBlend;
+      }
+    }
     if (!reduced) {
       const m = motion.update(sec);
       for (const [k, v] of Object.entries(m)) params[k] = (params[k] ?? 0) + v;
@@ -419,8 +440,6 @@ export function createAvatarStage(container, opts = {}) {
     params.ParamEyeLOpen = (params.ParamEyeLOpen ?? 1) * idle.eyeOpen;
     params.ParamEyeROpen = (params.ParamEyeROpen ?? 1) * idle.eyeOpen;
     if (!reduced) {
-      const dt = lastFrameMs === null ? 1 / 60 : Math.max(0, Math.min(0.1, (ms - lastFrameMs) / 1000));
-      lastFrameMs = ms;
       const alpha = 1 - Math.exp(-dt / GAZE_TAU);
       pointerSmooth.x += (pointerTarget.x - pointerSmooth.x) * alpha;
       pointerSmooth.y += (pointerTarget.y - pointerSmooth.y) * alpha;
@@ -433,6 +452,7 @@ export function createAvatarStage(container, opts = {}) {
       params.ParamAngleX = (params.ParamAngleX ?? 0) + pointerSmooth.x * 3.2;
       params.ParamAngleY = (params.ParamAngleY ?? 0) - pointerSmooth.y * 2.0;
     }
+    let mouthOpen = 0;
     if (state.speaking) {
       // mouth リーダがあれば実音声の開き具合、無ければ sin 波フォールバック
       let level = NaN;
@@ -443,12 +463,16 @@ export function createAvatarStage(container, opts = {}) {
           level = NaN;
         }
       }
-      params.ParamMouthOpenY = Number.isFinite(level)
+      mouthOpen = Number.isFinite(level)
         ? Math.min(1, Math.max(0, level))
         : 0.225 + 0.225 * Math.abs(Math.sin(sec * 11));
-    } else {
-      params.ParamMouthOpenY = 0;
     }
+    if (reduced) {
+      mouthSmooth = mouthOpen;
+    } else {
+      mouthSmooth += (mouthOpen - mouthSmooth) * (1 - Math.exp(-dt / MOUTH_TAU));
+    }
+    params.ParamMouthOpenY = mouthSmooth;
     const cam = reduced ? null : motion.camera(sec);
     const hasCam = Boolean(cam && (cam.zoom !== 0 || cam.panX !== 0 || cam.panY !== 0));
     const renderOpts = hasCam

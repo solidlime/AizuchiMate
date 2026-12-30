@@ -179,16 +179,16 @@ def resolve_text_bc(maai_code: str | None, result: dict | None, min_conf: float 
             "complete": None,
         }
     if min_conf is None:
-        min_conf = env_float_guarded("BC_TEXT_MIN_CONF", 0.40, min_value=0.0, max_value=1.0)
+        min_conf = env_float_guarded("BC_TEXT_MIN_CONF", 0.30, min_value=0.0, max_value=1.0)
     else:
         try:
             min_conf = float(min_conf)
         except (TypeError, ValueError):
-            min_conf = 0.40
+            min_conf = 0.30
         if not math.isfinite(min_conf) or not (0.0 <= min_conf <= 1.0):
-            min_conf = 0.40
-    complete_max = env_float_guarded("BC_TEXT_COMPLETE_MAX", 0.9, min_value=0.0, max_value=1.0)
-    mid_complete = env_float_guarded("BC_TEXT_MID_COMPLETE", 0.85, min_value=0.0, max_value=1.0)
+            min_conf = 0.30
+    complete_max = env_float_guarded("BC_TEXT_COMPLETE_MAX", 0.95, min_value=0.0, max_value=1.0)
+    mid_complete = env_float_guarded("BC_TEXT_MID_COMPLETE", 0.50, min_value=0.0, max_value=1.0)
     cls = str(result.get("class") or "")
     prob = float(result.get("prob", 0.0))
     complete = result.get("complete")

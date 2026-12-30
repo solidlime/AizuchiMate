@@ -205,6 +205,44 @@ DELEGATE_PROMPT = (
     "ユーザーメッセージ末尾に【サブエージェント依頼の状況】が付くことがある。そこに載る依頼ID（task-N）を cancel/ack に使う。"
     "通常の雑談は今まで通り自分で返す。"
 )
+AVATAR_EMOTIONS = (
+    "default",
+    "happy",
+    "amused",
+    "focused",
+    "angry",
+    "sleepy",
+    "sad",
+    "shy",
+    "surprised",
+    "smug",
+    "sweat",
+    "cry",
+    "smile_closed",
+    "disgust",
+    "tongue",
+)
+AVATAR_EMOTION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "set_avatar_emotion",
+        "description": "会話の相槌・発話に合わせてアバターの表情を変える。感情が変わったときだけ呼ぶ。default で通常表情に戻す。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "emotion": {
+                    "type": "string",
+                    "enum": list(AVATAR_EMOTIONS),
+                    "description": "アバターの表情。感情が変わったときだけ指定し、通常表情に戻すときは default",
+                }
+            },
+            "required": ["emotion"],
+        },
+    },
+}
+AVATAR_EMOTION_PROMPT = (
+    "表情を変えるときは set_avatar_emotion を呼ぶ（常に呼ぶ必要はない、感情が変わったときだけ、戻すときは default）。"
+)
 _subagent: PiSubagentPool | None = None
 _subagent_lock = threading.Lock()
 
@@ -310,7 +348,9 @@ def _persona_prompt() -> str:
 
 
 def _system_prompt(user_text: str = "") -> str:
-    return "\n\n".join([_persona_prompt(), SYSTEM_PROMPT, DELEGATE_PROMPT])
+    return "\n\n".join(
+        [_persona_prompt(), SYSTEM_PROMPT, DELEGATE_PROMPT, AVATAR_EMOTION_PROMPT]
+    )
 
 
 def _with_turn_context(user_text: str) -> str:
@@ -498,13 +538,18 @@ def _agent_timeout_bounds() -> tuple[float, float]:
     return min_sec, max_sec
 
 
-def generate_reply_stream(history: list[dict], user_text: str, delegations: list | None = None):
+def generate_reply_stream(
+    history: list[dict],
+    user_text: str,
+    delegations: list | None = None,
+    emotions: list[str] | None = None,
+):
     """Yield sentence chunks; falls back to non-stream generate_reply after 2 empty attempts."""
     if generate_reply is not _ORIGINAL_GENERATE_REPLY:
         yield generate_reply(history, user_text)
         return
-    use_tools = delegations is not None and _agent_enabled()
-    tools = [DELEGATE_TOOL] if use_tools else None
+    use_tools = (delegations is not None or emotions is not None) and _agent_enabled()
+    tools = [DELEGATE_TOOL, AVATAR_EMOTION_TOOL] if use_tools else None
     max_tokens = _llm_tool_max_tokens() if use_tools else 512
     base_url, key, model = _llm_settings()
     messages = [
@@ -561,11 +606,51 @@ def generate_reply_stream(history: list[dict], user_text: str, delegations: list
                     close()
             if collected:
                 appended = 0
-                if delegations is not None:
-                    before = len(delegations)
+                if delegations is not None or emotions is not None:
+                    before = len(delegations) if delegations is not None else 0
                     for tc in collected:
                         fn = tc.get("function") or {}
-                        if fn.get("name") != "delegate_task":
+                        name = fn.get("name")
+                        if name == "set_avatar_emotion":
+                            if emotions is None:
+                                continue
+                            raw_args = fn.get("arguments") or "{}"
+                            if not isinstance(raw_args, str):
+                                raw_args = str(raw_args)
+                            try:
+                                args = json.loads(raw_args)
+                            except Exception as exc:
+                                LOG.warning(
+                                    "set_avatar_emotion arguments invalid: reason=%s args_len=%d",
+                                    type(exc).__name__,
+                                    len(raw_args),
+                                )
+                                continue
+                            if not isinstance(args, dict):
+                                LOG.warning(
+                                    "set_avatar_emotion arguments invalid: reason=not-dict:%s",
+                                    type(args).__name__,
+                                )
+                                continue
+                            emotion_raw = args.get("emotion")
+                            if not isinstance(emotion_raw, str):
+                                LOG.warning(
+                                    "set_avatar_emotion arguments invalid: reason=emotion missing/invalid"
+                                )
+                                continue
+                            emotion = emotion_raw.strip().lower()
+                            if emotion not in AVATAR_EMOTIONS:
+                                LOG.warning(
+                                    "set_avatar_emotion arguments invalid: reason=emotion unknown:%r",
+                                    emotion,
+                                )
+                                continue
+                            emotions.append(emotion)
+                            continue
+                        if delegations is None:
+                            LOG.warning("unknown tool_call ignored")
+                            continue
+                        if name != "delegate_task":
                             LOG.warning("unknown tool_call ignored")
                             continue
                         raw_args = fn.get("arguments") or "{}"
@@ -633,7 +718,12 @@ def generate_reply_stream(history: list[dict], user_text: str, delegations: list
                         delegations.append(
                             {"name": "delegate_task", "task": task.strip(), "timeout_sec": timeout_sec}
                         )
-                    appended = len(delegations) - before
+                    if delegations is not None:
+                        appended = len(delegations) - before
+                rest = buf.strip()
+                if rest and len(yielded) < 3:
+                    yielded.append(rest)
+                    yield rest
                 if appended == 0 and not yielded:
                     yield LLM_FALLBACK
                 return
@@ -1062,7 +1152,7 @@ class Session:
             self._partial_emit_text = ""
             self._partial_emit_ts = 0.0
             if emit:
-                self.emit({"type": "partial_text", "text": ""}, log=False)
+                self.emit({"type": "partial_text", "text": ""})
 
     def _clear_partial(self, emit: bool = True) -> None:
         with self._state_lock:
@@ -1085,7 +1175,7 @@ class Session:
                 return
             self._partial_emit_text = text
             self._partial_emit_ts = ts
-            self.emit({"type": "partial_text", "text": text}, log=False)
+            self.emit({"type": "partial_text", "text": text})
 
     def _fresh_partial_text(self, now: float) -> str | None:
         max_age = env_float_guarded("BC_TEXT_MAX_AGE_SEC", 2.5, min_value=0.0)
@@ -1278,7 +1368,7 @@ class Session:
         last_signal: float | None = None
         aec = EchoCanceller()
         engine = self.engine
-        same_code_cooldown_sec = env_float_guarded("BC_SAME_CODE_COOLDOWN_SEC", 4.0, min_value=0.0)
+        same_code_cooldown_sec = env_float_guarded("BC_SAME_CODE_COOLDOWN_SEC", 2.0, min_value=0.0)
         vap_max_age = env_float_guarded("BC_VAP_MAX_AGE_SEC", 1.0, min_value=0.0)
         vap_yield_suppress = env_float_guarded(
             "BC_VAP_YIELD_SUPPRESS", 0.5, min_value=0.0, max_value=1.0
@@ -1518,6 +1608,14 @@ class Session:
                                         "BC suppressed by VAP yield: p_future_assistant=%.3f",
                                         p_future_a,
                                     )
+                                    self._log_event(
+                                        {
+                                            "type": "bc_skip",
+                                            "reason": "vap_yield",
+                                            "code": code,
+                                            "p_future_assistant": round(p_future_a, 4),
+                                        }
+                                    )
                                     continue
                                 if (
                                     p_now_u is not None
@@ -1529,17 +1627,53 @@ class Session:
                                         p_now_u,
                                         p_future_u,
                                     )
+                                    skip: dict = {
+                                        "type": "bc_skip",
+                                        "reason": "vap_speaking_min",
+                                        "code": code,
+                                    }
+                                    if p_now_u is not None:
+                                        skip["p_now_user"] = round(p_now_u, 4)
+                                    if p_future_u is not None:
+                                        skip["p_future_user"] = round(p_future_u, 4)
+                                    self._log_event(skip)
                                     continue
-                            if gate.should_emit(
-                                state=self.get_state(),
+                            gate_state = self.get_state()
+                            gate_last_voice = frame_ts if detector.holding else last_voice
+                            gate_ok = gate.should_emit(
+                                state=gate_state,
                                 now=anchor,
                                 last_bc_time=last_bc,
-                                last_voice_time=(
-                                    frame_ts if detector.holding else last_voice
-                                ),
+                                last_voice_time=gate_last_voice,
                                 should_backchannel=should,
                                 speech_onset_time=speech_onset,
-                            ):
+                            )
+                            if not gate_ok:
+                                if gate_state != "listening":
+                                    reason = "gate_state"
+                                elif speech_onset is None or (
+                                    anchor - speech_onset
+                                ) + 1e-9 < gate.min_speech_sec:
+                                    reason = "min_speech"
+                                elif gate_last_voice is None or (
+                                    anchor - gate_last_voice
+                                ) > gate.speech_window_sec:
+                                    reason = "speech_window"
+                                else:
+                                    reason = "cooldown"
+                                self._log_event(
+                                    {
+                                        "type": "bc_skip",
+                                        "reason": reason,
+                                        "code": code,
+                                        "speech_elapsed_sec": (
+                                            round(anchor - speech_onset, 3)
+                                            if speech_onset is not None
+                                            else None
+                                        ),
+                                    }
+                                )
+                            else:
                                 resolved = resolve_text_bc(code, None)
                                 text_info = None
                                 partial_text = self._fresh_partial_text(now)
@@ -1568,9 +1702,30 @@ class Session:
                                         resolved["prob"],
                                         resolved.get("complete"),
                                     )
+                                    skip: dict = {
+                                        "type": "bc_skip",
+                                        "reason": resolved["source"],
+                                        "code": code,
+                                    }
+                                    if resolved.get("class") is not None:
+                                        skip["class"] = resolved["class"]
+                                    if resolved.get("prob") is not None:
+                                        skip["prob"] = round(float(resolved["prob"]), 4)
+                                    if resolved.get("complete") is not None:
+                                        skip["complete"] = round(float(resolved["complete"]), 4)
+                                    if partial_text:
+                                        skip["partial_text"] = partial_text
+                                    self._log_event(skip)
                                     continue
                                 if not (CLIPS_DIR / f"{emit_code}.wav").is_file():
                                     LOG.warning("BC clip missing after text resolve: %s", emit_code)
+                                    self._log_event(
+                                        {
+                                            "type": "bc_skip",
+                                            "reason": "clip_missing",
+                                            "code": emit_code,
+                                        }
+                                    )
                                     continue
                                 if (
                                     same_code_cooldown_sec > 0
@@ -1582,6 +1737,15 @@ class Session:
                                         "BC suppressed: same code %s within %.1fs",
                                         emit_code,
                                         same_code_cooldown_sec,
+                                    )
+                                    self._log_event(
+                                        {
+                                            "type": "bc_skip",
+                                            "reason": "same_code",
+                                            "code": emit_code,
+                                            "elapsed_sec": round(anchor - last_code_anchor, 3),
+                                            "cooldown_sec": same_code_cooldown_sec,
+                                        }
                                     )
                                     continue
                                 last_bc = anchor
@@ -1892,7 +2056,7 @@ class Session:
                     if not user_text:
                         self._partial_emit_text = ""
                         self._partial_emit_ts = 0.0
-                        self.emit({"type": "partial_text", "text": ""}, log=False)
+                        self.emit({"type": "partial_text", "text": ""})
                         dropped_reason = getattr(user_text, "dropped_reason", None)
                         if dropped_reason:
                             self.emit(
@@ -1919,8 +2083,11 @@ class Session:
                 speech_end = float(turn_ctx.get("t_speech_end", t_stt0))
                 spoken: list[str] = []
                 delegations: list[dict] = []
+                emotions: list[str] = []
                 if generate_reply_stream is _ORIGINAL_GENERATE_REPLY_STREAM:
-                    stream = generate_reply_stream(history_snapshot, user_text, delegations)
+                    stream = generate_reply_stream(
+                        history_snapshot, user_text, delegations, emotions=emotions
+                    )
                 else:
                     stream = generate_reply_stream(history_snapshot, user_text)
                 try:
@@ -1980,6 +2147,18 @@ class Session:
                     close = getattr(stream, "close", None)
                     if close:
                         close()
+                if emotions:
+                    with self._state_lock:
+                        still = (
+                            self.active
+                            and (gen is None or self._gen == gen)
+                            and not self._stop.is_set()
+                        )
+                        if still:
+                            for emotion in emotions:
+                                self.emit({"type": "emotion", "emotion": emotion})
+                        else:
+                            LOG.debug("emotion dropped: turn superseded")
                 if delegations:
                     with self._state_lock:
                         still = (

@@ -224,6 +224,291 @@ def test_system_prompt_mentions_delegate_task():
     assert "delegate_task" in server._system_prompt("テスト")
 
 
+def test_avatar_emotion_tool_schema_and_prompt():
+    fn = server.AVATAR_EMOTION_TOOL["function"]
+    assert fn["name"] == "set_avatar_emotion"
+    props = fn["parameters"]["properties"]
+    assert fn["parameters"]["required"] == ["emotion"]
+    assert props["emotion"]["type"] == "string"
+    assert props["emotion"]["enum"] == [
+        "default",
+        "happy",
+        "amused",
+        "focused",
+        "angry",
+        "sleepy",
+        "sad",
+        "shy",
+        "surprised",
+        "smug",
+        "sweat",
+        "cry",
+        "smile_closed",
+        "disgust",
+        "tongue",
+    ]
+    assert "set_avatar_emotion" in server._system_prompt("テスト")
+
+
+def _tool_call_lines(tool_calls, preface=None):
+    lines = []
+    if preface:
+        for ch in preface:
+            lines.append(_chunk({"content": ch}))
+    for idx, (name, arguments) in enumerate(tool_calls):
+        lines.append(
+            _chunk(
+                {
+                    "tool_calls": [
+                        {
+                            "index": idx,
+                            "id": f"call_{idx}",
+                            "function": {"name": name, "arguments": arguments},
+                        }
+                    ]
+                }
+            )
+        )
+    lines.append("data: [DONE]")
+    return lines
+
+
+def test_stream_collects_avatar_emotion_and_keeps_delegate_tools(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    calls = []
+    lines = _tool_call_lines(
+        [
+            ("set_avatar_emotion", '{"emotion":" Happy "}'),
+            ("delegate_task", '{"task":"東京の天気","timeout_sec":120}'),
+        ],
+        preface="嬉しそうだね。",
+    )
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        calls.append(json)
+        return FakeStreamResp(lines)
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    delegations = []
+    emotions = []
+    out = list(
+        server.generate_reply_stream(
+            [], "やあ", delegations=delegations, emotions=emotions
+        )
+    )
+    assert out == ["嬉しそうだね。"]
+    assert emotions == ["happy"]
+    assert delegations == [
+        {"name": "delegate_task", "task": "東京の天気", "timeout_sec": 120.0}
+    ]
+    assert [t["function"]["name"] for t in calls[0]["tools"]] == [
+        "delegate_task",
+        "set_avatar_emotion",
+    ]
+
+
+def test_stream_emotion_only_without_sentence_punctuation_keeps_speech(
+    tmp_path, monkeypatch
+):
+    _auth(tmp_path, monkeypatch)
+    lines = _tool_call_lines(
+        [("set_avatar_emotion", '{"emotion":"happy"}')], preface="うん"
+    )
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        return FakeStreamResp(lines)
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    delegations = []
+    emotions = []
+    out = list(
+        server.generate_reply_stream(
+            [], "やあ", delegations=delegations, emotions=emotions
+        )
+    )
+    assert out == ["うん"]
+    assert emotions == ["happy"]
+    assert delegations == []
+
+
+def test_stream_emotions_only_attaches_tools(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        calls.append(json)
+        return FakeStreamResp(_content_lines("やあ。"))
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    emotions = []
+    out = list(server.generate_reply_stream([], "やあ", emotions=emotions))
+    assert out == ["やあ。"]
+    assert emotions == []
+    assert [t["function"]["name"] for t in calls[0]["tools"]] == [
+        "delegate_task",
+        "set_avatar_emotion",
+    ]
+    assert calls[0]["max_tokens"] == 1024
+
+
+def test_ws_emotion_not_emitted_or_logged_after_bargein(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class BlockingEmotionStream(FakeStreamResp):
+        def __init__(self):
+            super().__init__([])
+
+        def iter_lines(self):
+            yield _chunk({"content": "嬉しそうだね。"})
+            entered.set()
+            assert release.wait(2.0)
+            yield _chunk(
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_e",
+                            "function": {
+                                "name": "set_avatar_emotion",
+                                "arguments": '{"emotion":"happy"}',
+                            },
+                        }
+                    ]
+                }
+            )
+            finished.set()
+            yield "data: [DONE]"
+
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, lambda req: [])
+    monkeypatch.setattr(
+        server.httpx, "stream", lambda *a, **k: BlockingEmotionStream()
+    )
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        assert entered.wait(2.0)
+        _recv_until(ws, lambda m: m.get("type") == "say")
+        _barge_in(ws)
+        release.set()
+        assert finished.wait(2.0)
+        time.sleep(0.1)
+        ws.send_json({"type": "stop"})
+        msgs = []
+        while True:
+            msg = ws.receive_json()
+            msgs.append(msg)
+            if msg.get("type") == "state" and msg.get("value") == "idle":
+                break
+        assert not [m for m in msgs if m.get("type") == "emotion"]
+        sess = server._current
+        recs = []
+        if sess._log_path.is_file():
+            recs = [
+                json.loads(line)
+                for line in sess._log_path.read_text(encoding="utf-8").splitlines()
+            ]
+        assert not [r for r in recs if r.get("type") == "emotion"]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        '{"emotion":',
+        '["happy"]',
+        "{}",
+        '{"emotion": 3}',
+        '{"emotion": "excited"}',
+    ],
+)
+def test_stream_invalid_avatar_emotion_is_skipped_with_warning(
+    tmp_path, monkeypatch, caplog, arguments
+):
+    _auth(tmp_path, monkeypatch)
+    lines = _tool_call_lines([("set_avatar_emotion", arguments)], preface="やあ。")
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        return FakeStreamResp(lines)
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    delegations = []
+    emotions = []
+    with caplog.at_level("WARNING"):
+        out = list(
+            server.generate_reply_stream(
+                [], "やあ", delegations=delegations, emotions=emotions
+            )
+        )
+    assert out == ["やあ。"]
+    assert emotions == []
+    assert delegations == []
+    assert "set_avatar_emotion arguments invalid" in caplog.text
+
+
+def test_stream_avatar_emotion_ignored_when_emotions_is_none(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    lines = _tool_call_lines(
+        [("set_avatar_emotion", '{"emotion":"happy"}')], preface="やあ。"
+    )
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        return FakeStreamResp(lines)
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    delegations = []
+    out = list(server.generate_reply_stream([], "やあ", delegations=delegations))
+    assert out == ["やあ。"]
+    assert delegations == []
+
+
+def test_ws_emotion_event_emitted_and_logged(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    lines = _tool_call_lines(
+        [("set_avatar_emotion", '{"emotion":"happy"}')], preface="嬉しそうだね。"
+    )
+    _setup_ws(monkeypatch, fake_mgr, lambda req: lines)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(ws, lambda m: m.get("type") == "emotion")
+        assert seen[-1] == {"type": "emotion", "emotion": "happy"}
+        say_idx = next(i for i, m in enumerate(seen) if m.get("type") == "say")
+        emo_idx = next(i for i, m in enumerate(seen) if m.get("type") == "emotion")
+        assert say_idx < emo_idx
+        sess = server._current
+        deadline = time.time() + 2.0
+        lines_json = []
+        while time.time() < deadline:
+            if sess._log_path.is_file():
+                lines_json = [
+                    json.loads(line)
+                    for line in sess._log_path.read_text(encoding="utf-8").splitlines()
+                ]
+                if any(
+                    e.get("type") == "emotion" and e.get("emotion") == "happy"
+                    for e in lines_json
+                ):
+                    break
+            time.sleep(0.02)
+        assert any(
+            e.get("type") == "emotion" and e.get("emotion") == "happy"
+            for e in lines_json
+        )
+        ws.send_json({"type": "stop"})
+        while True:
+            msg = ws.receive_json()
+            if msg.get("type") == "state" and msg.get("value") == "idle":
+                break
+
+
 def test_stream_collects_delegation_and_suppresses_trailing_content(tmp_path, monkeypatch):
     _auth(tmp_path, monkeypatch)
     calls = []

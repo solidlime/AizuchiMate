@@ -854,7 +854,7 @@ def test_bc_timing_threshold_default_0_25(monkeypatch):
     assert captured["timing_threshold"] == pytest.approx(0.25)
 
 
-def test_bc_same_code_cooldown_default_4_0(monkeypatch, tmp_path):
+def test_bc_same_code_cooldown_default_2_0(monkeypatch, tmp_path):
     captured = {}
     orig = server.env_float_guarded
 
@@ -870,7 +870,7 @@ def test_bc_same_code_cooldown_default_4_0(monkeypatch, tmp_path):
     with client.websocket_connect("/ws") as ws:
         _start(ws)
         _drain_until_idle(ws)
-    assert captured["default"] == pytest.approx(4.0)
+    assert captured["default"] == pytest.approx(2.0)
 
 
 def test_bc_env_nan_values_fall_back_to_defaults(monkeypatch, tmp_path):
@@ -1159,7 +1159,7 @@ def test_text_bc_low_confidence_returns_c1(monkeypatch, tmp_path):
     engine = _setup(monkeypatch, tmp_path)
     engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
     monkeypatch.setenv("BC_TEXT", "1")
-    model = FakeTextBcModel({"class": "empathy", "prob": 0.3, "complete": 0.2, "scores": {}})
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.29, "complete": 0.2, "scores": {}})
     monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
@@ -1179,7 +1179,7 @@ def test_text_bc_low_confidence_returns_c1(monkeypatch, tmp_path):
         assert bc["acoustic_role"] == BC_INFO["pragmatic_role_ja"]
         assert bc["acoustic_p_bc"] == pytest.approx(BC_INFO["p_bc"])
         assert bc["text_class"] == "empathy"
-        assert bc["text_prob"] == pytest.approx(0.3)
+        assert bc["text_prob"] == pytest.approx(0.29)
         _drain_until_idle(ws)
 
 
@@ -2142,7 +2142,7 @@ def test_text_bc_mid_utterance_suppresses_reply_class(monkeypatch, tmp_path):
     engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
     monkeypatch.setenv("BC_TEXT", "1")
     monkeypatch.delenv("BC_TEXT_MID_COMPLETE", raising=False)
-    model = FakeTextBcModel({"class": "work", "prob": 0.9, "complete": 0.5, "scores": {}})
+    model = FakeTextBcModel({"class": "work", "prob": 0.9, "complete": 0.4, "scores": {}})
     monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
@@ -2153,6 +2153,52 @@ def test_text_bc_mid_utterance_suppresses_reply_class(monkeypatch, tmp_path):
         msgs = _drain_until_idle(ws)
     assert not [m for m in msgs if m.get("type") == "bc"]
     assert len(model.calls) == 1
+
+
+def test_text_bc_complete_0_92_not_suppressed(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    monkeypatch.delenv("BC_TEXT_COMPLETE_MAX", raising=False)
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.9, "complete": 0.92, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("今日の予定を確認して")
+        ws.send_bytes(_loud())
+        bc = ws.receive_json()
+        assert bc["type"] == "bc" and bc["code"] == "C10"
+        assert bc["bc_source"] == "text"
+        assert bc["text_complete"] == pytest.approx(0.92)
+        _drain_until_idle(ws)
+
+
+def test_bc_skip_logged_to_jsonl_for_text_complete(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO, predicted_code="C7")]}
+    monkeypatch.setenv("BC_TEXT", "1")
+    model = FakeTextBcModel({"class": "empathy", "prob": 0.9, "complete": 0.96, "scores": {}})
+    monkeypatch.setattr(server, "create_text_bc_model", lambda: model)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        _set_session_partial("今日の予定を確認して")
+        ws.send_bytes(_loud())
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "bc"]
+    logs = list((tmp_path / "sessions").glob("*.jsonl"))
+    assert logs
+    recs = [json.loads(line) for line in logs[0].read_text(encoding="utf-8").splitlines()]
+    skips = [r for r in recs if r.get("type") == "bc_skip"]
+    assert len(skips) == 1
+    assert skips[0]["reason"] == "text_complete"
+    assert skips[0]["code"] == "C7"
+    assert skips[0]["class"] == "empathy"
+    assert skips[0]["prob"] == pytest.approx(0.9)
+    assert skips[0]["complete"] == pytest.approx(0.96)
+    assert skips[0]["partial_text"] == "今日の予定を確認して"
 
 
 def test_bc_event_includes_partial_text_and_speech_elapsed(monkeypatch, tmp_path):
@@ -2203,14 +2249,22 @@ def test_partial_text_events_throttle_dedupe_and_clear(monkeypatch, tmp_path):
             if m.get("type") == "partial_text"
         ]
         assert partials == [
-            ("こんにちは", False),
-            ("こんにちは世界", False),
-            ("", False),
+            ("こんにちは", True),
+            ("こんにちは世界", True),
+            ("", True),
         ]
         _drain_until_idle(ws)
     logs = list((tmp_path / "sessions").glob("*.jsonl"))
-    for path in logs:
-        assert '"type": "partial_text"' not in path.read_text(encoding="utf-8")
+    assert logs
+    recs = [
+        json.loads(line)
+        for line in logs[0].read_text(encoding="utf-8").splitlines()
+    ]
+    assert [r["text"] for r in recs if r.get("type") == "partial_text"] == [
+        "こんにちは",
+        "こんにちは世界",
+        "",
+    ]
 
 
 def test_normal_turn_partial_text_then_bc_then_user_text_without_clear(monkeypatch, tmp_path):

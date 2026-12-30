@@ -59,34 +59,37 @@ def test_resolve_text_bc_branches():
     assert r["code"] == "C10" and r["source"] == "text"
     assert r["class"] == "empathy" and r["prob"] == pytest.approx(0.9)
 
-    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.3))
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.29))
     assert r["code"] == "C1" and r["source"] == "lowconf"
-    assert r["class"] == "empathy" and r["prob"] == pytest.approx(0.3)
+    assert r["class"] == "empathy" and r["prob"] == pytest.approx(0.29)
 
-    r = text_bc.resolve_text_bc("C7", _result("none", 0.3))
+    r = text_bc.resolve_text_bc("C7", _result("none", 0.29))
     assert r["code"] == "C1" and r["source"] == "lowconf"
 
 
-def test_resolve_text_bc_default_min_conf_0_40(monkeypatch):
+def test_resolve_text_bc_default_min_conf_0_30(monkeypatch):
     monkeypatch.delenv("BC_TEXT_MIN_CONF", raising=False)
-    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.39, complete=0.5))
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.29, complete=0.5))
     assert r["code"] == "C1" and r["source"] == "lowconf"
-    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.40, complete=0.5))
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.30, complete=0.5))
     assert r["code"] == "C10" and r["source"] == "text"
 
 
 def test_resolve_text_bc_complete_suppresses(monkeypatch):
     monkeypatch.delenv("BC_TEXT_MIN_CONF", raising=False)
     monkeypatch.delenv("BC_TEXT_COMPLETE_MAX", raising=False)
-    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=0.9))
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=0.95))
     assert r["code"] is None and r["source"] == "text_complete"
     assert r["class"] == "empathy" and r["prob"] == pytest.approx(0.9)
-    assert r["complete"] == pytest.approx(0.9)
+    assert r["complete"] == pytest.approx(0.95)
 
-    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.3, complete=0.95))
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.29, complete=0.96))
     assert r["code"] is None and r["source"] == "text_complete"
 
-    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=0.89))
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=0.92))
+    assert r["code"] == "C10" and r["source"] == "text"
+
+    r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=0.94))
     assert r["code"] == "C10" and r["source"] == "text"
 
     r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9, complete=None))
@@ -113,13 +116,15 @@ def test_resolve_text_bc_min_conf_env(monkeypatch):
 def test_resolve_text_bc_mid_utterance_suppresses_reply_classes(monkeypatch):
     monkeypatch.delenv("BC_TEXT_MID_COMPLETE", raising=False)
     for cls in sorted(text_bc.MID_REPLY_CLASSES):
-        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.849))
+        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.49))
         assert r["code"] is None and r["source"] == "text_mid_suppress"
         r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=None))
         assert r["code"] is None and r["source"] == "text_mid_suppress"
-        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.85))
+        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.50))
         assert r["source"] == "text" and r["code"] == text_bc.TEXT_BC_CLIP[cls]
-        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.9))
+        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.60))
+        assert r["source"] == "text" and r["code"] == text_bc.TEXT_BC_CLIP[cls]
+        r = text_bc.resolve_text_bc("C7", _result(cls, 0.9, complete=0.95))
         assert r["code"] is None and r["source"] == "text_complete"
 
 
@@ -461,7 +466,7 @@ def test_resolve_text_bc_survives_bad_env(monkeypatch):
         monkeypatch.setenv("BC_TEXT_MIN_CONF", raw)
         r = text_bc.resolve_text_bc("C7", _result("empathy", 0.9))
         assert r["code"] == "C10" and r["source"] == "text"
-        r = text_bc.resolve_text_bc("C7", _result("empathy", 0.3))
+        r = text_bc.resolve_text_bc("C7", _result("empathy", 0.29))
         assert r["code"] == "C1" and r["source"] == "lowconf"
         assert text_bc.resolve_text_bc("C7", None)["code"] is None
         assert text_bc.resolve_text_bc("C1", None)["code"] == "C1"

@@ -350,6 +350,7 @@
     if (!queue.length) {
       playing = false;
       currentAudio = null;
+      setAvatarSpeaking(false);
       if (lastPlayedKind === "say" && ws && ws.readyState === WebSocket.OPEN && capturing) {
         ws.send(JSON.stringify({ type: "playback_done" }));
       }
@@ -370,7 +371,6 @@
     const finish = () => {
       if (done) return;
       done = true;
-      setAvatarSpeaking(false);
       if (meter) meter.release();
       if (token !== sessionToken) return;
       if (currentAudio === audio) currentAudio = null;
