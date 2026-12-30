@@ -366,3 +366,52 @@ def test_compact_history_leading_assistant_still_compacts():
     assert out.history[0]["content"].startswith(SUMMARY_PREFIX)
     assert out.history[1]["role"] == "user"
     assert "先頭の応答" in seen["prompt"][1]["content"]
+
+
+
+def test_maybe_compact_force_short_two_messages_summarizes_all():
+    history = [_msg("user", "あ" * 100), _msg("assistant", "い" * 100)]
+    seen = {}
+
+    def summarizer(prompt):
+        seen["prompt"] = prompt
+        return "要約"
+
+    out = maybe_compact(history, summarizer=summarizer, force=True)
+    assert out.compacted is True
+    assert out.history == [_msg("user", SUMMARY_PREFIX + "要約")]
+    assert out.removed_messages == 2
+    assert "あ" * 100 in seen["prompt"][1]["content"]
+    assert "い" * 100 in seen["prompt"][1]["content"]
+
+
+def test_maybe_compact_force_short_four_messages_keeps_recent_by_default_keep():
+    history = [
+        _msg("user", "あ" * 100),
+        _msg("assistant", "い" * 100),
+        _msg("user", "う" * 100),
+        _msg("assistant", "え" * 100),
+    ]
+    out = maybe_compact(history, summarizer=lambda p: "要約", force=True)
+    assert out.compacted is True
+    assert out.history[0]["content"] == SUMMARY_PREFIX + "要約"
+    assert out.history[1:] == history[-2:]
+    assert out.removed_messages == 2
+
+
+def test_maybe_compact_auto_does_not_adjust_default_keep():
+    history = [
+        _msg("user", "あ" * 100),
+        _msg("assistant", "い" * 100),
+        _msg("user", "う" * 100),
+        _msg("assistant", "え" * 100),
+    ]
+    called = []
+    out = maybe_compact(
+        history,
+        summarizer=lambda p: called.append(p) or "要約",
+        context_window=150,
+        reserve_tokens=0,
+    )
+    assert called == []
+    assert out.compacted is False

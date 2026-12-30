@@ -191,6 +191,8 @@ def _split_index(messages: list[dict], keep_recent_tokens: int) -> int:
     if not messages:
         return 0
     budget = max(0, int(keep_recent_tokens))
+    if budget <= 0:
+        return len(messages)
     idx = len(messages)
     used = 0
     while idx > 0:
@@ -316,10 +318,24 @@ def maybe_compact(
             removed_messages=0, tokens_before=tokens_before, tokens_after=tokens_before,
             error=None,
         )
-    return compact_history(
+    keep = keep_recent_tokens
+    if force and keep is None:
+        default_keep = _resolve_keep_recent_tokens(None)
+        if tokens_before <= default_keep:
+            keep = max(1, tokens_before // 2)
+    result = compact_history(
         history,
         summarizer=summarizer,
-        keep_recent_tokens=keep_recent_tokens,
+        keep_recent_tokens=keep,
         custom_instructions=custom_instructions,
     )
+    if force and not result.compacted and result.error is None and len(history) > 1:
+        # 2メッセージ程度で直近を残すと古い範囲が空になる場合、全文を要約対象にする。
+        result = compact_history(
+            history,
+            summarizer=summarizer,
+            keep_recent_tokens=0,
+            custom_instructions=custom_instructions,
+        )
+    return result
 

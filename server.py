@@ -34,6 +34,7 @@ from aizuchi.audio import (
     rms,
 )
 from aizuchi import nous, task_store
+from aizuchi.compact import history_tokens, maybe_compact
 from aizuchi.maai_bc import BcGate, MaaiBcEngine, interpret_to_bc
 from aizuchi.text_bc import (
     PartialAudioBuffer,
@@ -305,6 +306,27 @@ AVATAR_EMOTION_TOOL = {
 AVATAR_EMOTION_PROMPT = (
     "表情を変えるときは set_avatar_emotion を呼ぶ（常に呼ぶ必要はない、感情が変わったときだけ、戻すときは default）。"
 )
+COMPACT_CONTEXT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "compact_context",
+        "description": "会話履歴を要約して文脈を圧縮する。会話が長くなったときや、ユーザーに『要約して/圧縮して』と言われたときに使う。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "instructions": {
+                    "type": "string",
+                    "description": "要約時に特に残したい指示・観点（任意）",
+                }
+            },
+            "required": [],
+        },
+    },
+}
+COMPACT_CONTEXT_PROMPT = (
+    "会話が長くなったときや要約・圧縮を求められたら compact_context を使う（instructions に残したい観点を任意で指定できる）。"
+    "使うときは前置きを固定せず自然に一言添える。"
+)
 _subagent: PiSubagentPool | None = None
 _subagent_lock = threading.Lock()
 
@@ -479,6 +501,35 @@ def _filter_special_tokens(text: str) -> str:
     return flt.feed(text) + flt.flush()
 
 
+DEFAULT_COMPACT_TIMEOUT_SEC = 60.0
+_COMPACT_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _compact_timeout() -> float:
+    raw = os.environ.get("AIZUCHI_COMPACT_TIMEOUT_SEC")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_COMPACT_TIMEOUT_SEC
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 0.0
+    if not math.isfinite(value) or value <= 0:
+        LOG.warning(
+            "AIZUCHI_COMPACT_TIMEOUT_SEC=%r invalid; using %.0f",
+            raw,
+            DEFAULT_COMPACT_TIMEOUT_SEC,
+        )
+        return DEFAULT_COMPACT_TIMEOUT_SEC
+    return value
+
+
+def _compact_instructions_for_log(instructions: str | None) -> str | None:
+    if instructions is None:
+        return None
+    cleaned = _COMPACT_CTRL_RE.sub(" ", str(instructions))
+    return " ".join(cleaned.split())[:200]
+
+
 def _filtered_stream(stream, raw_parts: list[str] | None = None):
     flt = _SpecialTokenFilter()
     for delta in stream:
@@ -594,6 +645,26 @@ def _llm_attempt(
     return content, "", status
 
 
+def _llm_summarize(messages: list[dict]) -> str:
+    """compact.py の summarizer。build_summary_prompt の messages をそのまま LLM に渡す。"""
+    base_url, key, model = _llm_settings()
+    content, reason, status = _llm_attempt(
+        base_url,
+        key,
+        model,
+        messages,
+        temperature=0.3,
+        max_tokens=1024,
+        timeout=_compact_timeout(),
+    )
+    if not reason or (content and reason == "finish_reason=length"):
+        return content
+    LOG.warning(
+        "LLM summarize failed: model=%s status=%s reason=%s", model, status, reason
+    )
+    raise LLMGenerationError(f"llm summarize failed: {reason}")
+
+
 _persona_prompt_cache: str | None = None
 _persona_prompt_fn = None
 _persona_prompt_at = 0.0
@@ -621,7 +692,13 @@ def _persona_prompt() -> str:
 
 def _system_prompt(user_text: str = "") -> str:
     return "\n\n".join(
-        [_persona_prompt(), SYSTEM_PROMPT, DELEGATE_PROMPT, AVATAR_EMOTION_PROMPT]
+        [
+            _persona_prompt(),
+            SYSTEM_PROMPT,
+            DELEGATE_PROMPT,
+            AVATAR_EMOTION_PROMPT,
+            COMPACT_CONTEXT_PROMPT,
+        ]
     )
 
 
@@ -837,6 +914,8 @@ def _delegate_search_text(query: str = "") -> str:
 
 def _delegation_fallback(actions: list[str], results: list[str] | None = None) -> str:
     texts = [" ".join(str(r).split()) for r in (results or []) if str(r or "").strip()]
+    if "compact_error" in actions:
+        return "ごめん、会話の圧縮ができなかったよ。"
     if "error" in actions:
         return "ごめん、依頼を受け付けられなかったよ。"
     if "status" in actions:
@@ -851,6 +930,8 @@ def _delegation_fallback(actions: list[str], results: list[str] | None = None) -
         return "中止したよ。"
     if "ack" in actions or "list" in actions:
         return "わかった。"
+    if "compact" in actions:
+        return "会話を圧縮するね。"
     return "うん。"
 
 
@@ -860,6 +941,7 @@ def generate_reply_stream(
     delegations: list | None = None,
     emotions: list[str] | None = None,
     delegate_errors: list[str] | None = None,
+    compact_requests: list | None = None,
 ):
     """Yield sentence chunks; tool-only replies get one follow-up turn for speech."""
     if generate_reply is not _ORIGINAL_GENERATE_REPLY:
@@ -867,8 +949,12 @@ def generate_reply_stream(
         if text:
             yield text
         return
-    use_tools = (delegations is not None or emotions is not None) and _agent_enabled()
-    tools = [DELEGATE_TOOL, AVATAR_EMOTION_TOOL] if use_tools else None
+    use_tools = (
+        delegations is not None or emotions is not None or compact_requests is not None
+    ) and _agent_enabled()
+    tools = (
+        [DELEGATE_TOOL, AVATAR_EMOTION_TOOL, COMPACT_CONTEXT_TOOL] if use_tools else None
+    )
     max_tokens = _llm_tool_max_tokens() if use_tools else 512
     base_url, key, model = _llm_settings()
     messages = [
@@ -933,7 +1019,11 @@ def generate_reply_stream(
             if collected:
                 appended = 0
                 processed: list[tuple[dict, str]] = []
-                if delegations is not None or emotions is not None:
+                if (
+                    delegations is not None
+                    or emotions is not None
+                    or compact_requests is not None
+                ):
                     for tc in collected:
                         fn = tc.get("function") or {}
                         name = fn.get("name")
@@ -974,6 +1064,66 @@ def generate_reply_stream(
                             emotions.append(emotion)
                             appended += 1
                             processed.append((tc, str(name)))
+                            continue
+                        if name == "compact_context":
+                            if compact_requests is None:
+                                LOG.warning("unknown tool_call ignored")
+                                continue
+                            if compact_requests:
+                                LOG.warning("duplicate compact_context ignored")
+                                tool_results[id(tc)] = "ok"
+                                processed.append((tc, "compact_context"))
+                                continue
+                            raw_args = fn.get("arguments") or "{}"
+                            if not isinstance(raw_args, str):
+                                raw_args = str(raw_args)
+                            parse_error = ""
+                            try:
+                                args = json.loads(raw_args)
+                            except Exception as exc:
+                                parse_error = type(exc).__name__
+                                args = {}
+                            if not parse_error and not isinstance(args, dict):
+                                parse_error = f"not-dict:{type(args).__name__}"
+                                args = {}
+                            if parse_error:
+                                LOG.warning(
+                                    "compact_context arguments invalid: reason=%s args_len=%d",
+                                    parse_error,
+                                    len(raw_args),
+                                )
+                                tool_results[id(tc)] = "エラー: compact_context の引数が不正"
+                                action_kinds.append("compact_error")
+                                processed.append((tc, "compact_context"))
+                                continue
+                            instructions_raw = args.get("instructions")
+                            if instructions_raw is None:
+                                instructions = ""
+                            elif isinstance(instructions_raw, str):
+                                if len(instructions_raw) > 500:
+                                    LOG.warning(
+                                        "compact_context arguments invalid: reason=instructions too long len=%d",
+                                        len(instructions_raw),
+                                    )
+                                    tool_results[id(tc)] = "エラー: instructions が長すぎる（最大500字）"
+                                    action_kinds.append("compact_error")
+                                    processed.append((tc, "compact_context"))
+                                    continue
+                                instructions = instructions_raw.strip()
+                            else:
+                                LOG.warning(
+                                    "compact_context arguments invalid: reason=instructions invalid type:%s",
+                                    type(instructions_raw).__name__,
+                                )
+                                tool_results[id(tc)] = "エラー: instructions は文字列で指定する"
+                                action_kinds.append("compact_error")
+                                processed.append((tc, "compact_context"))
+                                continue
+                            compact_requests.append({"instructions": instructions})
+                            tool_results[id(tc)] = "ok"
+                            action_kinds.append("compact")
+                            appended += 1
+                            processed.append((tc, "compact_context"))
                             continue
                         if delegations is None:
                             LOG.warning("unknown tool_call ignored")
@@ -1178,7 +1328,9 @@ def generate_reply_stream(
                 )
                 if yielded and not needs_followup:
                     return
-                if "error" in action_kinds:
+                if "compact_error" in action_kinds:
+                    hint = "ツール引数が不正で圧縮できなかったことを短く伝える。"
+                elif "error" in action_kinds:
                     hint = "ツール結果のエラー内容をユーザーに短く伝える。依頼は受け付けていない。"
                 elif "status" in action_kinds or "search" in action_kinds:
                     hint = "ツール結果を踏まえてユーザーに簡潔に答える。"
@@ -1190,6 +1342,8 @@ def generate_reply_stream(
                     hint = "中止したことを短く伝える。"
                 elif "ack" in action_kinds or "list" in action_kinds:
                     hint = "了解したことを短く伝える。"
+                elif "compact" in action_kinds:
+                    hint = "会話を圧縮することを短く自然に伝える（成否の断定はしない）。"
                 else:
                     hint = "感情を変えた反応を短く言う。"
                 follow_messages = [dict(m) for m in messages]
@@ -2500,6 +2654,199 @@ class Session:
             return "既に中止済み"
         return "実行中ではない/見つからない"
 
+    def _record_compact_event(
+        self,
+        *,
+        auto: bool,
+        tokens_before: int,
+        tokens_after: int,
+        removed_messages: int,
+        summary: str | None,
+        instructions: str | None,
+        error: str | None,
+        emit_ws: bool,
+        compacted: bool = True,
+    ) -> None:
+        if emit_ws:
+            self.emit(
+                {
+                    "type": "context_compacted",
+                    "auto": auto,
+                    "compacted": compacted,
+                    "tokens_before": tokens_before,
+                    "tokens_after": tokens_after,
+                    "removed_messages": removed_messages,
+                    "summary_length": len(summary or ""),
+                },
+                log=False,
+            )
+        self._log_event(
+            {
+                "type": "compact",
+                "auto": auto,
+                "tokens_before": tokens_before,
+                "tokens_after": tokens_after,
+                "removed_messages": removed_messages,
+                "instructions": _compact_instructions_for_log(instructions),
+                "error": error,
+            }
+        )
+
+    def _auto_compact_history(self, gen: int | None) -> list[dict]:
+        with self._state_lock:
+            if self._closed or self._stop.is_set():
+                return list(self.history)
+            if gen is not None and self._gen != gen:
+                return list(self.history)
+            snapshot = [dict(m) for m in self.history]
+        try:
+            result = maybe_compact(snapshot, summarizer=_llm_summarize)
+        except Exception as exc:
+            LOG.warning("auto compaction error: %s", type(exc).__name__)
+            return snapshot
+        if result.compacted:
+            with self._state_lock:
+                if (
+                    self._closed
+                    or self._stop.is_set()
+                    or (gen is not None and self._gen != gen)
+                ):
+                    LOG.warning("auto compaction discarded: turn superseded")
+                    return snapshot
+                self.history = [dict(m) for m in result.history]
+            self._record_compact_event(
+                auto=True,
+                tokens_before=result.tokens_before,
+                tokens_after=result.tokens_after,
+                removed_messages=result.removed_messages,
+                summary=result.summary,
+                instructions=None,
+                error=None,
+                emit_ws=True,
+            )
+            return [dict(m) for m in result.history]
+        if result.error:
+            with self._state_lock:
+                if (
+                    self._closed
+                    or self._stop.is_set()
+                    or (gen is not None and self._gen != gen)
+                ):
+                    LOG.warning("auto compaction failure discarded: turn superseded")
+                    return snapshot
+            LOG.warning("auto compaction failed: %s", result.error)
+            self._record_compact_event(
+                auto=True,
+                tokens_before=result.tokens_before,
+                tokens_after=result.tokens_after,
+                removed_messages=result.removed_messages,
+                summary=None,
+                instructions=None,
+                error=result.error,
+                emit_ws=False,
+            )
+        return snapshot
+
+    def _apply_manual_compaction(self, requests: list, gen: int | None) -> None:
+        for req in requests[:1]:
+            instructions = str((req or {}).get("instructions") or "")
+            with self._state_lock:
+                if self._closed or self._stop.is_set():
+                    return
+                if gen is not None and self._gen != gen:
+                    return
+                snapshot = [dict(m) for m in self.history]
+            try:
+                result = maybe_compact(
+                    snapshot,
+                    summarizer=_llm_summarize,
+                    custom_instructions=instructions or None,
+                    force=True,
+                )
+            except Exception as exc:
+                with self._state_lock:
+                    if (
+                        self._closed
+                        or self._stop.is_set()
+                        or (gen is not None and self._gen != gen)
+                    ):
+                        LOG.warning("manual compaction discarded: turn superseded")
+                        return
+                LOG.warning("manual compaction error: %s", type(exc).__name__)
+                error = type(exc).__name__
+                tokens = history_tokens(snapshot)
+                self._record_compact_event(
+                    auto=False,
+                    tokens_before=tokens,
+                    tokens_after=tokens,
+                    removed_messages=0,
+                    summary=None,
+                    instructions=instructions,
+                    error=error,
+                    emit_ws=False,
+                )
+                self.emit(
+                    {"type": "error", "message": "会話の圧縮に失敗した"}, log=False
+                )
+                continue
+            if result.compacted:
+                with self._state_lock:
+                    if (
+                        self._closed
+                        or self._stop.is_set()
+                        or (gen is not None and self._gen != gen)
+                    ):
+                        LOG.warning("manual compaction discarded: turn superseded")
+                        return
+                    self.history = [dict(m) for m in result.history]
+                self._record_compact_event(
+                    auto=False,
+                    tokens_before=result.tokens_before,
+                    tokens_after=result.tokens_after,
+                    removed_messages=result.removed_messages,
+                    summary=result.summary,
+                    instructions=instructions,
+                    error=None,
+                    emit_ws=True,
+                )
+                continue
+            with self._state_lock:
+                if (
+                    self._closed
+                    or self._stop.is_set()
+                    or (gen is not None and self._gen != gen)
+                ):
+                    LOG.warning("manual compaction discarded: turn superseded")
+                    return
+            if result.error:
+                LOG.warning("manual compaction failed: %s", result.error)
+                self._record_compact_event(
+                    auto=False,
+                    tokens_before=result.tokens_before,
+                    tokens_after=result.tokens_after,
+                    removed_messages=result.removed_messages,
+                    summary=None,
+                    instructions=instructions,
+                    error=result.error,
+                    emit_ws=False,
+                )
+                self.emit(
+                    {"type": "error", "message": "会話の圧縮に失敗した"}, log=False
+                )
+                continue
+            LOG.info("manual compaction skipped: nothing to compact")
+            self._record_compact_event(
+                auto=False,
+                tokens_before=result.tokens_before,
+                tokens_after=result.tokens_after,
+                removed_messages=result.removed_messages,
+                summary=None,
+                instructions=instructions,
+                error=None,
+                emit_ws=True,
+                compacted=False,
+            )
+
     def _handle_report(self, rep: dict) -> None:
         rid = rep.get("id")
         if rid:
@@ -2518,7 +2865,6 @@ class Session:
                 self.report_q.put(rep)
                 return
             gen = self._gen
-            history_snapshot = list(self.history)
         ok = bool(rep.get("ok"))
         goal = str(rep.get("goal") or "")
         result = str(rep.get("result") or "")
@@ -2579,6 +2925,7 @@ class Session:
         t_stream0 = time.monotonic()
         t_llm = t_stream0
         try:
+            history_snapshot = self._auto_compact_history(gen)
             stream = generate_reply_stream(history_snapshot, report_text)
             try:
                 for chunk in stream:
@@ -2655,7 +3002,6 @@ class Session:
                                 {"role": "assistant", "content": "".join(spoken)},
                             ]
                         )
-                        self.history = self.history[-10:]
                         acked = bool(rep.get("id"))
                 if acked:
                     try:
@@ -2743,12 +3089,13 @@ class Session:
                     if lp is not None:
                         user_msg["avg_logprob"] = lp
                     self.emit(user_msg)
-                    history_snapshot = list(self.history)
                 speech_end = float(turn_ctx.get("t_speech_end", t_stt0))
                 spoken: list[str] = []
                 delegations: list[dict] = []
                 emotions: list[str] = []
                 delegate_errors: list[str] = []
+                compact_requests: list[dict] = []
+                history_snapshot = self._auto_compact_history(gen)
                 if generate_reply_stream is _ORIGINAL_GENERATE_REPLY_STREAM:
                     stream = generate_reply_stream(
                         history_snapshot,
@@ -2756,6 +3103,7 @@ class Session:
                         delegations,
                         emotions=emotions,
                         delegate_errors=delegate_errors,
+                        compact_requests=compact_requests,
                     )
                 else:
                     stream = generate_reply_stream(history_snapshot, user_text)
@@ -2897,7 +3245,8 @@ class Session:
                                     {"role": "assistant", "content": "".join(spoken)},
                                 ]
                             )
-                            self.history = self.history[-10:]
+                if compact_requests:
+                    self._apply_manual_compaction(compact_requests, gen)
                 if delegations:
                     with self._state_lock:
                         still = not self._closed and not self._stop.is_set()

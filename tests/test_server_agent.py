@@ -322,6 +322,7 @@ def test_stream_collects_avatar_emotion_and_keeps_delegate_tools(tmp_path, monke
     assert [t["function"]["name"] for t in calls[0]["tools"]] == [
         "delegate_task",
         "set_avatar_emotion",
+        "compact_context",
     ]
 
 
@@ -365,6 +366,7 @@ def test_stream_emotions_only_attaches_tools(tmp_path, monkeypatch):
     assert [t["function"]["name"] for t in calls[0]["tools"]] == [
         "delegate_task",
         "set_avatar_emotion",
+        "compact_context",
     ]
     assert calls[0]["max_tokens"] == 1024
 
