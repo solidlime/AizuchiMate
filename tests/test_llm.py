@@ -63,7 +63,7 @@ def test_model_env_override(tmp_path, monkeypatch):
     assert calls[0]["model"] == "custom/model"
 
 
-def test_empty_or_length_retries_once_then_fallback(tmp_path, monkeypatch, caplog):
+def test_empty_or_length_retries_once_then_raises(tmp_path, monkeypatch, caplog):
     _auth(tmp_path, monkeypatch)
     calls = []
 
@@ -73,8 +73,8 @@ def test_empty_or_length_retries_once_then_fallback(tmp_path, monkeypatch, caplo
 
     monkeypatch.setattr(server.httpx, "post", fake_post)
     with caplog.at_level(logging.WARNING):
-        reply = server.generate_reply([], "こんにちは")
-    assert reply == server.LLM_FALLBACK
+        with pytest.raises(server.LLMGenerationError):
+            server.generate_reply([], "こんにちは")
     assert len(calls) == 2
     assert "length" in caplog.text
     assert "sk-test-do-not-log" not in caplog.text

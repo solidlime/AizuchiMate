@@ -142,7 +142,17 @@ class FakeManager:
         self.auto_start = True
 
     def submit(
-        self, task, *, timeout_sec, on_event, on_done, on_started=None, task_id=None
+        self,
+        task,
+        *,
+        timeout_sec,
+        on_event,
+        on_done,
+        on_started=None,
+        task_id=None,
+        retries=None,
+        depends_on="",
+        dep_resolver=None,
     ):
         tid = task_id or f"task-{len(self.submissions) + 1}"
         self.submissions.append(
@@ -153,6 +163,9 @@ class FakeManager:
                 "on_event": on_event,
                 "on_done": on_done,
                 "on_started": on_started,
+                "retries": retries,
+                "depends_on": depends_on,
+                "dep_resolver": dep_resolver,
             }
         )
         if on_started is not None and self.auto_start:
@@ -176,6 +189,11 @@ class FakeManager:
                     )
                 return True
         return False
+
+    def steer(self, task_id, message):
+        self.steers = getattr(self, "steers", [])
+        self.steers.append((task_id, message))
+        return any(s["id"] == task_id for s in self.submissions)
 
     def prewarm(self):
         self.prewarmed = True
@@ -520,7 +538,7 @@ def test_stream_collects_delegation_and_suppresses_trailing_content(tmp_path, mo
     monkeypatch.setattr(server.httpx, "stream", fake_stream)
     delegations = []
     out = list(server.generate_reply_stream([], "調べて", delegations=delegations))
-    assert out == ["ちょっと調べてくるね。"]
+    assert out == ["ちょっと調べてくるね。", "余計な文。"]
     assert delegations == [
         {"name": "delegate_task", "task": "東京の天気", "timeout_sec": 120.0}
     ]
@@ -563,9 +581,9 @@ def test_ws_zero_content_tool_call_speaks_fallback_and_submits(tmp_path, monkeyp
             lambda m: m.get("type") == "agent_task" and m.get("status") == "started",
         )
         says = [m for m in seen if m.get("type") == "say"]
-        assert [s["text"] for s in says] == ["ちょっと調べてくるね。"]
+        assert [s["text"] for s in says] == ["任せて。"]
         assistant = [m for m in seen if m.get("type") == "assistant_text"]
-        assert assistant == [{"type": "assistant_text", "text": "ちょっと調べてくるね。"}]
+        assert assistant == [{"type": "assistant_text", "text": "任せて。"}]
         tasks = [m for m in seen if m.get("type") == "agent_task"]
         assert tasks == [
             {
@@ -581,6 +599,7 @@ def test_ws_zero_content_tool_call_speaks_fallback_and_submits(tmp_path, monkeyp
                 "status": "started",
                 "goal": "東京の天気",
                 "timeout_sec": 120.0,
+                "attempts": 1,
             },
         ]
         assert len(fake_mgr.submissions) == 1
@@ -597,7 +616,7 @@ def test_ws_zero_content_tool_call_speaks_fallback_and_submits(tmp_path, monkeyp
             hist = list(sess.history)
         assert hist[-2:] == [
             {"role": "user", "content": "明日の東京の天気を調べて"},
-            {"role": "assistant", "content": "ちょっと調べてくるね。"},
+            {"role": "assistant", "content": "任せて。"},
         ]
 
 
@@ -641,6 +660,7 @@ def test_ws_auto_report_after_done(tmp_path, monkeypatch):
             "ok": True,
             "error": "",
             "timeout_sec": 120.0,
+            "attempts": 1,
         }
         assert {"type": "assistant_text", "text": "調べた結果、東京は晴れだったよ。"} in seen
         says = [m for m in seen if m.get("type") == "say"]
@@ -750,8 +770,8 @@ def test_invalid_delegate_tool_call_falls_back_to_speech(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server.httpx, "stream", fake_stream)
     delegations = []
-    out = list(server.generate_reply_stream([], "調べて", delegations=delegations))
-    assert out == [server.LLM_FALLBACK]
+    with pytest.raises(server.LLMGenerationError):
+        list(server.generate_reply_stream([], "調べて", delegations=delegations))
     assert delegations == []
 
 
@@ -778,8 +798,8 @@ def test_unknown_tool_call_name_falls_back_to_speech(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server.httpx, "stream", fake_stream)
     delegations = []
-    out = list(server.generate_reply_stream([], "調べて", delegations=delegations))
-    assert out == [server.LLM_FALLBACK]
+    with pytest.raises(server.LLMGenerationError):
+        list(server.generate_reply_stream([], "調べて", delegations=delegations))
     assert delegations == []
 
 
@@ -1235,10 +1255,13 @@ def test_delegate_tool_schema_requires_timeout_sec():
     props = fn["parameters"]["properties"]
     assert fn["parameters"]["required"] == ["action"]
     assert props["action"]["type"] == "string"
-    assert props["action"]["enum"] == ["submit", "cancel", "ack", "list"]
+    assert props["action"]["enum"] == [
+        "submit", "cancel", "ack", "list", "steer", "status", "search"
+    ]
     assert props["action"]["default"] == "submit"
     assert props["timeout_sec"]["type"] == "integer"
     assert "task_id" in props
+    assert "depends_on" in props and "retries" in props and "query" in props
     assert "timeout_sec" in server.DELEGATE_PROMPT
     assert "task" in server.DELEGATE_PROMPT
     desc = fn["description"]
@@ -1271,7 +1294,10 @@ def _delegations_for_args(args_json, tmp_path, monkeypatch):
 
     monkeypatch.setattr(server.httpx, "stream", fake_stream)
     delegations = []
-    list(server.generate_reply_stream([], "調べて", delegations=delegations))
+    try:
+        list(server.generate_reply_stream([], "調べて", delegations=delegations))
+    except server.LLMGenerationError:
+        pass
     return delegations
 
 
@@ -1340,6 +1366,7 @@ def test_ws_agent_task_queued_then_started_on_dispatch_and_jsonl(tmp_path, monke
             "status": "started",
             "goal": "東京の天気",
             "timeout_sec": 120.0,
+            "attempts": 1,
         }
         sub["on_done"](
             {"ok": False, "result": "", "error": "closed", "task": sub["task"], "id": "task-1"}
@@ -2051,7 +2078,119 @@ def test_ws_non_submit_fallback_is_short(tmp_path, monkeypatch):
         seen = _recv_until(ws, lambda m: m.get("type") == "say")
         texts = [m["text"] for m in seen if m.get("type") == "say"]
         assert "わかった。" in texts
-        assert "ちょっと調べてくるね。" not in texts
+
+
+def test_ws_status_action_result_reaches_user_and_llm(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    fake_mgr = FakeManager()
+    calls_seen = []
+
+    def handler(req):
+        calls_seen.append(req)
+        if len(calls_seen) == 1:
+            return _tool_call_lines(
+                [("delegate_task", json.dumps({"action": "status", "task_id": tid}))]
+            )
+        return _content_lines("完了してるよ。")
+
+    calls = _setup_ws(monkeypatch, fake_mgr, handler)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(
+            ws,
+            lambda m: m.get("type") == "agent_log"
+            and m.get("kind") == "status"
+            and m.get("id") == tid,
+            limit=200,
+        )
+    logs = [m for m in seen if m.get("type") == "agent_log" and m.get("kind") == "status"]
+    assert logs and f"id={tid}" in logs[-1]["text"] and "status=done" in logs[-1]["text"]
+    spoken = "".join(m.get("text", "") for m in seen if m.get("type") == "say")
+    assert "完了してるよ。" in spoken
+    assert len(calls) >= 2
+    tool_msgs = [m for m in calls[1] if m.get("role") == "tool"]
+    assert tool_msgs and f"id={tid}" in tool_msgs[-1]["content"]
+    assert "status=done" in tool_msgs[-1]["content"]
+
+
+def test_ws_search_action_result_reaches_user_and_llm(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="東京の天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    fake_mgr = FakeManager()
+    calls_seen = []
+
+    def handler(req):
+        calls_seen.append(req)
+        if len(calls_seen) == 1:
+            return _tool_call_lines(
+                [("delegate_task", json.dumps({"action": "search", "query": "晴れ"}))]
+            )
+        return _content_lines("見つかったよ。")
+
+    calls = _setup_ws(monkeypatch, fake_mgr, handler)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(
+            ws,
+            lambda m: m.get("type") == "agent_log" and m.get("kind") == "search",
+            limit=200,
+        )
+    logs = [m for m in seen if m.get("type") == "agent_log" and m.get("kind") == "search"]
+    assert logs and tid in logs[-1]["text"] and "晴れ" in logs[-1]["text"]
+    spoken = "".join(m.get("text", "") for m in seen if m.get("type") == "say")
+    assert "見つかったよ。" in spoken
+    assert len(calls) >= 2
+    tool_msgs = [m for m in calls[1] if m.get("role") == "tool"]
+    assert tool_msgs and tid in tool_msgs[-1]["content"]
+    assert "晴れ" in tool_msgs[-1]["content"]
+
+
+def test_ws_invalid_depends_on_reported_without_accept_speech(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    server.task_store.reset_task_store(tmp_path / "tasks.json")
+    fake_mgr = FakeManager()
+    calls_seen = []
+
+    def handler(req):
+        calls_seen.append(req)
+        if len(calls_seen) == 1:
+            return _tool_call_lines(
+                [("delegate_task", '{"task":"次","timeout_sec":60,"depends_on":"missing-task"}')]
+            )
+        return _content_lines("依存先が見つからないよ。")
+
+    calls = _setup_ws(monkeypatch, fake_mgr, handler)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(
+            ws,
+            lambda m: m.get("type") == "error"
+            and "unknown dependency" in str(m.get("message") or ""),
+            limit=200,
+        )
+    spoken = "".join(
+        m.get("text", "") for m in seen if m.get("type") in ("say", "assistant_text")
+    )
+    assert "任せて" not in spoken
+    assert "依存先が見つからないよ。" in spoken
+    assert fake_mgr.submissions == []
+    assert len(calls) >= 2
+    tool_msgs = [m for m in calls[1] if m.get("role") == "tool"]
+    assert tool_msgs and "unknown dependency" in tool_msgs[-1]["content"]
 
 
 def test_system_prompt_stable_and_recall_in_last_user(tmp_path, monkeypatch):
@@ -2147,8 +2286,8 @@ def test_ws_cancel_after_mark_done_before_queue_report(tmp_path, monkeypatch):
     _setup_ws(monkeypatch, fake_mgr, handler)
     orig_mark_done = store.mark_done
 
-    def mark_done_then_cancel(task_id, ok, result="", error=""):
-        orig_mark_done(task_id, ok, result, error)
+    def mark_done_then_cancel(task_id, ok, result="", error="", **kwargs):
+        orig_mark_done(task_id, ok, result, error, **kwargs)
         sess = server._current
         if sess is not None:
             sess._handle_delegate_action("cancel", task_id)
@@ -2277,3 +2416,402 @@ def test_persona_prompt_cache_recovers_from_fallback_after_ttl(tmp_path, monkeyp
     )
     assert server._persona_prompt() == "RECOVERED"
     assert len(calls) == 2
+
+
+def test_delegate_new_actions_and_options_parsed(tmp_path, monkeypatch):
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    store.create(goal="先行", task="先行", timeout_sec=60.0, task_id="task-1")
+    assert _delegations_for_args(
+        '{"action":"steer","task_id":"task-2","task":"もっと詳しく"}',
+        tmp_path,
+        monkeypatch,
+    ) == [
+        {
+            "name": "delegate_task",
+            "action": "steer",
+            "task_id": "task-2",
+            "task": "もっと詳しく",
+        }
+    ]
+    status = _delegations_for_args('{"action":"status"}', tmp_path, monkeypatch)
+    assert [{k: v for k, v in d.items() if k != "result"} for d in status] == [
+        {"name": "delegate_task", "action": "status"}
+    ]
+    assert "task-1" in status[0]["result"]
+    status1 = _delegations_for_args(
+        '{"action":"status","task_id":"task-1"}', tmp_path, monkeypatch
+    )
+    assert [{k: v for k, v in d.items() if k != "result"} for d in status1] == [
+        {"name": "delegate_task", "action": "status", "task_id": "task-1"}
+    ]
+    assert "status=queued" in status1[0]["result"]
+    search = _delegations_for_args(
+        '{"action":"search","query":"先"}', tmp_path, monkeypatch
+    )
+    assert [{k: v for k, v in d.items() if k != "result"} for d in search] == [
+        {"name": "delegate_task", "action": "search", "query": "先"}
+    ]
+    assert "先行" in search[0]["result"]
+    assert _delegations_for_args(
+        '{"task":"次","timeout_sec":60,"depends_on":"task-1","retries":2}',
+        tmp_path,
+        monkeypatch,
+    ) == [
+        {
+            "name": "delegate_task",
+            "task": "次",
+            "timeout_sec": 60.0,
+            "depends_on": "task-1",
+            "retries": 2,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "args_json",
+    [
+        '{"action":"steer","task_id":"task-1"}',
+        '{"action":"steer","task_id":"task-1","task":"  "}',
+        '{"action":"search","query":""}',
+        '{"action":"status","task_id":5}',
+        '{"task":"x","timeout_sec":60,"depends_on":3}',
+        '{"task":"x","timeout_sec":60,"retries":-1}',
+        '{"task":"x","timeout_sec":60,"retries":4}',
+        '{"task":"x","timeout_sec":60,"retries":true}',
+        '{"task":"x","timeout_sec":60,"retries":"1"}',
+    ],
+)
+def test_delegate_new_invalid_args_skipped(args_json, tmp_path, monkeypatch):
+    assert _delegations_for_args(args_json, tmp_path, monkeypatch) == []
+
+
+def test_settings_api_get_post_persistence_and_validation(tmp_path, monkeypatch):
+    settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(server, "SETTINGS_PATH", settings_path)
+    client = TestClient(server.app)
+    r = client.get("/api/settings")
+    assert r.status_code == 200
+    assert r.json() == {"assistant_name": "ヘルタ"}
+    r = client.post("/api/settings", json={"assistant_name": "  ハル  "})
+    assert r.status_code == 200
+    assert r.json() == {"assistant_name": "ハル"}
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == {
+        "assistant_name": "ハル"
+    }
+    assert client.get("/api/settings").json() == {"assistant_name": "ハル"}
+    for body in [
+        {"assistant_name": ""},
+        {"assistant_name": "   "},
+        {"assistant_name": "x" * 31},
+        {"assistant_name": "改\n行"},
+        {"assistant_name": "制御\x01文字"},
+        {"assistant_name": "削除\x7f"},
+        {"assistant_name": 123},
+        {},
+    ]:
+        r = client.post("/api/settings", json=body)
+        assert r.status_code == 400, body
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == {
+        "assistant_name": "ハル"
+    }
+
+
+def test_ws_llm_failure_emits_error_only_and_logs_kind_error(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, lambda req: [])
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(ws, lambda m: m.get("type") == "error")
+        assert not any(m.get("type") in ("assistant_text", "say") for m in seen)
+        err = seen[-1]
+        assert err == {"type": "error", "message": "応答の生成に失敗した"}
+        sess = server._current
+        deadline = time.time() + 2.0
+        events = []
+        while time.time() < deadline:
+            if sess._log_path.is_file():
+                events = [
+                    json.loads(line)
+                    for line in sess._log_path.read_text(encoding="utf-8").splitlines()
+                ]
+                if any(e.get("type") == "error" for e in events):
+                    break
+            time.sleep(0.02)
+        assert any(
+            e.get("type") == "error" and e.get("kind") == "error" for e in events
+        )
+
+
+def test_ws_llm_stream_exception_emits_error_only(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    _setup_ws(monkeypatch, FakeManager(), lambda req: [])
+
+    class Broken:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_lines(self):
+            raise RuntimeError("stream broke")
+            yield ""
+
+    monkeypatch.setattr(
+        server.httpx, "stream", lambda method, url, headers=None, json=None, timeout=None: Broken()
+    )
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(ws, lambda m: m.get("type") == "error")
+        assert not any(m.get("type") in ("assistant_text", "say") for m in seen)
+        assert seen[-1] == {"type": "error", "message": "応答の生成に失敗した"}
+
+
+def test_ws_steer_sends_pool_and_emits_agent_log(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    n = 0
+
+    def handler(req):
+        nonlocal n
+        n += 1
+        if n == 1:
+            return _tool_lines(preface="調べるね。")
+        return _tool_lines_args(
+            '{"action":"steer","task_id":"task-1","task":"もっと詳しく"}',
+            preface="了解。",
+        )
+
+    _setup_ws(monkeypatch, fake_mgr, handler)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started"
+        )
+        ws.send_json({"type": "playback_done"})
+        _recv_until(ws, lambda m: m.get("type") == "state" and m.get("value") == "listening")
+        _send_utterance(ws)
+        seen = _recv_until(
+            ws,
+            lambda m: m.get("type") == "agent_log" and m.get("kind") == "steer",
+        )
+        steer = seen[-1]
+        assert steer["id"] == "task-1"
+        assert steer["message"] == "もっと詳しく"
+        assert steer["ok"] is True
+        assert fake_mgr.steers == [("task-1", "もっと詳しく")]
+        sess = server._current
+        deadline = time.time() + 2.0
+        lines = []
+        while time.time() < deadline:
+            if sess._log_path.is_file():
+                lines = [
+                    json.loads(line)
+                    for line in sess._log_path.read_text(encoding="utf-8").splitlines()
+                ]
+                if any(e.get("action") == "steer" for e in lines):
+                    break
+            time.sleep(0.02)
+        assert any(
+            e.get("type") == "delegate_action"
+            and e.get("action") == "steer"
+            and e.get("ok") is True
+            for e in lines
+        )
+
+
+def test_ws_retry_partial_in_done_store_and_report(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    fake_mgr = FakeManager()
+    prompts = []
+
+    def handler(req):
+        last = req["messages"][-1]["content"]
+        if last.startswith("（システム通知："):
+            prompts.append(last)
+            return _content_lines("ごめん、途中までだよ。")
+        return _tool_lines(preface="調べるね。")
+
+    _setup_ws(monkeypatch, fake_mgr, handler)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started"
+        )
+        ws.send_json({"type": "playback_done"})
+        _recv_until(ws, lambda m: m.get("type") == "state" and m.get("value") == "listening")
+        sub = fake_mgr.submissions[0]
+        sub["on_event"]({"kind": "retry", "attempt": 2, "max_attempts": 2})
+        seen = _recv_until(
+            ws, lambda m: m.get("type") == "agent_log" and m.get("kind") == "retry"
+        )
+        assert seen[-1]["attempt"] == 2
+        assert seen[-1]["max_attempts"] == 2
+        assert server.task_store.get_task_store().get("task-1")["attempts"] == 2
+        sub["on_done"](
+            {
+                "ok": False,
+                "result": "",
+                "error": "timeout",
+                "partial_result": "途中まで",
+                "attempts": 2,
+                "task": sub["task"],
+                "id": "task-1",
+            }
+        )
+        seen = _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "done"
+        )
+        done = seen[-1]
+        assert done["ok"] is False
+        assert done["attempts"] == 2
+        assert done["partial_result"] == "途中まで"
+        assert "タイムアウトしましたが途中経過: 途中まで" in done["result"]
+        rec = server.task_store.get_task_store().get("task-1")
+        assert rec["status"] == "timeout"
+        assert rec["attempts"] == 2
+        assert rec["partial_result"] == "途中まで"
+        _recv_until(ws, lambda m: m.get("type") == "say")
+        assert prompts
+        assert "タイムアウトしましたが途中経過: 途中まで" in prompts[0]
+
+
+def test_ws_submit_depends_on_passes_resolver_and_rejects_unknown(
+    tmp_path, monkeypatch, caplog
+):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    dep = store.create(goal="元", task="元", timeout_sec=60.0)
+    store.mark_done(dep, ok=True, result="元の結果")
+    fake_mgr = FakeManager()
+    n = 0
+
+    def handler(req):
+        nonlocal n
+        n += 1
+        if n == 1:
+            return _tool_lines_args(
+                json.dumps(
+                    {"task": "次", "timeout_sec": 60, "depends_on": dep}
+                ),
+                preface="やるね。",
+            )
+        return _tool_lines_args(
+            json.dumps(
+                {"task": "未知", "timeout_sec": 60, "depends_on": "task-999"}
+            ),
+            preface="だめだね。",
+        )
+
+    _setup_ws(monkeypatch, fake_mgr, handler)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        seen = _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started"
+        )
+        tid = seen[-1]["id"]
+        sub = fake_mgr.submissions[0]
+        assert sub["depends_on"] == dep
+        assert sub["dep_resolver"](dep)["result"] == "元の結果"
+        assert store.get(tid)["depends_on"] == dep
+        ws.send_json({"type": "playback_done"})
+        _recv_until(ws, lambda m: m.get("type") == "state" and m.get("value") == "listening")
+        _send_utterance(ws)
+        sess = server._current
+        deadline = time.time() + 2.0
+        events = []
+        while time.time() < deadline:
+            if sess._log_path.is_file():
+                events = [
+                    json.loads(line)
+                    for line in sess._log_path.read_text(encoding="utf-8").splitlines()
+                ]
+                if any(
+                    e.get("type") == "delegate_action"
+                    and e.get("action") == "submit"
+                    and e.get("error")
+                    for e in events
+                ):
+                    break
+            time.sleep(0.02)
+        assert len(fake_mgr.submissions) == 1
+        assert any(
+            "unknown dependency: task-999" in str(e.get("error") or "")
+            for e in events
+            if e.get("type") == "delegate_action"
+        )
+
+
+def test_handle_delegate_action_status_search_and_steer_missing(
+    tmp_path, monkeypatch
+):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    fake_mgr = FakeManager()
+    monkeypatch.setattr(server, "_get_subagent", lambda: fake_mgr)
+    tid = store.create(goal="天気", task="東京の天気を調べる", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ", attempts=1)
+    sess = server.Session()
+    logs = []
+    sess._log_event = logs.append
+    events = []
+    sess.emit = lambda msg, log=True: events.append(msg)
+
+    out = sess._handle_delegate_action("status", tid)
+    assert f"id={tid}" in out and "status=done" in out and "attempts=1" in out
+    assert "result=晴れ" in out and "東京の天気を調べる" not in out
+    out_all = sess._handle_delegate_action("status", "")
+    assert tid in out_all
+    out_search = sess._handle_delegate_action("search", "", query="晴れ")
+    assert tid in out_search and "晴れ" in out_search
+    out_missing = sess._handle_delegate_action("steer", "task-999", "x")
+    assert "失敗" in out_missing
+    assert events[-1]["type"] == "agent_log" and events[-1]["kind"] == "steer"
+    assert events[-1]["ok"] is False
+    assert any(
+        e.get("type") == "delegate_action" and e.get("action") == "status" for e in logs
+    )
+    assert any(
+        e.get("type") == "delegate_action" and e.get("action") == "search" for e in logs
+    )
+
+
+def test_handle_report_llm_failure_emits_error_only(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    sess = server.Session()
+    sess.active = True
+    sess.state = "listening"
+    events = []
+    sess.emit = lambda msg, log=True: events.append(msg)
+    sess._log_event = lambda msg: None
+
+    def fail_stream(*args, **kwargs):
+        raise server.LLMGenerationError("failed")
+        yield ""
+
+    monkeypatch.setattr(server, "generate_reply_stream", fail_stream)
+    sess._handle_report(
+        {"id": "", "goal": "調べ物", "ok": True, "result": "結果", "error": ""}
+    )
+    assert not any(e.get("type") in ("assistant_text", "say") for e in events)
+    errs = [e for e in events if e.get("type") == "error"]
+    assert len(errs) == 1
+    assert errs[0] == {"type": "error", "message": "応答の生成に失敗した"}

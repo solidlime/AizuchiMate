@@ -47,6 +47,19 @@
   .bc-chip { display: inline-block; margin: 0 3px; font-size: .75rem; color: #8fb4cc; background: #132330; border-radius: 999px; padding: 1px 7px; vertical-align: baseline; }
   .error { background: #4a1f1f; color: #ffb4b4; }
   #hint { flex: 0 0 auto; color: #8fa6b8; font-size: .82rem; margin-top: 8px; }
+  #settingsToggle { padding: 4px 10px; background: #1c3040; font-size: 1rem; }
+  #settingsPanel { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 10px; border: 1px solid #263a48; border-radius: 8px; background: #0f1a22; font-size: .9rem; }
+  #settingsPanel[hidden] { display: none; }
+  #assistantName { width: 160px; padding: 5px 8px; border: 1px solid #2b4254; border-radius: 6px; background: #0b1015; color: #e8f0f7; }
+  #settingsSave { padding: 5px 12px; font-size: .85rem; }
+  #settingsMsg { color: #8fb4cc; font-size: .82rem; }
+  #toasts { position: fixed; top: 16px; right: 16px; z-index: 1000; display: flex; flex-direction: column; gap: 8px; max-width: min(360px, calc(100vw - 32px)); pointer-events: none; }
+  .toast { background: #4a1f1f; color: #ffd0d0; border: 1px solid #a34a4a; border-radius: 8px; padding: 10px 14px; font-size: .9rem; line-height: 1.4; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); }
+  .toast.success { background: #1c3040; color: #d9e8f4; border-color: #3a5568; }
+  .agent-pane-meta { margin-top: 2px; color: #7f9db3; font-size: .68rem; }
+  .agent-pane-meta[hidden] { display: none; }
+  .agent-retry { color: #e6c07b; }
+  .agent-steer { color: #a9c9df; font-style: italic; }
   #agentPanel { flex: 0 1 auto; max-height: 38dvh; min-height: 0; display: flex; flex-direction: column; margin-top: 10px; border: 1px solid #263a48; border-radius: 8px; background: #0b1015; overflow: hidden; font-family: "Cascadia Mono", Consolas, "Courier New", monospace; }
   #agentPanel[hidden] { display: none; }
   #agentHeader { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #0f1a22; border-bottom: 1px solid #263a48; font-size: .85rem; color: #cfe3f2; }
@@ -86,6 +99,13 @@
       <input id="volume" type="range" min="0" max="100" step="1" aria-label="音量">
       <span id="volumeVal">100%</span>
     </label>
+    <button id="settingsToggle" type="button" aria-label="設定" aria-expanded="false">⚙</button>
+  </div>
+  <div id="settingsPanel" hidden>
+    <label for="assistantName">アシスタント名</label>
+    <input id="assistantName" type="text" maxlength="30" autocomplete="off">
+    <button id="settingsSave" type="button">保存</button>
+    <span id="settingsMsg" aria-live="polite"></span>
   </div>
   <div class="chat-area">
     <aside id="avatarPanel" aria-label="アバター">
@@ -108,6 +128,7 @@
   </section>
   <div id="hint">マイク使用を許可すると、声に合わせてあいづちと返答が返ります。</div>
 </main>
+<div id="toasts" role="status" aria-live="polite"></div>
 <script>
 (() => {
   const $state = document.getElementById("state");
@@ -123,6 +144,22 @@
   const $avatarMount = document.getElementById("avatarMount");
   const $avatarScale = document.getElementById("avatarScale");
   const $avatarScaleVal = document.getElementById("avatarScaleVal");
+  const $settingsToggle = document.getElementById("settingsToggle");
+  const $settingsPanel = document.getElementById("settingsPanel");
+  const $assistantNameInput = document.getElementById("assistantName");
+  const $settingsSave = document.getElementById("settingsSave");
+  const $settingsMsg = document.getElementById("settingsMsg");
+  const $toasts = document.getElementById("toasts");
+  let assistantName = "ヘルタ";
+  function assistantPrefix() { return assistantName + ": "; }
+  function showToast(message, kind = "error") {
+    if (!$toasts) return;
+    const div = document.createElement("div");
+    div.className = kind === "success" ? "toast success" : "toast error";
+    div.textContent = String(message || "");
+    $toasts.appendChild(div);
+    setTimeout(() => { if (div.parentNode) div.parentNode.removeChild(div); }, 5000);
+  }
   let avatarStage = null;
   function initAvatar() {
     if (!$avatarMount || typeof document.createElement !== "function") return;
@@ -174,6 +211,27 @@
     try {
       localStorage.setItem(LOG_KEY, JSON.stringify(logRows.map((r) => r.entry)));
     } catch (_) {}
+  }
+  function setAssistantName(name) {
+    const next = String(name || "").trim().slice(0, 30) || "ヘルタ";
+    const prevs = [assistantName, "AI"].filter(Boolean);
+    assistantName = next;
+    try { document.title = assistantName + " - aizuchi-voice"; } catch (_) {}
+    let changed = false;
+    for (const row of logRows) {
+      const entry = row && row.entry;
+      if (!entry || entry.kind !== "assistant" || typeof entry.text !== "string") continue;
+      for (const oldPrefix of prevs) {
+        if (oldPrefix && entry.text.startsWith(oldPrefix + ": ")) {
+          entry.text = assistantPrefix() + entry.text.slice(oldPrefix.length + 2);
+          row.el.textContent = entry.text;
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) saveLog();
+    if ($assistantNameInput) $assistantNameInput.value = assistantName;
   }
   function pushLogRow(entry, el) {
     logRows.push({ entry, el });
@@ -248,6 +306,57 @@
     scrollLogToEnd();
   }
   restoreLog();
+  setAssistantName(assistantName);
+  async function loadSettings() {
+    try {
+      if (typeof fetch !== "function") return;
+      const res = await fetch("/api/settings");
+      if (!res || !res.ok) return;
+      const data = await res.json();
+      if (data && typeof data.assistant_name === "string") setAssistantName(data.assistant_name);
+    } catch (_) {
+    } finally {
+      if ($assistantNameInput) $assistantNameInput.value = assistantName;
+    }
+  }
+  async function saveSettings() {
+    const name = String($assistantNameInput ? $assistantNameInput.value : "").trim();
+    if (!name) {
+      if ($settingsMsg) $settingsMsg.textContent = "名前を入力して";
+      showToast("アシスタント名を入力して");
+      return;
+    }
+    try {
+      if (typeof fetch !== "function") throw new Error("no fetch");
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ assistant_name: name }),
+      });
+      if (!res || !res.ok) throw new Error("save failed");
+      const data = await res.json();
+      setAssistantName(data && data.assistant_name ? data.assistant_name : name);
+      if ($settingsMsg) $settingsMsg.textContent = "保存した";
+      showToast("アシスタント名を保存した", "success");
+    } catch (_) {
+      if ($settingsMsg) $settingsMsg.textContent = "保存に失敗した";
+      showToast("設定の保存に失敗したよ");
+    }
+  }
+  if ($settingsToggle) {
+    $settingsToggle.addEventListener("click", () => {
+      if (!$settingsPanel) return;
+      $settingsPanel.hidden = !$settingsPanel.hidden;
+      $settingsToggle.setAttribute("aria-expanded", $settingsPanel.hidden ? "false" : "true");
+    });
+  }
+  if ($settingsSave) $settingsSave.addEventListener("click", saveSettings);
+  if ($assistantNameInput) {
+    $assistantNameInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); saveSettings(); }
+    });
+  }
+  loadSettings();
   initAvatar();
   let agentCollapsed = false;
   const MAX_AGENT_PANES = 5;
@@ -574,13 +683,16 @@
     goalEl.className = "agent-pane-goal";
     goalEl.textContent = goal;
     goalEl.title = goal;
+    const metaEl = document.createElement("div");
+    metaEl.className = "agent-pane-meta";
+    metaEl.hidden = true;
     const logEl = document.createElement("div");
     logEl.className = "agent-pane-log";
     top.append(idEl, badge);
-    head.append(top, goalEl);
+    head.append(top, goalEl, metaEl);
     el.append(head, logEl);
     $agentGrid.appendChild(el);
-    pane = { el, logEl, badge, goalEl, status: "running" };
+    pane = { el, logEl, badge, goalEl, metaEl, status: "running" };
     agentPanes.set(id, pane);
     return pane;
   }
@@ -654,9 +766,32 @@
         (msg.summary ? " " + msg.summary : ""),
         msg.ok ? "agent-ok" : "agent-fail"
       );
+    } else if (msg.kind === "retry") {
+      agentTextRows.delete(id);
+      paneLine(id, "↻ リトライ " + (msg.attempt ?? "?") + "/" + (msg.max_attempts ?? "?"), "agent-retry");
+    } else if (msg.kind === "steer") {
+      agentTextRows.delete(id);
+      paneLine(
+        id,
+        (msg.ok === false ? "✖ 追加指示失敗: " : "➜ 追加指示: ") + String(msg.message || msg.text || ""),
+        msg.ok === false ? "agent-fail" : "agent-steer"
+      );
     }
   }
+  function updateAgentMeta(pane, msg) {
+    if (!pane || !pane.metaEl) return;
+    const parts = [];
+    const attempts = Number(msg.attempts);
+    if (Number.isFinite(attempts) && attempts > 0) {
+      parts.push("試行 " + attempts + (msg.max_attempts ? "/" + msg.max_attempts : ""));
+    }
+    if (msg.depends_on) parts.push("依存 " + msg.depends_on);
+    if (!parts.length) return;
+    pane.metaEl.textContent = parts.join(" / ");
+    pane.metaEl.hidden = false;
+  }
   function applyAgentDone(pane, id, msg) {
+    updateAgentMeta(pane, msg);
     const result = String(msg.result || "");
     const err = String(msg.error || "");
     const legacyFail = msg.ok === undefined && !err && result.startsWith("失敗（");
@@ -671,6 +806,15 @@
         "agent-result"
       );
       if (row && result.length > RESULT_MAX) row.title = result;
+    }
+    if (msg.partial_result) {
+      const partial = String(msg.partial_result);
+      const row = paneLine(
+        id,
+        "途中経過: " + (partial.length > RESULT_MAX ? partial.slice(0, RESULT_MAX) + "…" : partial),
+        "agent-result"
+      );
+      if (row && partial.length > RESULT_MAX) row.title = partial;
     }
   }
   function flushPendingPanes() {
@@ -722,6 +866,7 @@
         const pane = ensurePane(id, goal);
         if (pane) {
           if (goal) { pane.goalEl.textContent = goal; pane.goalEl.title = goal; }
+          updateAgentMeta(pane, msg);
           paneLine(id, "▶ 依頼: " + goal, "agent-ask");
         } else {
           agentPendingPanes.set(id, { goal, logs: [], done: null });
@@ -926,8 +1071,8 @@
               last.el.textContent += msg.text;
               last.entry.text += msg.text;
               saveLog();
-            } else addLine("assistant", "AI: " + msg.text);
-          } else addLine("assistant", "AI: " + msg.text);
+            } else addLine("assistant", assistantPrefix() + msg.text);
+          } else addLine("assistant", assistantPrefix() + msg.text);
         }
         else if (msg.type === "bc") {
           const bcLabel = msg.text || msg.name || msg.code || "";
@@ -944,10 +1089,13 @@
           handleAgentLog(msg);
         } else if (msg.type === "error") {
           clearPartial();
-          addLine("error", "エラー: " + msg.message);
+          showToast(msg.message || "エラーが発生したよ");
         }
       };
-      sock.onerror = () => addLine("error", "接続エラー");
+      sock.onerror = () => {
+        addLine("error", "接続エラー");
+        showToast("接続エラー");
+      };
       sock.onclose = (ev) => {
         if (sock === ws) {
           cleanupAudio();
@@ -966,6 +1114,7 @@
             setState("error");
             $state.textContent = closeMsg;
             addLine("error", closeMsg);
+            showToast(closeMsg);
           }
         }
       };
@@ -976,7 +1125,9 @@
       $toggle.textContent = "会話を始める";
       $toggle.classList.remove("stop");
       $toggle.disabled = false;
-      addLine("error", "マイクを取得できない: " + (err && err.message ? err.message : err));
+      const micMsg = "マイクを取得できない: " + (err && err.message ? err.message : err);
+      addLine("error", micMsg);
+      showToast(micMsg);
     }
   }
 

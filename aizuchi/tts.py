@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -51,11 +52,17 @@ class StubTts:
 class IrodoriTts:
     """Persistent Irodori-TTS worker subprocess (JSONL over stdin/stdout)."""
 
-    def __init__(self, python: str | Path | None = None, script: str | Path | None = None):
+    def __init__(
+        self,
+        python: str | Path | None = None,
+        script: str | Path | None = None,
+        env: dict[str, str] | None = None,
+    ):
         self.python = Path(
             python or os.environ.get("IRODORI_PYTHON") or ROOT / "vendor/Irodori-TTS/.venv/Scripts/python.exe"
         )
         self.script = Path(script or ROOT / "scripts/tts_worker.py")
+        self._env = {**os.environ, **env} if env else None
         self.proc: subprocess.Popen | None = None
         self._lines: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
@@ -80,6 +87,7 @@ class IrodoriTts:
         proc = subprocess.Popen(
             [str(self.python), "-u", str(self.script)],
             cwd=str(ROOT),
+            env=self._env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=None,
@@ -123,16 +131,7 @@ class IrodoriTts:
                 except queue.Empty:
                     raise RuntimeError("TTS worker timeout")
                 if line is None:
-                    proc = self.proc
-                    self.proc = None
-                    if proc is not None:
-                        try:
-                            proc.wait(timeout=5)
-                        except Exception:
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
+                    self._reset_proc()
                     raise RuntimeError("TTS worker exited")
                 line = line.strip()
                 if not line:
@@ -141,6 +140,10 @@ class IrodoriTts:
                     obj = json.loads(line)
                 except Exception:
                     continue
+                if "fatal" in obj:
+                    self._reset_proc()
+                    raise RuntimeError(f"TTS worker fatal: {obj['fatal']}")
+                self._note_worker_line(obj)
                 if obj.get("id") != req_id:
                     continue
                 if "error" in obj:
@@ -149,6 +152,24 @@ class IrodoriTts:
                 if not path.exists():
                     raise RuntimeError(f"TTS output missing: {path}")
                 return path
+
+    def _note_worker_line(self, obj: dict) -> None:
+        pass
+
+    def _reset_proc(self) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def close(self) -> None:
         self._closing.set()
@@ -165,42 +186,81 @@ class IrodoriTts:
                     pass
 
 
+def _default_local_voice_wav() -> str:
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    return str(local / "speech.cpp/models/herta.wav")
+
+
+def build_speechcpp_cmd(
+    binary: str,
+    model: str,
+    voice_name: str = "herta",
+    voice_spec: str | None = None,
+    device: str = "gpu",
+    seed: str | int = "42",
+    subcommand: str = "worker",
+) -> list[str]:
+    """Build the speech.cpp-protocol worker argv. voice_spec is a wav or voice gguf path."""
+    spec = _default_local_voice_wav() if voice_spec is None else voice_spec
+    return [
+        binary,
+        subcommand,
+        model,
+        "--add-voice",
+        f"{voice_name}={spec}",
+        "--voice",
+        voice_name,
+        "--device",
+        device,
+        "--seed",
+        str(seed),
+    ]
+
+
 class SpeechCppTts:
-    """Persistent speech.cpp worker subprocess (protocol 3, JSONL over stdin/stdout)."""
+    """Persistent speech.cpp-protocol worker subprocess (JSONL over stdin/stdout)."""
 
     SAMPLE_RATE = 48000
 
-    def __init__(self, cmd: list[str] | None = None):
-        self._cmd = cmd or self._default_cmd()
+    def __init__(
+        self,
+        cmd: list[str] | None = None,
+        *,
+        model: str | None = None,
+        device: str | None = None,
+        voice_name: str | None = None,
+        voice_spec: str | None = None,
+        seed: str | int | None = None,
+    ):
+        self._cmd = cmd or self._default_cmd(
+            model=model, device=device, voice_name=voice_name, voice_spec=voice_spec, seed=seed
+        )
         self.proc: subprocess.Popen | None = None
         self._lines: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
         self._closing = threading.Event()
 
-    @staticmethod
-    def _default_cmd() -> list[str]:
+    @classmethod
+    def _default_cmd(
+        cls,
+        *,
+        model: str | None = None,
+        device: str | None = None,
+        voice_name: str | None = None,
+        voice_spec: str | None = None,
+        seed: str | int | None = None,
+    ) -> list[str]:
         local = Path(os.environ.get("LOCALAPPDATA", ""))
         binary = os.environ.get("SPEECH_CPP_BIN") or shutil.which("speech") or str(
             local / "Programs/speech.cpp/current/speech.exe"
         )
-        model = os.environ.get("SPEECH_CPP_MODEL") or "irodori-tts-v5-mf:q8_0"
-        device = os.environ.get("SPEECH_CPP_DEVICE") or "gpu"
-        seed = os.environ.get("SPEECH_CPP_SEED") or "42"
-        voice_name = os.environ.get("SPEECH_CPP_VOICE_NAME") or "herta"
-        voice_wav = os.environ.get("SPEECH_CPP_VOICE_WAV") or str(local / "speech.cpp/models/herta.wav")
-        return [
-            binary,
-            "worker",
-            model,
-            "--add-voice",
-            f"{voice_name}={voice_wav}",
-            "--voice",
-            voice_name,
-            "--device",
-            device,
-            "--seed",
-            str(seed),
-        ]
+        model = model or os.environ.get("SPEECH_CPP_MODEL") or "irodori-tts-v5-mf:q8_0"
+        device = device or os.environ.get("SPEECH_CPP_DEVICE") or "gpu"
+        if seed is None:
+            seed = os.environ.get("SPEECH_CPP_SEED") or "42"
+        voice_name = voice_name or os.environ.get("SPEECH_CPP_VOICE_NAME") or "herta"
+        voice_spec = voice_spec or os.environ.get("SPEECH_CPP_VOICE_WAV") or _default_local_voice_wav()
+        return build_speechcpp_cmd(binary, model, voice_name, voice_spec, device, seed)
 
     def _reader(self, proc: subprocess.Popen, lines: queue.Queue) -> None:
         try:
@@ -264,15 +324,15 @@ class SpeechCppTts:
         self.proc = None
         if proc is None:
             return
-        if proc.poll() is None:
-            try:
+        try:
+            if proc.poll() is None:
                 proc.terminate()
-                proc.wait(timeout=5)
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                pass
 
     def _get_line(self, deadline: float):
         remaining = deadline - time.monotonic()
@@ -283,15 +343,14 @@ class SpeechCppTts:
         except queue.Empty:
             raise RuntimeError("TTS worker timeout")
 
-    @staticmethod
-    def _write_wav(pcm: bytes) -> Path:
+    def _write_wav(self, pcm: bytes) -> Path:
         import numpy as np
         import soundfile as sf
 
         AUDIO_DIR.mkdir(parents=True, exist_ok=True)
         path = AUDIO_DIR / f"{uuid.uuid4().hex}.wav"
         data = np.frombuffer(pcm, dtype="<i2")
-        sf.write(str(path), data, SpeechCppTts.SAMPLE_RATE, subtype="PCM_16")
+        sf.write(str(path), data, int(self.SAMPLE_RATE), subtype="PCM_16")
         return path
 
     def warmup(self) -> None:
@@ -376,12 +435,260 @@ class SpeechCppTts:
                         pass
 
 
+_CPU_PLACEHOLDERS = ("{binary}", "{model}", "{voice_name}", "{voice_spec}")
+
+
+def _irodori_cpu_template_argv(template: str, values: dict[str, str]) -> list[str]:
+    raw = template.strip()
+    if raw.startswith("["):
+        tokens = [str(t) for t in json.loads(raw)]
+    elif os.name == "nt":
+        tokens = [t.strip('"') for t in shlex.split(raw, posix=False)]
+    else:
+        tokens = shlex.split(raw)
+    out = []
+    for token in tokens:
+        for key, val in values.items():
+            token = token.replace("{" + key + "}", val)
+        out.append(token)
+    return out
+
+
+class IrodoriCpuTts(SpeechCppTts):
+    """irodori-cpu worker (same protocol 4 as speech.cpp; binary may be overridden via IRODORI_CPU_CMD)."""
+
+    SAMPLE_RATE = 48000
+
+    def __init__(
+        self,
+        cmd: list[str] | None = None,
+        *,
+        model: str | None = None,
+        device: str | None = None,
+        voice_name: str | None = None,
+        voice_spec: str | None = None,
+        seed: str | int | None = None,
+    ):
+        if not cmd:
+            self.SAMPLE_RATE = int(os.environ.get("IRODORI_CPU_SAMPLE_RATE") or self.SAMPLE_RATE)
+            cmd = self._cpu_cmd(
+                model=model, device=device, voice_name=voice_name, voice_spec=voice_spec, seed=seed
+            )
+        super().__init__(cmd=cmd)
+
+    @staticmethod
+    def _cpu_cmd(
+        *,
+        model: str | None = None,
+        device: str | None = None,
+        voice_name: str | None = None,
+        voice_spec: str | None = None,
+        seed: str | int | None = None,
+    ) -> list[str]:
+        model = model or os.environ.get("IRODORI_CPU_MODEL") or "irodori-tts-v5-mf"
+        voice_name = voice_name or os.environ.get("IRODORI_CPU_VOICE_NAME") or "herta"
+        voice_spec = (
+            voice_spec
+            or os.environ.get("IRODORI_CPU_VOICE_SPEC")
+            or os.environ.get("SPEECH_CPP_VOICE_WAV")
+            or _default_local_voice_wav()
+        )
+        binary = os.environ.get("IRODORI_CPU_BIN") or shutil.which("irodori-cpu") or ""
+        template = os.environ.get("IRODORI_CPU_CMD")
+        if template:
+            if not binary and "{binary}" in template:
+                raise RuntimeError(
+                    "irodori-cpu binary not found: set IRODORI_CPU_BIN, install irodori-cpu on PATH, or drop {binary} from IRODORI_CPU_CMD"
+                )
+            return _irodori_cpu_template_argv(
+                template,
+                {"binary": binary, "model": model, "voice_name": voice_name, "voice_spec": voice_spec},
+            )
+        if not binary:
+            raise RuntimeError(
+                "irodori-cpu binary not found: set IRODORI_CPU_BIN, install irodori-cpu on PATH, or set IRODORI_CPU_CMD"
+            )
+        device = device or os.environ.get("IRODORI_CPU_DEVICE") or "gpu"
+        if seed is None:
+            seed = os.environ.get("IRODORI_CPU_SEED") or "42"
+        return build_speechcpp_cmd(binary, model, voice_name, voice_spec, device, seed)
+
+
+def _chibi_root() -> Path:
+    return ROOT / "vendor" / "chibi-tts"
+
+
+def _chibi_python() -> Path:
+    return Path(os.environ.get("CHIBI_TTS_PYTHON") or ROOT / ".venv-chibi/Scripts/python.exe")
+
+
+def _chibi_dirs() -> tuple[Path, Path]:
+    root = _chibi_root()
+    model_dir = Path(os.environ.get("CHIBI_TTS_MODEL_DIR") or root / "chibi-tts-small")
+    yomi_dir = Path(os.environ.get("CHIBI_TTS_YOMI_DIR") or root / "chibi-yomi-base")
+    return model_dir, yomi_dir
+
+
+class ChibiTts(IrodoriTts):
+    """Persistent chibi-tts worker (JSONL id/text -> path, same protocol as IrodoriTts)."""
+
+    SAMPLE_RATE = 24000
+
+    def __init__(
+        self,
+        python: str | Path | None = None,
+        script: str | Path | None = None,
+        model_dir: str | Path | None = None,
+        yomi_dir: str | Path | None = None,
+        voice: str | None = None,
+    ):
+        default_model, default_yomi = _chibi_dirs()
+        env = {
+            "CHIBI_TTS_MODEL_DIR": str(model_dir or default_model),
+            "CHIBI_TTS_YOMI_DIR": str(yomi_dir or default_yomi),
+            "CHIBI_TTS_VOICE": str(voice or os.environ.get("CHIBI_TTS_VOICE") or "yamato"),
+        }
+        super().__init__(
+            python=python or _chibi_python(),
+            script=script or ROOT / "scripts/chibi_tts_worker.py",
+            env=env,
+        )
+        self._ready = False
+
+    def _note_worker_line(self, obj: dict) -> None:
+        if obj.get("ready") or obj.get("type") == "ready":
+            self._ready = True
+
+    def _start(self) -> None:
+        before = self.proc
+        super()._start()
+        if self.proc is not before:
+            self._ready = False
+
+    def warmup(self) -> None:
+        with self._lock:
+            self._start()
+            if self._ready:
+                return
+            deadline = time.monotonic() + float(os.environ.get("TTS_TIMEOUT_SEC", "600"))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._reset_proc()
+                    raise RuntimeError("TTS worker timeout")
+                try:
+                    line = self._lines.get(timeout=remaining)
+                except queue.Empty:
+                    self._reset_proc()
+                    raise RuntimeError("TTS worker timeout")
+                if line is None:
+                    self._reset_proc()
+                    raise RuntimeError("TTS worker exited")
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if "fatal" in obj:
+                    self._reset_proc()
+                    raise RuntimeError(f"TTS worker fatal: {obj['fatal']}")
+                if obj.get("ready") or obj.get("type") == "ready":
+                    self._ready = True
+                    return
+
+
+def _bin_available(path_str: str) -> bool:
+    if not path_str:
+        return False
+    return Path(path_str).exists() or shutil.which(path_str) is not None
+
+
+def list_tts_backends() -> list[dict]:
+    """Lightweight availability check for each selectable backend (no process spawn)."""
+    items = []
+
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    speech_bin = os.environ.get("SPEECH_CPP_BIN") or shutil.which("speech") or str(
+        local / "Programs/speech.cpp/current/speech.exe"
+    )
+    speech_ok = _bin_available(speech_bin)
+    items.append(
+        {
+            "id": "irodori-v5",
+            "label": "Irodori v5 (speech.cpp GPU)",
+            "available": speech_ok,
+            "reason": "" if speech_ok else f"speech.cpp binary not found: {speech_bin}",
+            "detail": {
+                "binary": speech_bin,
+                "model": os.environ.get("SPEECH_CPP_MODEL") or "irodori-tts-v5-mf:q8_0",
+                "device": os.environ.get("SPEECH_CPP_DEVICE") or "gpu",
+            },
+        }
+    )
+
+    cpu_template = os.environ.get("IRODORI_CPU_CMD") or ""
+    cpu_bin = os.environ.get("IRODORI_CPU_BIN") or shutil.which("irodori-cpu") or ""
+    template_needs_bin = "{binary}" in cpu_template if cpu_template else False
+    cpu_bin_ok = _bin_available(cpu_bin)
+    cpu_ok = (bool(cpu_template) and (not template_needs_bin or cpu_bin_ok)) or cpu_bin_ok
+    items.append(
+        {
+            "id": "irodori-cpu",
+            "label": "irodori-cpu (v5-Small-MF)",
+            "available": cpu_ok,
+            "reason": ""
+            if cpu_ok
+            else "irodori-cpu binary not found: set IRODORI_CPU_BIN or IRODORI_CPU_CMD",
+            "detail": {
+                "binary": cpu_bin,
+                "model": os.environ.get("IRODORI_CPU_MODEL") or "irodori-tts-v5-mf",
+                "cmd_template": cpu_template,
+            },
+        }
+    )
+
+    chibi_py = _chibi_python()
+    model_dir, yomi_dir = _chibi_dirs()
+    missing = []
+    if not chibi_py.exists():
+        missing.append(f"python not found: {chibi_py}")
+    if not model_dir.is_dir():
+        missing.append(f"model dir not found: {model_dir}")
+    if not yomi_dir.is_dir():
+        missing.append(f"yomi dir not found: {yomi_dir}")
+    items.append(
+        {
+            "id": "chibi-tts",
+            "label": "chibi-tts",
+            "available": not missing,
+            "reason": "; ".join(missing),
+            "detail": {
+                "python": str(chibi_py),
+                "model_dir": str(model_dir),
+                "yomi_dir": str(yomi_dir),
+                "voice": os.environ.get("CHIBI_TTS_VOICE") or "yamato",
+            },
+        }
+    )
+
+    items.append({"id": "stub", "label": "Stub (beep)", "available": True, "reason": "", "detail": {}})
+    return items
+
+
 def get_tts(backend: str | None = None):
-    name = (backend or os.environ.get("TTS_BACKEND") or "speechcpp").strip().lower()
+    name = (backend or os.environ.get("TTS_BACKEND") or "irodori-v5").strip().lower()
+    if name == "speechcpp":
+        name = "irodori-v5"
     if name == "stub":
         return StubTts()
     if name == "irodori":
         return IrodoriTts()
-    if name == "speechcpp":
+    if name == "irodori-v5":
         return SpeechCppTts()
+    if name == "irodori-cpu":
+        return IrodoriCpuTts()
+    if name == "chibi-tts":
+        return ChibiTts()
     raise ValueError(f"unknown TTS_BACKEND: {name}")

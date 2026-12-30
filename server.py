@@ -87,6 +87,52 @@ AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+DATA_DIR = ROOT / "data"
+SETTINGS_PATH = DATA_DIR / "settings.json"
+DEFAULT_ASSISTANT_NAME = "ヘルタ"
+_settings_lock = threading.Lock()
+
+
+def _load_settings() -> dict:
+    try:
+        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def get_assistant_name() -> str:
+    raw = _load_settings().get("assistant_name")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()[:30]
+    return DEFAULT_ASSISTANT_NAME
+
+
+@app.get("/api/settings")
+async def get_settings():
+    return {"assistant_name": get_assistant_name()}
+
+
+@app.post("/api/settings")
+async def post_settings(payload: dict):
+    raw = payload.get("assistant_name") if isinstance(payload, dict) else None
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="assistant_name must be a string")
+    name = raw.strip()
+    if not 1 <= len(name) <= 30 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+        raise HTTPException(status_code=400, detail="assistant_name invalid")
+    with _settings_lock:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        data = _load_settings()
+        data["assistant_name"] = name
+        tmp = SETTINGS_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(SETTINGS_PATH)
+    return {"assistant_name": name}
+
+
 @app.get("/")
 async def index():
     return FileResponse(STATIC_DIR / "index.html")
@@ -162,24 +208,25 @@ from aizuchi.stt import (
 
 # --- LLM (LiteLLM via httpx, key read at runtime) ---
 DEFAULT_LLM_MODEL = "opencode-go/deepseek-v4.1-flash"
-LLM_FALLBACK = "ごめん、うまく答えられなかった。"
+class LLMGenerationError(RuntimeError):
+    """Raised when the LLM cannot produce usable speech text."""
 DELEGATE_TOOL = {
     "type": "function",
     "function": {
         "name": "delegate_task",
-        "description": "調査・検索・PC作業をバックグラウンドのサブエージェント(pi CLI)に依頼する。action で操作を選ぶ: submit は task+timeout_sec 必須、cancel/ack は task_id 必須、list は引数不要。submit のときは呼ぶ前に『ちょっと調べてくるね。』のような短い一言を content で言ってから呼ぶ。結果は後で自動的に届き、あなたがユーザーに要約して報告する。",
+        "description": "調査・検索・PC作業をバックグラウンドのサブエージェント(pi CLI)に依頼する。action で操作を選ぶ: submit は task+timeout_sec 必須、cancel/ack は task_id 必須、steer は実行中タスクへ追加指示（task_id+task）、status は状況確認（task_id 省略で全件）、search はログ検索（query）、list は引数不要。submit のときは会話の流れに合った自然な一言を添えてもよいし、必要なら前置きなしで直接呼んでもよい。定型句を繰り返さない。結果は後で自動的に届き、あなたがユーザーに要約して報告する。",
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["submit", "cancel", "ack", "list"],
+                    "enum": ["submit", "cancel", "ack", "list", "steer", "status", "search"],
                     "default": "submit",
-                    "description": "submit=新しい依頼（task+timeout_sec 必須）、cancel=中止（task_id）、ack=報告済みにして状況一覧から消す（task_id、'*' で全件）、list=状態確認（引数不要、結果は返らない）",
+                    "description": "submit=新しい依頼（task+timeout_sec 必須）、cancel=中止（task_id）、ack=報告済みにして状況一覧から消す（task_id、'*' で全件）、list=状態確認（ログのみ）、steer=実行中タスクへの追加指示（task_id+task）、status=状況の構造化確認（task_id 任意）、search=ログ検索（query）",
                 },
                 "task": {
                     "type": "string",
-                    "description": "依頼内容（目的・調べるべき点・制約を具体的に）。submit のとき必須",
+                    "description": "依頼内容（目的・調べるべき点・制約を具体的に）。submit では必須、steer では追加指示文として使う",
                 },
                 "timeout_sec": {
                     "type": "integer",
@@ -187,7 +234,19 @@ DELEGATE_TOOL = {
                 },
                 "task_id": {
                     "type": "string",
-                    "description": "対象タスクの依頼ID（例: task-3）。cancel/ack のとき必須、ack では '*' で全件",
+                    "description": "対象タスクの依頼ID（例: task-3）。cancel/ack/steer のとき必須、ack では '*' で全件、status では省略で全件",
+                },
+                "depends_on": {
+                    "type": "string",
+                    "description": "submit の依存先タスクID（任意）。依存先が完了したら結果の先頭2000字をタスク本文に付けて実行する",
+                },
+                "retries": {
+                    "type": "integer",
+                    "description": "submit の失敗・タイムアウト時の再試行回数（0..3、省略時は環境既定）。",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "search の検索語（大文字小文字を無視した部分一致）",
                 },
             },
             "required": ["action"],
@@ -196,13 +255,16 @@ DELEGATE_TOOL = {
 }
 DELEGATE_PROMPT = (
     "調べ物・最新情報・PC操作・ツールが必要なら delegate_task を使ってサブエージェントに依頼する。"
-    "使うときはまず「ちょっと調べてくるね。」等の短いセリフだけを言ってから delegate_task を呼ぶ。"
+    "使うときは会話の流れに合った自然な一言を添えてもよいし、必要なら前置きなしで直接呼んでもよい。定型句を繰り返さない。"
     "delegate_task には timeout_sec を必ず指定する（短い調査 60〜180、複数ソース/PC作業 300〜600、上限 1800）。"
     "結果が届いたら（システムから通知される）1〜3文で要点を報告する。"
-    "action の使い方: submit（既定）は新しい依頼で task と timeout_sec が必須。cancel は task_id を指定して中止し、ユーザーには「中止したよ」と短く伝える。"
+    "action の使い方: submit（既定）は新しい依頼で task と timeout_sec が必須。retries（0..3）と depends_on（先行タスクID）を任意で指定できる。"
+    "cancel は task_id を指定して中止し、ユーザーには「中止したよ」と短く伝える。"
+    "steer は実行中タスクへ task_id と task で追加指示を送る。steer が効かない/割り込む場合は cancel して再 submit を選んでよい。"
+    "status は状況確認（task_id 任意、無ければ全件）、search は query で過去の依頼・結果・セッションログを検索する。"
     "ack は task_id（'*' で全件）を報告済みにして状況一覧から消す。報告は発話に成功すると自動で ack される。"
-    "list は状態確認用（引数不要、結果は返らないので通常は不要）。"
-    "ユーザーメッセージ末尾に【サブエージェント依頼の状況】が付くことがある。そこに載る依頼ID（task-N）を cancel/ack に使う。"
+    "list は状態確認用（引数不要、ログのみ）。"
+    "ユーザーメッセージ末尾に【サブエージェント依頼の状況】が付くことがある。そこに載る依頼ID（task-N）を cancel/ack/steer に使う。"
     "通常の雑談は今まで通り自分で返す。"
 )
 AVATAR_EMOTIONS = (
@@ -401,8 +463,8 @@ def generate_reply(history: list[dict], user_text: str) -> str:
         )
         if content and reason == "finish_reason=length":
             return _limit_llm_text(content)
-    LOG.warning("LLM fallback: model=%s reason=%s", model, last_reason)
-    return LLM_FALLBACK
+    LOG.warning("LLM failed: model=%s reason=%s", model, last_reason)
+    raise LLMGenerationError(f"llm failed: {last_reason}")
 
 
 _ORIGINAL_GENERATE_REPLY = generate_reply
@@ -538,15 +600,62 @@ def _agent_timeout_bounds() -> tuple[float, float]:
     return min_sec, max_sec
 
 
+def _delegate_status_text(task_id: str = "") -> str:
+    pool = None
+    try:
+        pool = _get_subagent()
+    except Exception:
+        pool = None
+    tid = str(task_id or "").strip()
+    try:
+        items = task_store.snapshot(pool=pool, task_id=tid or None)
+    except Exception as exc:
+        LOG.warning("task store snapshot failed: %s", type(exc).__name__)
+        items = []
+    return task_store.format_status(items)
+
+
+def _delegate_search_text(query: str = "") -> str:
+    q = str(query or "").strip()
+    try:
+        hits = task_store.search(q) if q else []
+    except Exception as exc:
+        LOG.warning("task search failed: %s", type(exc).__name__)
+        hits = []
+    return task_store.format_search(hits)
+
+
+def _delegation_fallback(actions: list[str], results: list[str] | None = None) -> str:
+    texts = [" ".join(str(r).split()) for r in (results or []) if str(r or "").strip()]
+    if "error" in actions:
+        return "ごめん、依頼を受け付けられなかったよ。"
+    if "status" in actions:
+        return ("状況: " + texts[0][:200]) if texts else "状況を確認したよ。"
+    if "search" in actions:
+        return ("検索結果: " + texts[0][:200]) if texts else "検索したよ。"
+    if "submit" in actions:
+        return "任せて。"
+    if "steer" in actions:
+        return "追加指示を送ったよ。"
+    if "cancel" in actions:
+        return "中止したよ。"
+    if "ack" in actions or "list" in actions:
+        return "わかった。"
+    return "うん。"
+
+
 def generate_reply_stream(
     history: list[dict],
     user_text: str,
     delegations: list | None = None,
     emotions: list[str] | None = None,
+    delegate_errors: list[str] | None = None,
 ):
-    """Yield sentence chunks; falls back to non-stream generate_reply after 2 empty attempts."""
+    """Yield sentence chunks; tool-only replies get one follow-up turn for speech."""
     if generate_reply is not _ORIGINAL_GENERATE_REPLY:
-        yield generate_reply(history, user_text)
+        text = generate_reply(history, user_text)
+        if text:
+            yield text
         return
     use_tools = (delegations is not None or emotions is not None) and _agent_enabled()
     tools = [DELEGATE_TOOL, AVATAR_EMOTION_TOOL] if use_tools else None
@@ -561,6 +670,9 @@ def generate_reply_stream(
         buf = ""
         yielded: list[str] = []
         collected: list[dict] = []
+        tool_results: dict[int, str] = {}
+        action_kinds: list[str] = []
+        result_texts: list[str] = []
         got_content = False
         try:
             if use_tools:
@@ -579,8 +691,6 @@ def generate_reply_stream(
                 )
             try:
                 for delta in stream:
-                    if collected:
-                        continue
                     if delta.strip():
                         got_content = True
                     buf += delta
@@ -606,8 +716,8 @@ def generate_reply_stream(
                     close()
             if collected:
                 appended = 0
+                processed: list[tuple[dict, str]] = []
                 if delegations is not None or emotions is not None:
-                    before = len(delegations) if delegations is not None else 0
                     for tc in collected:
                         fn = tc.get("function") or {}
                         name = fn.get("name")
@@ -646,6 +756,8 @@ def generate_reply_stream(
                                 )
                                 continue
                             emotions.append(emotion)
+                            appended += 1
+                            processed.append((tc, str(name)))
                             continue
                         if delegations is None:
                             LOG.warning("unknown tool_call ignored")
@@ -687,9 +799,85 @@ def generate_reply_stream(
                                     "task_id": task_id.strip(),
                                 }
                             )
+                            tool_results[id(tc)] = "ok"
+                            action_kinds.append(action)
+                            appended += 1
+                            processed.append((tc, str(name)))
                             continue
                         if action == "list":
                             delegations.append({"name": "delegate_task", "action": "list"})
+                            tool_results[id(tc)] = "ok"
+                            action_kinds.append("list")
+                            appended += 1
+                            processed.append((tc, str(name)))
+                            continue
+                        if action == "steer":
+                            task_id = args.get("task_id")
+                            message = args.get("task")
+                            if not isinstance(task_id, str) or not task_id.strip():
+                                _warn_invalid_delegate_args(
+                                    parse_error or "steer task_id missing/invalid", raw_args
+                                )
+                                continue
+                            if not isinstance(message, str) or not message.strip():
+                                _warn_invalid_delegate_args(
+                                    parse_error or "steer task missing/invalid", raw_args
+                                )
+                                continue
+                            delegations.append(
+                                {
+                                    "name": "delegate_task",
+                                    "action": "steer",
+                                    "task_id": task_id.strip(),
+                                    "task": message.strip(),
+                                }
+                            )
+                            tool_results[id(tc)] = "ok"
+                            action_kinds.append("steer")
+                            appended += 1
+                            processed.append((tc, str(name)))
+                            continue
+                        if action == "status":
+                            task_id = args.get("task_id")
+                            entry = {"name": "delegate_task", "action": "status"}
+                            if task_id is not None and task_id != "":
+                                if not isinstance(task_id, str):
+                                    _warn_invalid_delegate_args(
+                                        parse_error or "status task_id invalid", raw_args
+                                    )
+                                    continue
+                                if task_id.strip():
+                                    entry["task_id"] = task_id.strip()
+                            text = _delegate_status_text(entry.get("task_id", ""))
+                            entry["result"] = text
+                            delegations.append(entry)
+                            tool_results[id(tc)] = text
+                            action_kinds.append("status")
+                            result_texts.append(text)
+                            appended += 1
+                            processed.append((tc, str(name)))
+                            continue
+                        if action == "search":
+                            query = args.get("query")
+                            if not isinstance(query, str) or not query.strip():
+                                _warn_invalid_delegate_args(
+                                    parse_error or "search query missing/invalid", raw_args
+                                )
+                                continue
+                            text = _delegate_search_text(query.strip())
+                            delegations.append(
+                                {
+                                    "name": "delegate_task",
+                                    "action": "search",
+                                    "query": query.strip(),
+                                    "result": text,
+                                }
+                            )
+                            tool_results[id(tc)] = text
+                            action_kinds.append("search")
+                            result_texts.append(text)
+                            appended += 1
+                            processed.append((tc, str(name)))
                             continue
                         if action != "submit":
                             _warn_invalid_delegate_args("action unknown", raw_args)
@@ -708,24 +896,164 @@ def generate_reply_stream(
                                 or not math.isfinite(timeout_raw)
                                 or timeout_raw <= 0
                             )
-                        except OverflowError:  # 極端な巨大整数
+                        except OverflowError:
                             invalid = True
                         if invalid:
                             _warn_invalid_delegate_args("timeout_sec invalid", raw_args)
                             continue
+                        depends_raw = args.get("depends_on")
+                        depends_on = ""
+                        if depends_raw is not None and depends_raw != "":
+                            if not isinstance(depends_raw, str):
+                                _warn_invalid_delegate_args("depends_on invalid", raw_args)
+                                continue
+                            depends_on = depends_raw.strip()
+                        retries_raw = args.get("retries")
+                        retries = None
+                        if retries_raw is not None:
+                            if (
+                                isinstance(retries_raw, bool)
+                                or not isinstance(retries_raw, int)
+                                or retries_raw < 0
+                                or retries_raw > 3
+                            ):
+                                _warn_invalid_delegate_args("retries invalid", raw_args)
+                                continue
+                            retries = int(retries_raw)
                         min_sec, max_sec = _agent_timeout_bounds()
                         timeout_sec = float(min(max(float(timeout_raw), min_sec), max_sec))
-                        delegations.append(
-                            {"name": "delegate_task", "task": task.strip(), "timeout_sec": timeout_sec}
-                        )
-                    if delegations is not None:
-                        appended = len(delegations) - before
+                        entry = {
+                            "name": "delegate_task",
+                            "task": task.strip(),
+                            "timeout_sec": timeout_sec,
+                        }
+                        if depends_on:
+                            dep_err = ""
+                            try:
+                                dep_err = task_store.get_task_store().validate_depends_on(depends_on)
+                            except Exception as exc:
+                                dep_err = f"dependency validation failed: {type(exc).__name__}"
+                            if dep_err:
+                                LOG.warning("delegate submit rejected: %s", dep_err)
+                                tool_results[id(tc)] = f"エラー: {dep_err}"
+                                if delegate_errors is not None:
+                                    delegate_errors.append(dep_err)
+                                action_kinds.append("error")
+                                processed.append((tc, str(name)))
+                                continue
+                            entry["depends_on"] = depends_on
+                        if retries is not None:
+                            entry["retries"] = retries
+                        delegations.append(entry)
+                        tool_results[id(tc)] = "ok"
+                        action_kinds.append("submit")
+                        appended += 1
+                        processed.append((tc, str(name)))
                 rest = buf.strip()
                 if rest and len(yielded) < 3:
                     yielded.append(rest)
                     yield rest
-                if appended == 0 and not yielded:
-                    yield LLM_FALLBACK
+                if not processed:
+                    if not yielded:
+                        raise LLMGenerationError("no usable reply")
+                    return
+                needs_followup = any(
+                    a in ("status", "search", "error") for a in action_kinds
+                )
+                if yielded and not needs_followup:
+                    return
+                if "error" in action_kinds:
+                    hint = "ツール結果のエラー内容をユーザーに短く伝える。依頼は受け付けていない。"
+                elif "status" in action_kinds or "search" in action_kinds:
+                    hint = "ツール結果を踏まえてユーザーに簡潔に答える。"
+                elif "submit" in action_kinds:
+                    hint = "依頼を受け付けたことを短く自然に伝える。"
+                elif "steer" in action_kinds:
+                    hint = "追加指示を送ったことを短く伝える。"
+                elif "cancel" in action_kinds:
+                    hint = "中止したことを短く伝える。"
+                elif "ack" in action_kinds or "list" in action_kinds:
+                    hint = "了解したことを短く伝える。"
+                else:
+                    hint = "感情を変えた反応を短く言う。"
+                follow_messages = [dict(m) for m in messages]
+                last = dict(follow_messages[-1])
+                last["content"] = (
+                    str(last.get("content") or "")
+                    + "\n（ツール実行済み。" + hint + "）"
+                )
+                follow_messages[-1] = last
+                assistant_calls = []
+                tool_msgs = []
+                for i, tc in enumerate(collected):
+                    fn = tc.get("function") or {}
+                    cid = str(tc.get("id") or f"call_{i}")
+                    raw_args = fn.get("arguments") or "{}"
+                    if not isinstance(raw_args, str):
+                        raw_args = str(raw_args)
+                    assistant_calls.append(
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": str(fn.get("name") or ""),
+                                "arguments": raw_args,
+                            },
+                        }
+                    )
+                    tool_msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": tool_results.get(id(tc), "ok"),
+                        }
+                    )
+                follow_messages.append(
+                    {"role": "assistant", "content": "", "tool_calls": assistant_calls}
+                )
+                follow_messages.extend(tool_msgs)
+                fbuf = ""
+                fy: list[str] = []
+                try:
+                    fstream = _llm_attempt_stream(
+                        base_url, key, model, follow_messages, max_tokens=max_tokens
+                    )
+                    try:
+                        for delta in fstream:
+                            fbuf += delta
+                            while len(fy) < 3:
+                                stripped = fbuf.lstrip()
+                                lead = _SENT_LEAD_RE.match(stripped)
+                                prefix = lead.group() if lead else ""
+                                body = (stripped[lead.end():] if lead else stripped).lstrip()
+                                match = _SENT_STREAM_RE.match(body)
+                                if not match:
+                                    fbuf = stripped
+                                    break
+                                sentence = (prefix + match.group()).strip()
+                                fbuf = body[match.end():]
+                                if sentence:
+                                    fy.append(sentence)
+                                    yield sentence
+                    finally:
+                        close = getattr(fstream, "close", None)
+                        if close:
+                            close()
+                    frest = fbuf.strip()
+                    if frest and len(fy) < 3:
+                        fy.append(frest)
+                        yield frest
+                    if fy:
+                        return
+                except Exception as exc:
+                    if fy:
+                        return
+                    LOG.warning(
+                        "LLM follow-up failed: model=%s reason=%s",
+                        model,
+                        f"{type(exc).__name__}:{exc}" if str(exc) else type(exc).__name__,
+                    )
+                yield _delegation_fallback(action_kinds, result_texts)
                 return
             rest = buf.strip()
             if rest and len(yielded) < 3:
@@ -743,8 +1071,8 @@ def generate_reply_stream(
                 model,
                 f"{type(exc).__name__}:{exc}" if str(exc) else type(exc).__name__,
             )
-    LOG.warning("LLM stream fallback: model=%s", model)
-    yield generate_reply(history, user_text)
+    LOG.warning("LLM stream failed: model=%s", model)
+    raise LLMGenerationError("llm stream failed")
 
 
 _ORIGINAL_GENERATE_REPLY_STREAM = generate_reply_stream
@@ -1827,12 +2155,99 @@ class Session:
         for rep in kept:
             self.report_q.put(rep)
 
-    def _handle_delegate_action(self, action: str, task_id: str) -> str | None:
+    def _handle_delegate_action(
+        self,
+        action: str,
+        task_id: str,
+        message: str = "",
+        query: str = "",
+        precomputed: str | None = None,
+    ) -> str | None:
         store = task_store.get_task_store()
+        tid = str(task_id or "").strip()
         if action == "list":
             self._log_event({"type": "delegate_action", "action": "list"})
             return None
-        tid = task_id.strip()
+        if action == "status":
+            text = precomputed if precomputed is not None else _delegate_status_text(tid)
+            self._log_event(
+                {
+                    "type": "delegate_action",
+                    "action": "status",
+                    "task_id": tid or "*",
+                    "result": text,
+                }
+            )
+            ev = {
+                "type": "agent_log",
+                "id": tid or "*",
+                "kind": "status",
+                "text": text,
+            }
+            self._log_event(ev)
+            self.emit(ev, log=False)
+            return text
+        if action == "search":
+            q = str(query or "").strip()
+            text = (
+                precomputed
+                if precomputed is not None
+                else _delegate_search_text(q)
+            )
+            self._log_event(
+                {
+                    "type": "delegate_action",
+                    "action": "search",
+                    "query": q,
+                    "result": text,
+                }
+            )
+            ev = {
+                "type": "agent_log",
+                "id": "search",
+                "kind": "search",
+                "query": q,
+                "text": text,
+            }
+            self._log_event(ev)
+            self.emit(ev, log=False)
+            return text
+        if action == "steer":
+            msg = str(message or "").strip()
+            ok = False
+            if tid and msg:
+                try:
+                    steer = getattr(_get_subagent(), "steer", None)
+                    if callable(steer):
+                        ok = bool(steer(tid, msg))
+                except Exception as exc:
+                    LOG.warning("agent steer failed: %s", type(exc).__name__)
+            text = (
+                f"steer 送信: {tid}"
+                if ok
+                else f"steer 失敗: {tid} は実行中ではない/見つからない"
+            )
+            self._log_event(
+                {
+                    "type": "delegate_action",
+                    "action": "steer",
+                    "task_id": tid,
+                    "message": msg,
+                    "ok": ok,
+                    "result": text,
+                }
+            )
+            steer_ev = {
+                "type": "agent_log",
+                "id": tid,
+                "kind": "steer",
+                "message": msg,
+                "ok": ok,
+                "text": text,
+            }
+            self._log_event(steer_ev)
+            self.emit(steer_ev, log=False)
+            return text
         if not tid:
             return None
         self._log_event({"type": "delegate_action", "action": action, "task_id": tid})
@@ -1855,7 +2270,6 @@ class Session:
         except Exception as exc:
             LOG.warning("agent cancel failed: %s", type(exc).__name__)
         if cancelled:
-            # on_done owns the store update and the single cancelled event.
             return "キャンセルした"
         status = str((rec or {}).get("status") or "")
         if status == "done" and not rec.get("reported"):
@@ -1893,11 +2307,18 @@ class Session:
         goal = str(rep.get("goal") or "")
         result = str(rep.get("result") or "")
         error = str(rep.get("error") or "")
+        partial = str(rep.get("partial_result") or "")
         if ok:
             result_text = result
             tail = "これをユーザーに簡潔に報告して。前置き不要、音声で読み上げるので1〜3文。"
         else:
-            result_text = f"失敗（{error}）"
+            if partial:
+                if error == "timeout":
+                    result_text = f"タイムアウトしましたが途中経過: {partial}"
+                else:
+                    result_text = f"失敗（{error}） 途中経過: {partial}"
+            else:
+                result_text = f"失敗（{error}）"
             tail = "これをユーザーに簡潔に報告して。失敗したことを自分の言葉で短く詫びて。前置き不要、音声で読み上げるので1〜3文。"
         report_text = (
             f"（システム通知：サブエージェントの調査が終わった）\n依頼ID: {rep.get('id')}\n"
@@ -1905,6 +2326,19 @@ class Session:
         )
         if not rep.get("_agent_done_emitted"):
             rep["_agent_done_emitted"] = True
+            attempts = rep.get("attempts")
+            depends_on = str(rep.get("depends_on") or "")
+            rec_done = None
+            if rid:
+                try:
+                    rec_done = task_store.get_task_store().get(str(rid))
+                except Exception:
+                    rec_done = None
+            if rec_done:
+                if attempts is None:
+                    attempts = rec_done.get("attempts")
+                if not depends_on:
+                    depends_on = str(rec_done.get("depends_on") or "")
             done_msg = {
                 "type": "agent_task",
                 "id": rep.get("id"),
@@ -1913,9 +2347,14 @@ class Session:
                 "result": result_text[:2000],
                 "ok": ok,
                 "error": error,
+                "attempts": int(attempts or 0),
             }
+            if depends_on:
+                done_msg["depends_on"] = depends_on
             if rep.get("timeout_sec") is not None:
                 done_msg["timeout_sec"] = rep["timeout_sec"]
+            if partial:
+                done_msg["partial_result"] = partial
             self.emit(done_msg)
         spoken: list[str] = []
         stream = None
@@ -2011,7 +2450,16 @@ class Session:
             LOG.warning("report turn failed: %s", type(exc).__name__)
             with self._state_lock:
                 if self.active and self._gen == gen:
-                    self.emit({"type": "error", "message": "応答の生成に失敗した"})
+                    self._log_event(
+                        {
+                            "type": "error",
+                            "kind": "error",
+                            "message": "応答の生成に失敗した",
+                        }
+                    )
+                    self.emit(
+                        {"type": "error", "message": "応答の生成に失敗した"}, log=False
+                    )
                     if self._apply_state_locked("listening"):
                         self.emit({"type": "state", "value": "listening"})
 
@@ -2084,9 +2532,14 @@ class Session:
                 spoken: list[str] = []
                 delegations: list[dict] = []
                 emotions: list[str] = []
+                delegate_errors: list[str] = []
                 if generate_reply_stream is _ORIGINAL_GENERATE_REPLY_STREAM:
                     stream = generate_reply_stream(
-                        history_snapshot, user_text, delegations, emotions=emotions
+                        history_snapshot,
+                        user_text,
+                        delegations,
+                        emotions=emotions,
+                        delegate_errors=delegate_errors,
                     )
                 else:
                     stream = generate_reply_stream(history_snapshot, user_text)
@@ -2147,6 +2600,29 @@ class Session:
                     close = getattr(stream, "close", None)
                     if close:
                         close()
+                if delegate_errors:
+                    with self._state_lock:
+                        still = (
+                            self.active
+                            and (gen is None or self._gen == gen)
+                            and not self._stop.is_set()
+                        )
+                    if still:
+                        for err in delegate_errors:
+                            self._log_event(
+                                {
+                                    "type": "delegate_action",
+                                    "action": "submit",
+                                    "error": str(err),
+                                }
+                            )
+                            self.emit(
+                                {
+                                    "type": "error",
+                                    "message": f"依頼を受け付けられませんでした: {err}",
+                                },
+                                log=False,
+                            )
                 if emotions:
                     with self._state_lock:
                         still = (
@@ -2167,12 +2643,9 @@ class Session:
                             and not self._stop.is_set()
                         )
                     if still and not spoken:
-                        has_submit = any(
-                            str(d.get("action") or "submit") == "submit"
-                            for d in delegations
-                        )
-                        fallback = (
-                            "ちょっと調べてくるね。" if has_submit else "わかった。"
+                        fallback = _delegation_fallback(
+                            [str(d.get("action") or "submit") for d in delegations],
+                            [str(d.get("result") or "") for d in delegations if d.get("result")],
                         )
                         with self._state_lock:
                             if self.active and (gen is None or self._gen == gen):
@@ -2215,15 +2688,28 @@ class Session:
                     if still:
                         for delegation in delegations:
                             action = str(delegation.get("action") or "submit")
-                            if action in ("cancel", "ack", "list"):
+                            if action in (
+                                "cancel",
+                                "ack",
+                                "list",
+                                "steer",
+                                "status",
+                                "search",
+                            ):
                                 self._handle_delegate_action(
-                                    action, str(delegation.get("task_id") or "")
+                                    action,
+                                    str(delegation.get("task_id") or ""),
+                                    message=str(delegation.get("task") or ""),
+                                    query=str(delegation.get("query") or ""),
+                                    precomputed=delegation.get("result"),
                                 )
                                 continue
                             task = str(delegation.get("task") or "").strip()
                             if not task:
                                 continue
                             timeout_sec = float(delegation["timeout_sec"])
+                            depends_on = str(delegation.get("depends_on") or "").strip()
+                            retries = delegation.get("retries")
                             with self._state_lock:
                                 still = not self._closed and not self._stop.is_set()
                             if not still:
@@ -2234,7 +2720,25 @@ class Session:
                                     task=task,
                                     timeout_sec=timeout_sec,
                                     session_id=self.session_id,
+                                    depends_on=depends_on,
                                 )
+                            except ValueError as exc:
+                                LOG.warning("delegate submit rejected: %s", exc)
+                                self._log_event(
+                                    {
+                                        "type": "delegate_action",
+                                        "action": "submit",
+                                        "error": str(exc),
+                                    }
+                                )
+                                self.emit(
+                                    {
+                                        "type": "error",
+                                        "message": f"依頼を受け付けられませんでした: {exc}",
+                                    },
+                                    log=False,
+                                )
+                                continue
                             except Exception as exc:
                                 LOG.warning("task store create failed: %s", type(exc).__name__)
                                 tid = None
@@ -2249,7 +2753,13 @@ class Session:
                                 "cancelled_emitted": False,
                             }
 
-                            def queue_report(res, task=task, holder=holder, timeout_sec=timeout_sec):
+                            def queue_report(
+                                res,
+                                task=task,
+                                holder=holder,
+                                timeout_sec=timeout_sec,
+                                depends_on=depends_on,
+                            ):
                                 self.report_q.put(
                                     {
                                         "id": res.get("id") or holder["id"],
@@ -2259,6 +2769,9 @@ class Session:
                                         "error": str(res.get("error") or ""),
                                         "task": str(res.get("task") or task),
                                         "timeout_sec": timeout_sec,
+                                        "partial_result": str(res.get("partial_result") or ""),
+                                        "attempts": res.get("attempts"),
+                                        "depends_on": str(depends_on or ""),
                                     }
                                 )
 
@@ -2267,21 +2780,24 @@ class Session:
                                 task=task,
                                 timeout_sec=timeout_sec,
                                 queue_report=queue_report,
+                                depends_on=depends_on,
                             ):
                                 if not holder["ready"] or holder["started_emitted"]:
                                     return
                                 if self._closed or self._stop.is_set():
                                     return
                                 holder["started_emitted"] = True
-                                self.emit(
-                                    {
-                                        "type": "agent_task",
-                                        "id": holder["id"],
-                                        "status": "started",
-                                        "goal": task,
-                                        "timeout_sec": timeout_sec,
-                                    }
-                                )
+                                started_msg = {
+                                    "type": "agent_task",
+                                    "id": holder["id"],
+                                    "status": "started",
+                                    "goal": task,
+                                    "timeout_sec": timeout_sec,
+                                    "attempts": 1,
+                                }
+                                if depends_on:
+                                    started_msg["depends_on"] = depends_on
+                                self.emit(started_msg)
                                 for ev in holder["pending_events"]:
                                     self.emit(
                                         {"type": "agent_log", "id": holder["id"], **ev},
@@ -2300,6 +2816,10 @@ class Session:
                                 timeout_sec=timeout_sec,
                                 emit_started=emit_started,
                             ):
+                                try:
+                                    task_store.get_task_store().set_attempts(tid, 1)
+                                except Exception:
+                                    pass
                                 with self._state_lock:
                                     holder["started"] = True
                                     if holder["ready"]:
@@ -2308,7 +2828,14 @@ class Session:
                             # Tasks live for the WS session, not a turn generation:
                             # barge-in and stop/start (pause/resume) keep the confirmed
                             # tool call running and report its result after resume.
-                            def on_event(ev, holder=holder):
+                            def on_event(ev, holder=holder, tid=tid):
+                                if isinstance(ev, dict) and ev.get("kind") == "retry" and tid:
+                                    try:
+                                        task_store.get_task_store().set_attempts(
+                                            tid, int(ev.get("attempt") or 0)
+                                        )
+                                    except Exception:
+                                        pass
                                 with self._state_lock:
                                     if self._closed or self._stop.is_set():
                                         return
@@ -2336,12 +2863,15 @@ class Session:
                                         prev = store.get(tid)
                                         if prev is not None and prev.get("status") == "cancelled":
                                             is_cancelled = True
+                                        partial = str(res.get("partial_result") or "")
+                                        attempts = res.get("attempts")
                                         if is_cancelled:
                                             store.mark_done(
                                                 tid,
                                                 ok=False,
                                                 result="",
                                                 error="cancelled",
+                                                attempts=attempts,
                                             )
                                         else:
                                             store.mark_done(
@@ -2349,6 +2879,8 @@ class Session:
                                                 ok=bool(res.get("ok")),
                                                 result=str(res.get("result") or ""),
                                                 error=err,
+                                                partial_result=partial,
+                                                attempts=attempts,
                                             )
                                         latest = store.get(tid)
                                         if (
@@ -2390,13 +2922,27 @@ class Session:
                                     "on_done": on_done,
                                     "on_started": on_started,
                                 }
-                                if tid is not None:
-                                    try:
-                                        params = inspect.signature(pool.submit).parameters
-                                    except (TypeError, ValueError):
-                                        params = {}
-                                    if "task_id" in params:
-                                        submit_kw["task_id"] = tid
+                                try:
+                                    params = inspect.signature(pool.submit).parameters
+                                except (TypeError, ValueError):
+                                    params = {}
+                                if tid is not None and "task_id" in params:
+                                    submit_kw["task_id"] = tid
+                                if retries is not None and "retries" in params:
+                                    submit_kw["retries"] = retries
+                                if depends_on and "depends_on" in params:
+                                    submit_kw["depends_on"] = depends_on
+                                    if "dep_resolver" in params:
+
+                                        def dep_resolver(dep_id):
+                                            try:
+                                                return task_store.get_task_store().get(
+                                                    str(dep_id)
+                                                )
+                                            except Exception:
+                                                return None
+
+                                        submit_kw["dep_resolver"] = dep_resolver
                                 task_id = pool.submit(task, **submit_kw)
                             except Exception as exc:
                                 LOG.warning("agent submit failed: %s", type(exc).__name__)
@@ -2437,7 +2983,17 @@ class Session:
                 LOG.warning("turn failed: %s", type(exc).__name__)
                 with self._state_lock:
                     if self.active and (gen is None or self._gen == gen):
-                        self.emit({"type": "error", "message": "応答の生成に失敗した"})
+                        self._log_event(
+                            {
+                                "type": "error",
+                                "kind": "error",
+                                "message": "応答の生成に失敗した",
+                            }
+                        )
+                        self.emit(
+                            {"type": "error", "message": "応答の生成に失敗した"},
+                            log=False,
+                        )
                         if self.state != "idle":
                             if self._apply_state_locked("listening"):
                                 self.emit({"type": "state", "value": "listening"})

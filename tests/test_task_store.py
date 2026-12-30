@@ -260,3 +260,126 @@ def test_mark_status_cancelled_sets_reported(tmp_path):
     assert rec is not None
     assert rec["status"] == "cancelled"
     assert rec["reported"] is True
+
+# --- kanban #19 additions -------------------------------------------------
+
+def test_create_records_new_fields_and_defaults_for_old_json(tmp_path):
+    path = tmp_path / "t.json"
+    path.write_text(json.dumps({"version": 1, "next_seq": 1, "tasks": [
+        {"id": "task-1", "goal": "g", "task": "t", "timeout_sec": 10, "status": "done",
+         "result_summary": "r", "error": "", "reported": True,
+         "created_at": "2026-01-01T00:00:00+09:00", "updated_at": "2026-01-01T00:00:00+09:00",
+         "finished_at": "2026-01-01T00:00:00+09:00"}
+    ]}), encoding="utf-8")
+    store = TaskStore(path)
+    old = store.get("task-1")
+    assert old["attempts"] == 0
+    assert old["depends_on"] == ""
+    assert old["partial_result"] == ""
+    tid = store.create("g2", "t2", 30, depends_on="task-1")
+    rec = store.get(tid)
+    assert rec["depends_on"] == "task-1"
+    assert rec["attempts"] == 0
+    assert rec["partial_result"] == ""
+    store.set_attempts(tid, 2)
+    assert store.get(tid)["attempts"] == 2
+
+
+def test_dependency_validation_rejects_unknown_and_cycle(tmp_path):
+    store = TaskStore(tmp_path / "t.json")
+    assert "unknown" in store.validate_depends_on("nope")
+    a = store.create("a", "t", 10)
+    assert store.validate_depends_on(a) == ""
+    try:
+        store.create("b", "t", 10, depends_on="nope")
+        assert False, "expected ValueError"
+    except ValueError as exc:
+        assert "unknown" in str(exc)
+    b = store.create("b", "t", 10, depends_on=a)
+    assert "cycle" in store.validate_depends_on(a, task_id=a)
+    assert "cycle" in store.validate_depends_on(b, task_id=a)
+    assert store.get(b)["depends_on"] == a
+
+
+def test_mark_done_keeps_partial_and_long_result(tmp_path):
+    store = TaskStore(tmp_path / "t.json")
+    t1 = store.create("g", "t", 10)
+    store.mark_done(t1, True, "あ" * 2500)
+    rec = store.get(t1)
+    assert len(rec["result_summary"]) == 200
+    assert len(rec["result"]) == 2000
+    t2 = store.create("g", "t", 10)
+    store.mark_done(t2, False, "", "timeout", partial_result="途中" * 3000)
+    rec2 = store.get(t2)
+    assert rec2["status"] == "timeout"
+    assert len(rec2["partial_result"]) == 4000
+    assert rec2["partial_result"].startswith("途中")
+
+
+def test_pending_brief_includes_status_and_attempts(tmp_path):
+    store = TaskStore(tmp_path / "t.json")
+    t1 = store.create("g", "t", 120)
+    store.set_attempts(t1, 2)
+    brief = store.pending_brief()
+    assert "保留中(120s)" in brief
+    assert "attempts=2" in brief
+
+
+def test_snapshot_merges_pool_and_store(tmp_path):
+    store = TaskStore(tmp_path / "t.json")
+    done = store.create("done", "t", 10)
+    store.mark_done(done, True, "結果" * 500)
+    failed = store.create("fail", "t", 10)
+    store.mark_done(failed, False, "", "timeout", partial_result="部分" * 500)
+    run = store.create("run", "t", 60, depends_on=done)
+
+    class FakePool:
+        def status(self):
+            return [{"id": run, "state": "running", "attempts": 2, "max_attempts": 3,
+                     "elapsed_s": 1.5, "depends_on": done, "last_event": "text: hi"}]
+
+    items = {x["id"]: x for x in ts.snapshot(store=store, pool=FakePool())}
+    assert items[done]["status"] == "done"
+    assert len(items[done]["result"]) == 200
+    assert items[failed]["status"] == "timed_out"
+    assert len(items[failed]["partial_result"]) == 200
+    assert items[run]["status"] == "running"
+    assert items[run]["attempts"] == 2
+    assert items[run]["elapsed_s"] == 1.5
+    assert items[run]["depends_on"] == done
+    assert items[run]["last_event"] == "text: hi"
+
+
+def test_search_tasks_and_session_logs(tmp_path):
+    store = TaskStore(tmp_path / "t.json")
+    t1 = store.create("天気", "東京の天気を調べて", 10)
+    store.mark_done(t1, True, "晴れです")
+    t2 = store.create("失敗", "大阪の天気", 10)
+    store.mark_done(t2, False, "", "timeout", partial_result="曇りの途中")
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "s1.jsonl").write_text('{"text":"東京 天気 ログ"}\n', encoding="utf-8")
+    hits = ts.search("東京", store=store, sessions_dir=sessions)
+    assert len(hits) >= 2
+    assert all(set(h.keys()) >= {"id", "at", "kind", "snippet"} for h in hits)
+    assert any(h["id"] == t1 and h["kind"] == "task" for h in hits)
+    assert any(h["kind"] == "session" for h in hits)
+    partial_hits = ts.search("曇り", store=store, sessions_dir=sessions)
+    assert partial_hits and partial_hits[0]["id"] == t2
+    assert ts.search("", store=store, sessions_dir=sessions) == []
+
+
+def test_trim_keeps_finished_task_referenced_by_dependent():
+    store = TaskStore(None)
+    keep_dep = store.create("dep", "t", 10)
+    store.mark_done(keep_dep, True, "dep result")
+    old_done = store.create("old", "t", 10)
+    store.mark_done(old_done, True, "old result")
+    store.ack(old_done)
+    for i in range(49):
+        store.create(f"p{i}", "t", 10)
+    store.create("child", "t", 10, depends_on=keep_dep)
+    ids = {t["id"] for t in store.list_all()}
+    assert len(ids) == 51
+    assert keep_dep in ids
+    assert old_done not in ids

@@ -416,6 +416,8 @@ class PiSubagent:
             if ev.get("type") == "text_delta" and task is not None:
                 delta = str(ev.get("delta") or "")
                 if delta:
+                    with self._lock:
+                        task["partial"] = (str(task.get("partial") or "") + delta)[:4000]
                     self._emit(task, {"kind": "text", "delta": delta})
             return
         if kind == "message_end":
@@ -635,17 +637,21 @@ class PiSubagent:
             task["finished"] = True
             if self._items.get(task["id"]) is task:
                 self._items.pop(task["id"], None)
+            partial = ""
+            if not ok and error != "cancelled":
+                partial = str(task.get("partial") or "")[:4000]
         self._emit(task, {"kind": "status", "status": "done" if ok else "failed"})
+        payload = {
+            "ok": ok,
+            "result": result,
+            "error": error,
+            "task": task["task"],
+            "id": task["id"],
+        }
+        if partial:
+            payload["partial_result"] = partial
         try:
-            task["on_done"](
-                {
-                    "ok": ok,
-                    "result": result,
-                    "error": error,
-                    "task": task["task"],
-                    "id": task["id"],
-                }
-            )
+            task["on_done"](payload)
         except Exception as exc:
             LOG.warning("subagent on_done failed: %s", type(exc).__name__)
 
@@ -674,6 +680,7 @@ class PiSubagent:
             "cancel": threading.Event(),
             "finished": False,
             "aborted": False,
+            "partial": "",
             "timeout": float(timeout_sec) if timeout_sec is not None else None,
         }
         with self._lock:
@@ -701,6 +708,18 @@ class PiSubagent:
                 return False
             ev.set()
             return True
+
+    def steer(self, task_id: str, message: str) -> bool:
+        with self._lock:
+            task = self._items.get(str(task_id))
+            if task is None or task.get("finished") or self._current is not task:
+                return False
+        try:
+            self._write({"type": "steer", "message": str(message or "")})
+            return True
+        except Exception as exc:
+            LOG.warning("subagent steer failed: %s", type(exc).__name__)
+            return False
 
     def prewarm(self) -> None:
         try:
@@ -760,6 +779,42 @@ class PiSubagent:
 
 
 
+def _resolve_retries(retries) -> int:
+    if retries is None:
+        raw = os.environ.get("AIZUCHI_AGENT_RETRIES")
+        try:
+            retries = int(raw) if raw not in (None, "") else 1
+        except (TypeError, ValueError):
+            retries = 1
+    else:
+        try:
+            retries = int(retries)
+        except (TypeError, ValueError):
+            retries = 1
+    return max(0, min(3, retries))
+
+
+def _event_summary(ev) -> str:
+    if not isinstance(ev, dict):
+        return str(ev)[:120]
+    kind = str(ev.get("kind") or "")
+    if kind == "text":
+        return ("text: " + str(ev.get("delta") or ""))[-120:]
+    if kind == "tool_start":
+        return f"tool_start: {ev.get('name', '')} {str(ev.get('args') or '')[:80]}"[:120]
+    if kind == "tool_end":
+        return f"tool_end: {ev.get('name', '')} ok={ev.get('ok', '')}"[:120]
+    if kind == "status":
+        return f"status: {ev.get('status', '')}"[:120]
+    if kind == "retry":
+        return f"retry: attempt={ev.get('attempt', '')}/{ev.get('max_attempts', '')}"[:120]
+    return (kind + (": " + str(ev.get("message") or "") if ev.get("message") else ""))[:120]
+
+
+def _inject_dep_result(task: str, dep_id: str, result: str) -> str:
+    return f"# 依存タスク {dep_id} の結果\n{str(result or '')[:2000]}\n\n# タスク\n{task}"
+
+
 class PiSubagentPool:
     """Runs tasks on resident PiSubagent workers, reusing idle ones."""
 
@@ -784,20 +839,31 @@ class PiSubagentPool:
         self._counter = 0
         self._closed = False
 
-    def _fail_res(self, item: dict, error: str) -> dict:
-        return {
+    def _fail_res(self, item: dict, error: str, partial_result: str = "") -> dict:
+        res = {
             "ok": False,
             "result": "",
             "error": error,
             "task": item["task"],
             "id": item["id"],
+            "attempts": int(item.get("attempts") or 0),
         }
+        if partial_result:
+            res["partial_result"] = partial_result
+        return res
 
     def _call_on_done(self, item: dict, res: dict) -> None:
         try:
             item["on_done"](res)
         except Exception as exc:
             LOG.warning("pool on_done failed: %s", type(exc).__name__)
+
+    def _emit_item_event(self, item: dict, ev: dict) -> None:
+        item["last_event"] = _event_summary(ev)
+        try:
+            item["on_event"](ev)
+        except Exception as exc:
+            LOG.warning("pool on_event failed: %s", type(exc).__name__)
 
     def _close_worker(self, worker) -> None:
         try:
@@ -839,6 +905,30 @@ class PiSubagentPool:
             return None, expired
         return self._idle.pop()["worker"], expired
 
+    def _resolve_dep_locked(self, item: dict):
+        dep = item.get("depends_on") or ""
+        if not dep:
+            return "ready", "", ""
+        resolver = item.get("dep_resolver")
+        rec = None
+        if resolver is not None:
+            try:
+                rec = resolver(dep)
+            except Exception as exc:
+                LOG.warning("pool dep_resolver failed: %s", type(exc).__name__)
+                rec = None
+        if not isinstance(rec, dict):
+            return "fail", f"dependency {dep} not found", ""
+        status = str(rec.get("status") or "")
+        if status == "done":
+            result = rec.get("result") or rec.get("result_summary") or ""
+            return "ready", str(result), ""
+        if status in ("pending", "retrying", "running", "queued", ""):
+            return "wait", "", ""
+        error = str(rec.get("error") or status or "failed")
+        partial = str(rec.get("partial_result") or "")[:4000]
+        return "fail", error, partial
+
     def submit(
         self,
         task: str,
@@ -848,7 +938,11 @@ class PiSubagentPool:
         on_done,
         on_started=None,
         task_id: str | None = None,
+        retries: int | None = None,
+        depends_on: str | None = None,
+        dep_resolver=None,
     ) -> str:
+        max_attempts = 1 + _resolve_retries(retries)
         with self._lock:
             expired = self._prune_idle_locked()
             if task_id is not None:
@@ -870,38 +964,28 @@ class PiSubagentPool:
                 "notified": False,
                 "cancel_requested": False,
                 "cancel_applied": False,
+                "attempts": 0,
+                "max_attempts": max_attempts,
+                "depends_on": str(depends_on or ""),
+                "dep_resolver": dep_resolver,
+                "dep_ready": False,
+                "state": "queued",
+                "started_at": None,
+                "last_event": "",
+                "partial_result": "",
             }
-            action = "pending"
-            entry = None
-            error = ""
             if self._closed:
                 item["notified"] = True
                 action = "closed"
-            elif self._pending or len(self._active) >= self.max_workers:
-                self._pending.append(item)
             else:
-                worker, more = self._take_idle_locked()
-                expired.extend(more)
-                if worker is None:
-                    try:
-                        worker = self._factory()
-                    except Exception as exc:
-                        item["notified"] = True
-                        action = "failed"
-                        error = f"submit failed: {type(exc).__name__}"
-                if worker is not None:
-                    entry = {"worker": worker, "item": item}
-                    self._active.append(entry)
-                    action = "dispatch"
+                self._pending.append(item)
+                action = "pending"
         for worker in expired:
             self._close_worker(worker)
         if action == "closed":
             self._call_on_done(item, self._fail_res(item, "closed"))
-        elif action == "failed":
-            self._call_on_done(item, self._fail_res(item, error))
-        elif action == "dispatch":
-            assert entry is not None
-            self._dispatch(entry, item)
+        else:
+            self._start_next_pending()
         return tid
 
     def _start_next_pending(self) -> None:
@@ -909,23 +993,65 @@ class PiSubagentPool:
             entry = None
             item = None
             error = ""
+            failed_item = None
+            failed_res = None
             with self._lock:
                 expired = self._prune_idle_locked()
-                if not self._closed and self._pending and len(self._active) < self.max_workers:
-                    item = self._pending.popleft()
-                    worker, more = self._take_idle_locked()
-                    expired.extend(more)
-                    if worker is None:
-                        try:
-                            worker = self._factory()
-                        except Exception as exc:
+                if self._closed or len(self._active) >= self.max_workers:
+                    pass
+                elif self._pending:
+                    chosen_idx = None
+                    chosen_action = None
+                    for idx, cand in enumerate(self._pending):
+                        if cand.get("notified"):
+                            continue
+                        dep = cand.get("depends_on") or ""
+                        if not dep or cand.get("dep_ready"):
+                            chosen_idx = idx
+                            chosen_action = ("ready", "", "")
+                            break
+                        action, text, partial = self._resolve_dep_locked(cand)
+                        if action == "wait":
+                            continue
+                        chosen_idx = idx
+                        chosen_action = (action, text, partial)
+                        break
+                    if chosen_idx is not None:
+                        item = self._pending[chosen_idx]
+                        del self._pending[chosen_idx]
+                        assert chosen_action is not None
+                        action, text, partial = chosen_action
+                        if action == "fail":
                             item["notified"] = True
-                            error = f"submit failed: {type(exc).__name__}"
-                    if worker is not None:
-                        entry = {"worker": worker, "item": item}
-                        self._active.append(entry)
+                            item["state"] = "failed"
+                            err = f"dependency {item['depends_on']} failed: {text}"
+                            if partial:
+                                err += f": {partial[:500]}"
+                            failed_item = item
+                            failed_res = self._fail_res(item, err, partial)
+                            item = None
+                        elif action == "ready" and item.get("depends_on") and not item.get("dep_ready"):
+                            if text:
+                                item["task"] = _inject_dep_result(item["task"], item["depends_on"], text)
+                            item["dep_ready"] = True
+                        if item is not None:
+                            worker, more = self._take_idle_locked()
+                            expired.extend(more)
+                            if worker is None:
+                                try:
+                                    worker = self._factory()
+                                except Exception as exc:
+                                    item["notified"] = True
+                                    item["state"] = "failed"
+                                    error = f"submit failed: {type(exc).__name__}"
+                            if worker is not None:
+                                entry = {"worker": worker, "item": item}
+                                self._active.append(entry)
             for worker in expired:
                 self._close_worker(worker)
+            if failed_item is not None:
+                self._call_on_done(failed_item, failed_res or self._fail_res(failed_item, "failed"))
+                continue
             if error:
                 assert item is not None
                 self._call_on_done(item, self._fail_res(item, error))
@@ -934,7 +1060,7 @@ class PiSubagentPool:
                 return
             assert item is not None
             self._dispatch(entry, item)
-            return
+            continue
 
     def _dispatch(self, entry: dict, item: dict) -> None:
         worker = entry["worker"]
@@ -946,11 +1072,23 @@ class PiSubagentPool:
                     item["notified"] = True
                     closed_item = item
                 self._remove_active_locked(entry)
+            else:
+                item["state"] = "running"
+                item["attempts"] = int(item.get("attempts") or 0) + 1
+                if item.get("started_at") is None:
+                    item["started_at"] = time.monotonic()
         if closed_now:
             self._close_worker(worker)
             if closed_item is not None:
                 self._call_on_done(closed_item, self._fail_res(closed_item, "closed"))
             return
+
+        def wrapped_event(ev, item=item):
+            item["last_event"] = _event_summary(ev)
+            try:
+                item["on_event"](ev)
+            except Exception as exc:
+                LOG.warning("pool on_event failed: %s", type(exc).__name__)
 
         def wrapped(res, item=item, entry=entry):
             self._worker_done(entry, item, res)
@@ -958,7 +1096,7 @@ class PiSubagentPool:
         try:
             worker.submit(
                 item["task"],
-                on_event=item["on_event"],
+                on_event=wrapped_event,
                 on_done=wrapped,
                 task_id=item["id"],
                 timeout_sec=item["timeout_sec"],
@@ -968,6 +1106,7 @@ class PiSubagentPool:
             with self._lock:
                 if not item["notified"]:
                     item["notified"] = True
+                    item["state"] = "failed"
                     failed_item = item
                 self._remove_active_locked(entry)
             self._close_worker(worker)
@@ -997,25 +1136,106 @@ class PiSubagentPool:
     def _worker_done(self, entry: dict, item: dict, res) -> None:
         result = dict(res) if isinstance(res, dict) else {}
         result["id"] = item["id"]
+        result["attempts"] = int(item.get("attempts") or 0)
         worker = entry["worker"]
         to_close = False
+        retry_ev = None
         with self._lock:
             if item["notified"]:
                 return
-            item["notified"] = True
-            self._remove_active_locked(entry)
-            if (
-                result.get("ok") is True
+            err = str(result.get("error") or "")
+            retryable = (
+                result.get("ok") is not True
                 and not item.get("cancel_requested")
                 and not self._closed
-            ):
-                self._idle.append({"worker": worker, "since": time.monotonic()})
+                and err != "cancelled"
+                and not err.startswith("dependency")
+            )
+            if retryable and item["attempts"] < item["max_attempts"]:
+                item["state"] = "retrying"
+                item["last_event"] = f"retry {item['attempts'] + 1}/{item['max_attempts']}"
+                self._remove_active_locked(entry)
+                self._pending.appendleft(item)
+                retry_ev = {
+                    "kind": "retry",
+                    "attempt": item["attempts"] + 1,
+                    "max_attempts": item["max_attempts"],
+                }
+                action = "retry"
             else:
-                to_close = True
+                item["notified"] = True
+                item["state"] = "done" if result.get("ok") is True else "failed"
+                self._remove_active_locked(entry)
+                if (
+                    result.get("ok") is True
+                    and not item.get("cancel_requested")
+                    and not self._closed
+                ):
+                    self._idle.append({"worker": worker, "since": time.monotonic()})
+                else:
+                    to_close = True
+                action = "final"
+        if action == "retry":
+            self._close_worker(worker)
+            assert retry_ev is not None
+            self._emit_item_event(item, retry_ev)
+            self._start_next_pending()
+            return
         if to_close:
             self._close_worker(worker)
-        self._start_next_pending()
         self._call_on_done(item, result)
+        self._start_next_pending()
+
+    def steer(self, task_id: str, message: str) -> bool:
+        tid = str(task_id)
+        worker = None
+        with self._lock:
+            for entry in self._active:
+                if entry["item"]["id"] == tid:
+                    worker = entry["worker"]
+                    break
+        if worker is None:
+            return False
+        fn = getattr(worker, "steer", None)
+        if fn is None:
+            return False
+        try:
+            return bool(fn(tid, message))
+        except Exception as exc:
+            LOG.warning("pool steer failed: %s", type(exc).__name__)
+            return False
+
+    def status(self) -> list[dict]:
+        now = time.monotonic()
+        out: list[dict] = []
+        with self._lock:
+            for entry in list(self._active):
+                item = entry["item"]
+                if item.get("notified"):
+                    continue
+                out.append(self._status_item_locked(item, now))
+            for item in list(self._pending):
+                if item.get("notified"):
+                    continue
+                out.append(self._status_item_locked(item, now))
+        return out
+
+    def _status_item_locked(self, item: dict, now: float) -> dict:
+        started = item.get("started_at")
+        state = str(item.get("state") or "queued")
+        elapsed = 0.0
+        if started is not None:
+            elapsed = max(0.0, now - float(started))
+        return {
+            "id": item["id"],
+            "state": state,
+            "attempts": int(item.get("attempts") or 0),
+            "max_attempts": int(item.get("max_attempts") or 1),
+            "elapsed_s": round(elapsed, 1),
+            "depends_on": str(item.get("depends_on") or ""),
+            "last_event": str(item.get("last_event") or "")[:200],
+            "task": item.get("task", ""),
+        }
 
     def cancel(self, task_id: str) -> bool:
         tid = str(task_id)
@@ -1054,6 +1274,7 @@ class PiSubagentPool:
                     "error": "cancelled",
                     "task": pending_item["task"],
                     "id": tid,
+                    "attempts": int(pending_item.get("attempts") or 0),
                 },
             )
             self._start_next_pending()

@@ -54,6 +54,9 @@ for raw in sys.stdin:
     if os.environ.get("FAKE_RPC_LOG"):
         with open(os.environ["FAKE_RPC_LOG"], "a", encoding="utf-8") as f:
             f.write(str(typ) + "\n")
+    if os.environ.get("FAKE_RPC_CMDLOG"):
+        with open(os.environ["FAKE_RPC_CMDLOG"], "a", encoding="utf-8") as f:
+            f.write(json.dumps(cmd, ensure_ascii=False) + "\n")
     if typ == "get_state":
         send({"type": "response", "id": cid, "command": "get_state", "success": True, "data": {"sessionId": "fake"}})
     elif typ == "new_session":
@@ -122,6 +125,9 @@ for raw in sys.stdin:
             continue
         if "crash" in msg:
             os._exit(3)
+        if "partialslow" in msg:
+            send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "途中まで"}})
+            continue
         if "slow" in msg:
             continue
         if "delay" in msg:
@@ -411,12 +417,17 @@ class FakeWorker:
         self.cancelled_ids = []
         self.prewarm_calls = 0
         self.closed = False
+        self.steered = []
         self.prewarm_error: Exception | None = None
         self.prewarm_gate: threading.Event | None = None
         self.prewarm_started: threading.Event | None = None
 
     def cancel(self, task_id):
         self.cancelled_ids.append(task_id)
+        return True
+
+    def steer(self, task_id, message):
+        self.steered.append((task_id, message))
         return True
 
     def submit(self, task, *, timeout_sec, on_event=None, on_done, task_id=None):
@@ -445,17 +456,18 @@ class FakeWorker:
     def close(self):
         self.closed = True
 
-    def finish(self, index=0, *, ok=True, result=None, res_id=None, error=None):
+    def finish(self, index=0, *, ok=True, result=None, res_id=None, error=None, partial_result=None):
         entry = self.submitted[index]
-        entry["on_done"](
-            {
-                "ok": ok,
-                "result": "結果:" + entry["task"] if result is None else result,
-                "error": ("" if ok else "failed") if error is None else error,
-                "task": entry["task"],
-                "id": entry["id"] if res_id is None else res_id,
-            }
-        )
+        payload = {
+            "ok": ok,
+            "result": "結果:" + entry["task"] if result is None else result,
+            "error": ("" if ok else "failed") if error is None else error,
+            "task": entry["task"],
+            "id": entry["id"] if res_id is None else res_id,
+        }
+        if partial_result is not None:
+            payload["partial_result"] = partial_result
+        entry["on_done"](payload)
 
 
 def _pool(max_workers=2):
@@ -683,6 +695,7 @@ def test_pool_concurrency_limit_and_pending_progress():
 
 
 def test_pool_per_task_timeout_and_pending_progress(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIZUCHI_AGENT_RETRIES", "0")
     log = tmp_path / "rpc.log"
     monkeypatch.setenv("FAKE_RPC_LOG", str(log))
     made = []
@@ -843,7 +856,7 @@ def test_pool_cancel_pending_notifies_once_and_skips_to_next():
     pool.submit("three", timeout_sec=60, on_done=done.append)
     assert pool.cancel("task-2") is True
     assert done == [
-        {"id": "task-2", "ok": False, "result": "", "error": "cancelled", "task": "two"}
+        {"id": "task-2", "ok": False, "result": "", "error": "cancelled", "task": "two", "attempts": 0}
     ]
     assert pool.cancel("task-2") is False
     assert len(done) == 1
@@ -988,7 +1001,8 @@ def test_subagent_reuse_session_disabled_sends_new_session_each_task(tmp_path, m
         sub.close()
 
 
-def test_pool_failed_task_discards_worker():
+def test_pool_failed_task_discards_worker(monkeypatch):
+    monkeypatch.setenv("AIZUCHI_AGENT_RETRIES", "0")
     pool, made = _pool(1)
     done = []
     pool.submit("one", timeout_sec=60, on_done=done.append)
@@ -1106,3 +1120,247 @@ def test_pool_cancel_in_on_started_is_cancelled_and_not_reported_ok():
         assert len(done) == 1
     finally:
         pool.close()
+
+
+# --- kanban #19 additions -------------------------------------------------
+
+def test_subagent_steer_writes_rpc_and_rejects_noncurrent(tmp_path, monkeypatch):
+    cmdlog = tmp_path / "cmds.jsonl"
+    monkeypatch.setenv("FAKE_RPC_CMDLOG", str(cmdlog))
+    sub = _make(tmp_path, monkeypatch, timeout=30)
+    done = []
+    try:
+        assert sub.steer("task-1", "x") is False
+        sub.submit("slow task", on_event=lambda e: None, on_done=done.append, task_id="t1")
+        assert _wait(lambda: cmdlog.exists() and any("prompt" in line for line in cmdlog.read_text(encoding="utf-8").splitlines()))
+        assert sub.steer("other", "x") is False
+        assert sub.steer("t1", "追加で調べて") is True
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            lines = cmdlog.read_text(encoding="utf-8").splitlines()
+            steered = [json.loads(x) for x in lines if '"steer"' in x]
+            if steered:
+                break
+            time.sleep(0.02)
+        assert steered == [{"type": "steer", "message": "追加で調べて"}]
+        sub.cancel("t1")
+        assert _wait(lambda: len(done) == 1)
+        assert sub.steer("t1", "late") is False
+    finally:
+        sub.close()
+
+
+def test_subagent_timeout_includes_partial_result(tmp_path, monkeypatch):
+    sub = _make(tmp_path, monkeypatch, timeout=30)
+    done = []
+    try:
+        sub.submit("partialslow task", on_event=lambda e: None, on_done=done.append, timeout_sec=0.4)
+        assert _wait(lambda: len(done) == 1, timeout=5.0)
+        assert done[0]["ok"] is False
+        assert "timeout" in done[0]["error"]
+        assert done[0]["partial_result"] == "途中まで"
+    finally:
+        sub.close()
+
+
+def test_pool_steer_active_and_missing():
+    pool, made = _pool(1)
+    done = []
+    assert pool.steer("task-1", "x") is False
+    pool.submit("one", timeout_sec=60, on_done=done.append)
+    assert pool.steer("task-1", "追加") is True
+    assert made[0].steered == [("task-1", "追加")]
+    assert pool.steer("task-999", "x") is False
+    pool.close()
+
+
+def test_pool_status_reports_live_states_and_last_event():
+    pool, made = _pool(1)
+    done = []
+    pool.submit("one", timeout_sec=60, on_done=done.append)
+    pool.submit("two", timeout_sec=60, on_done=done.append)
+    st = {x["id"]: x for x in pool.status()}
+    assert st["task-1"]["state"] == "running"
+    assert st["task-1"]["attempts"] == 1
+    assert st["task-1"]["elapsed_s"] >= 0
+    assert st["task-2"]["state"] == "queued"
+    made[0].submitted[0]["on_event"]({"kind": "text", "delta": "hi there"})
+    st = {x["id"]: x for x in pool.status()}
+    assert "hi there" in st["task-1"]["last_event"]
+    made[0].finish(0)
+    st = {x["id"]: x for x in pool.status()}
+    assert "task-1" not in st and st["task-2"]["state"] == "running"
+    pool.close()
+
+
+def test_pool_retry_failure_then_success_new_worker_and_events():
+    pool, made = _pool(1)
+    done, events = [], []
+    tid = pool.submit(
+        "t", timeout_sec=60, retries=1,
+        on_event=events.append, on_done=done.append,
+    )
+    assert len(made) == 1
+    made[0].finish(0, ok=False, result="", error="timeout")
+    assert done == []
+    assert len(made) == 2 and made[0].closed is True
+    assert made[1].submitted[0]["task"] == "t"
+    retries = [e for e in events if e.get("kind") == "retry"]
+    assert retries == [{"kind": "retry", "attempt": 2, "max_attempts": 2}]
+    made[1].finish(0)
+    assert len(done) == 1
+    assert done[0]["id"] == tid
+    assert done[0]["ok"] is True
+    assert done[0]["attempts"] == 2
+    pool.close()
+
+
+def test_pool_retry_limit_exhausted():
+    pool, made = _pool(1)
+    done, events = [], []
+    pool.submit("t", timeout_sec=60, retries=1, on_event=events.append, on_done=done.append)
+    made[0].finish(0, ok=False, result="", error="boom")
+    made[1].finish(0, ok=False, result="", error="boom2")
+    assert len(made) == 2
+    assert len(done) == 1
+    assert done[0]["ok"] is False
+    assert done[0]["attempts"] == 2
+    assert len([e for e in events if e.get("kind") == "retry"]) == 1
+    pool.close()
+
+
+def test_pool_cancel_not_retried():
+    pool, made = _pool(1)
+    done = []
+    pool.submit("t", timeout_sec=60, retries=3, on_done=done.append)
+    assert pool.cancel("task-1") is True
+    made[0].finish(0, ok=False, result="", error="cancelled")
+    assert len(made) == 1
+    assert len(done) == 1 and done[0]["error"] == "cancelled"
+    assert done[0]["attempts"] == 1
+    pool.close()
+
+
+def test_pool_retries_env_default(monkeypatch):
+    monkeypatch.setenv("AIZUCHI_AGENT_RETRIES", "0")
+    pool, made = _pool(1)
+    done = []
+    pool.submit("t", timeout_sec=60, on_done=done.append)
+    made[0].finish(0, ok=False, result="", error="timeout")
+    assert len(made) == 1 and len(done) == 1 and done[0]["attempts"] == 1
+    pool.close()
+    monkeypatch.setenv("AIZUCHI_AGENT_RETRIES", "99")
+    pool2, made2 = _pool(1)
+    done2 = []
+    pool2.submit("t2", timeout_sec=60, on_done=done2.append)
+    made2[0].finish(0, ok=False, result="", error="boom")
+    assert len(made2) == 2
+    made2[1].finish(0, ok=False, result="", error="boom")
+    assert len(made2) == 3
+    made2[2].finish(0, ok=False, result="", error="boom")
+    assert len(made2) == 4
+    made2[3].finish(0, ok=True)
+    assert done2 and done2[0]["attempts"] == 4
+    pool2.close()
+
+def test_pool_dependency_waits_and_injects_result():
+    pool, made = _pool(1)
+    recs = {}
+    done = []
+
+    def on_done(res):
+        done.append(res)
+        recs[res["id"]] = {
+            "status": "done" if res["ok"] else "failed",
+            "result": res["result"],
+            "partial_result": res.get("partial_result", ""),
+            "error": res["error"],
+        }
+
+    recs["dep"] = {"status": "pending", "result": "", "partial_result": "", "error": ""}
+    resolver = lambda dep: recs.get(dep)
+    pool.submit("dep task", timeout_sec=60, on_done=on_done, task_id="dep")
+    pool.submit("child task", timeout_sec=60, on_done=on_done, task_id="child",
+                depends_on="dep", dep_resolver=resolver)
+    assert len(made) == 1
+    assert made[0].submitted[0]["task"] == "dep task"
+    made[0].finish(0, result="DEP-RESULT")
+    assert len(made[0].submitted) == 2
+    assert made[0].submitted[1]["task"] == "# 依存タスク dep の結果\nDEP-RESULT\n\n# タスク\nchild task"
+    made[0].finish(1, result="child ok")
+    assert {r["id"] for r in done} == {"dep", "child"}
+    pool.close()
+
+
+def test_pool_dependency_failed_marks_child_failed_with_partial():
+    pool, made = _pool(1)
+    recs = {}
+    done = {}
+
+    def on_done(res):
+        done[res["id"]] = res
+        recs[res["id"]] = {
+            "status": "failed",
+            "result": "",
+            "partial_result": res.get("partial_result", ""),
+            "error": res["error"],
+        }
+
+    recs["dep"] = {"status": "pending", "result": "", "partial_result": "", "error": ""}
+    pool.submit("dep", timeout_sec=60, on_done=on_done, task_id="dep", retries=0)
+    pool.submit("child", timeout_sec=60, on_done=on_done, task_id="child",
+                depends_on="dep", dep_resolver=lambda d: recs.get(d))
+    made[0].finish(0, ok=False, result="", error="timeout", partial_result="途中結果")
+    assert len(made[0].submitted) == 1
+    assert "child" in done
+    assert done["child"]["ok"] is False
+    assert "dep" in done["child"]["error"]
+    assert "途中結果" in done["child"]["error"]
+    assert done["child"]["partial_result"] == "途中結果"
+    assert done["child"]["attempts"] == 0
+    pool.close()
+
+
+def test_pool_dependency_already_done_injects_immediately():
+    pool, made = _pool(1)
+    done = []
+    recs = {"dep": {"status": "done", "result": "既存結果", "partial_result": "", "error": ""}}
+    pool.submit("child", timeout_sec=60, on_done=done.append, task_id="child",
+                depends_on="dep", dep_resolver=lambda d: recs.get(d))
+    assert made[0].submitted[0]["task"] == "# 依存タスク dep の結果\n既存結果\n\n# タスク\nchild"
+    made[0].finish(0)
+    assert done[0]["ok"] is True
+    pool.close()
+
+
+def test_event_summary_retry_and_partial_buffer_capped(tmp_path, monkeypatch):
+    assert subagent_mod._event_summary(
+        {"kind": "retry", "attempt": 2, "max_attempts": 3}
+    ) == "retry: attempt=2/3"
+    sub = PiSubagent(agent_dir=tmp_path / "agent", source_agent_dir=tmp_path / "src")
+    events = []
+    task = {"task_id": "t1", "on_event": events.append, "partial": "x" * 3990}
+    sub._current = task
+    for delta in ("a" * 20, "b" * 20):
+        sub._handle_event(
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": delta},
+            },
+            None,
+        )
+    assert len(task["partial"]) == 4000
+    assert task["partial"].startswith("x" * 3990 + "a" * 10)
+    assert len(events) == 2
+
+
+def test_pool_retry_updates_last_event_summary():
+    pool, made = _pool(1)
+    done = []
+    pool.submit("t", timeout_sec=60, retries=1, on_done=done.append)
+    made[0].finish(0, ok=False, result="", error="timeout")
+    st = {x["id"]: x for x in pool.status()}
+    assert st["task-1"]["state"] == "running"
+    assert st["task-1"]["last_event"] == "retry: attempt=2/2"
+    made[1].finish(0)
+    pool.close()

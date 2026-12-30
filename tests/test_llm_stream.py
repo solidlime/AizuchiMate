@@ -147,7 +147,7 @@ def test_generate_reply_stream_sentences_limited_to_three(tmp_path, monkeypatch)
         (200, ["data: {not-json"]),
     ],
 )
-def test_generate_reply_stream_falls_back_after_two_failures(
+def test_generate_reply_stream_raises_after_two_failures(
     tmp_path, monkeypatch, status, lines
 ):
     _auth(tmp_path, monkeypatch)
@@ -162,12 +162,13 @@ def test_generate_reply_stream_falls_back_after_two_failures(
 
     def fake_post(url, headers=None, json=None, timeout=None):
         post_calls.append(json)
-        return FakePostResp("フォールバック応答。")
+        return FakePostResp("使われない応答。")
 
     monkeypatch.setattr(server.httpx, "post", fake_post)
-    assert list(server.generate_reply_stream([], "こんにちは")) == ["フォールバック応答。"]
+    with pytest.raises(server.LLMGenerationError):
+        list(server.generate_reply_stream([], "こんにちは"))
     assert len(stream_calls) == 2
-    assert len(post_calls) == 1
+    assert len(post_calls) == 0
 
 
 def test_generate_reply_stream_passthrough_when_generate_reply_patched(monkeypatch):
