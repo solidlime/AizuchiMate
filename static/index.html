@@ -54,6 +54,16 @@
   #assistantName { width: 160px; padding: 5px 8px; border: 1px solid #2b4254; border-radius: 6px; background: #0b1015; color: #e8f0f7; }
   #settingsSave { padding: 5px 12px; font-size: .85rem; }
   #settingsMsg { color: #8fb4cc; font-size: .82rem; overflow-wrap: anywhere; }
+  #settingsPanel select, #settingsPanel input[type="text"], #settingsPanel input[type="file"] { padding: 5px 8px; border: 1px solid #2b4254; border-radius: 6px; background: #0b1015; color: #e8f0f7; max-width: 100%; }
+  #ttsBackend, #voiceSelect { width: 220px; max-width: 100%; }
+  #voiceNote { flex: 1 1 100%; color: #e6c07b; font-size: .82rem; overflow-wrap: anywhere; }
+  #voiceNote[hidden] { display: none; }
+  #voiceGenForm { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding-top: 6px; border-top: 1px solid #263a48; }
+  #voiceGenName, #voiceGenLabel { width: 150px; }
+  #voiceGenName { font-family: "Cascadia Mono", Consolas, monospace; }
+  #voiceGenBtn { padding: 5px 12px; font-size: .85rem; }
+  #voiceGenMsg { color: #8fb4cc; font-size: .82rem; overflow-wrap: anywhere; }
+  #settingsPanel label.inline-check { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
   #toasts { position: fixed; top: calc(16px + env(safe-area-inset-top, 0px)); right: calc(16px + env(safe-area-inset-right, 0px)); z-index: 1000; display: flex; flex-direction: column; gap: 8px; max-width: min(360px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))); max-height: calc(100dvh - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); overflow-y: auto; overscroll-behavior: contain; pointer-events: none; }
   .toast { background: #4a1f1f; color: #ffd0d0; border: 1px solid #a34a4a; border-radius: 8px; padding: 10px 14px; font-size: .9rem; line-height: 1.4; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); overflow-wrap: anywhere; pointer-events: auto; }
   .toast.success { background: #1c3040; color: #d9e8f4; border-color: #3a5568; }
@@ -114,6 +124,8 @@
     #settingsPanel label { flex: 1 1 100%; }
     #assistantName { flex: 1 1 100%; width: 100%; min-width: 0; min-height: 44px; box-sizing: border-box; font-size: 16px; padding: 8px 10px; }
     #settingsSave { min-width: 72px; padding: 8px 16px; font-size: .95rem; }
+    #ttsBackend, #voiceSelect, #voiceGenName, #voiceGenLabel, #voiceGenFile { flex: 1 1 100%; width: 100%; min-width: 0; min-height: 44px; box-sizing: border-box; font-size: 16px; }
+    #voiceGenBtn { min-width: 96px; padding: 8px 16px; font-size: .95rem; }
     #agentPanel { flex: 0 0 auto; max-height: 32dvh; margin-top: 8px; }
     #agentHeader { min-height: 44px; box-sizing: border-box; padding: 4px 8px; }
     #agentToggle { min-width: 44px; min-height: 44px; padding: 0 12px; font-size: 1rem; display: inline-flex; align-items: center; justify-content: center; }
@@ -144,6 +156,7 @@
   }
   @media (min-width: 768px) and (max-width: 999px) {
     main { --avatar-limit: max(88px, min(40dvh, calc(100dvh - 430px))); }
+    #settingsPanel { max-height: min(42dvh, 360px); overflow-y: auto; overscroll-behavior: contain; }
     main:has(#agentPanel:not([hidden])) { --avatar-limit: max(88px, min(26dvh, calc(100dvh - 640px))); }
     main:has(#settingsPanel:not([hidden])) { --avatar-limit: max(88px, min(28dvh, calc(100dvh - 520px))); }
     main:has(#agentPanel:not([hidden])):has(#settingsPanel:not([hidden])) { --avatar-limit: max(88px, min(20dvh, calc(100dvh - 780px))); }
@@ -178,6 +191,20 @@
     <input id="assistantName" type="text" maxlength="30" autocomplete="off">
     <button id="settingsSave" type="button">保存</button>
     <span id="settingsMsg" aria-live="polite"></span>
+    <label for="ttsBackend">TTS バックエンド</label>
+    <select id="ttsBackend" aria-label="TTS バックエンド"></select>
+    <label for="voiceSelect">音声モデル</label>
+    <select id="voiceSelect" aria-label="音声モデル"></select>
+    <div id="voiceNote" hidden></div>
+    <div id="voiceGenForm">
+      <label for="voiceGenName">音声生成（参照 WAV から）</label>
+      <input id="voiceGenName" type="text" maxlength="32" autocomplete="off" placeholder="voice id (例: nilou)" pattern="[a-z0-9][a-z0-9_-]{0,31}" title="英小文字・数字・_・-（1〜32文字、先頭は英数字）">
+      <input id="voiceGenLabel" type="text" maxlength="40" autocomplete="off" placeholder="ラベル (任意)">
+      <input id="voiceGenFile" type="file" accept=".wav,audio/wav" aria-label="参照 WAV">
+      <label class="inline-check"><input id="voiceGenReplace" type="checkbox"> 上書き</label>
+      <button id="voiceGenBtn" type="button">生成</button>
+      <span id="voiceGenMsg" aria-live="polite"></span>
+    </div>
   </div>
   <div class="chat-area">
     <aside id="avatarPanel" aria-label="アバター">
@@ -221,6 +248,15 @@
   const $assistantNameInput = document.getElementById("assistantName");
   const $settingsSave = document.getElementById("settingsSave");
   const $settingsMsg = document.getElementById("settingsMsg");
+  const $ttsBackend = document.getElementById("ttsBackend");
+  const $voiceSelect = document.getElementById("voiceSelect");
+  const $voiceNote = document.getElementById("voiceNote");
+  const $voiceGenName = document.getElementById("voiceGenName");
+  const $voiceGenLabel = document.getElementById("voiceGenLabel");
+  const $voiceGenFile = document.getElementById("voiceGenFile");
+  const $voiceGenReplace = document.getElementById("voiceGenReplace");
+  const $voiceGenBtn = document.getElementById("voiceGenBtn");
+  const $voiceGenMsg = document.getElementById("voiceGenMsg");
   const $toasts = document.getElementById("toasts");
   let assistantName = "ヘルタ";
   function assistantPrefix() { return assistantName + ": "; }
@@ -415,11 +451,237 @@
       showToast("設定の保存に失敗したよ");
     }
   }
+  // --- TTS backend / voice model settings ---
+  let ttsBackends = [];
+  let ttsActive = "";
+  let voicesList = [];
+  let voicesActive = "";
+  let voiceBackendNote = "";
+  let voiceGenAvailable = true;
+  let voiceGenReason = "";
+  let voiceGenerating = false;
+
+  async function responseDetail(res, fallback) {
+    try {
+      const data = await res.json();
+      if (data && typeof data.detail === "string" && data.detail.trim()) return data.detail;
+      if (data && typeof data.detail === "object" && data.detail !== null) return JSON.stringify(data.detail);
+    } catch (_) {}
+    return fallback;
+  }
+
+  function renderTtsBackends() {
+    if (!$ttsBackend) return;
+    $ttsBackend.textContent = "";
+    for (const b of ttsBackends) {
+      if (!b || typeof b.id !== "string") continue;
+      const opt = document.createElement("option");
+      opt.value = b.id;
+      let label = String(b.label || b.id);
+      if (!b.available) {
+        const reason = typeof b.reason === "string" ? b.reason.trim() : "";
+        label += " (利用不可" + (reason ? ": " + reason : "") + ")";
+        opt.disabled = true;
+      }
+      opt.textContent = label;
+      if (b.id === ttsActive) opt.selected = true;
+      $ttsBackend.appendChild(opt);
+    }
+    if (ttsActive) $ttsBackend.value = ttsActive;
+  }
+
+  function renderVoiceNote() {
+    if (!$voiceNote) return;
+    $voiceNote.textContent = voiceBackendNote;
+    $voiceNote.hidden = !voiceBackendNote;
+  }
+
+  function updateVoiceGenState() {
+    if (!$voiceGenBtn) return;
+    if (voiceGenerating) {
+      $voiceGenBtn.disabled = true;
+      $voiceGenBtn.textContent = "生成中…";
+      return;
+    }
+    $voiceGenBtn.textContent = "生成";
+    $voiceGenBtn.disabled = !voiceGenAvailable;
+    if ($voiceGenMsg && !voiceGenAvailable) {
+      $voiceGenMsg.textContent = voiceGenReason
+        ? "生成できません: " + voiceGenReason
+        : "音声生成は利用できません";
+    }
+  }
+
+  function applyVoicesPayload(data) {
+    if (!data || typeof data !== "object") return;
+    if (Array.isArray(data.voices)) voicesList = data.voices;
+    if (typeof data.active === "string") voicesActive = data.active;
+    voiceBackendNote = typeof data.note === "string" ? data.note : "";
+    voiceGenAvailable = data.generate_available !== false;
+    voiceGenReason = typeof data.generate_reason === "string" ? data.generate_reason : "";
+    if ($voiceSelect) {
+      $voiceSelect.textContent = "";
+      for (const v of voicesList) {
+        if (!v || typeof v.id !== "string") continue;
+        const opt = document.createElement("option");
+        opt.value = v.id;
+        const label = String(v.label || v.id);
+        let text = label === v.id ? label : label + " (" + v.id + ")";
+        if (!v.available) text += " (利用不可)";
+        opt.textContent = text;
+        if (v.id === voicesActive) opt.selected = true;
+        $voiceSelect.appendChild(opt);
+      }
+      if (voicesActive) $voiceSelect.value = voicesActive;
+    }
+    renderVoiceNote();
+    if ($voiceGenMsg && voiceGenAvailable && !voiceGenReason) $voiceGenMsg.textContent = "";
+    updateVoiceGenState();
+  }
+
+  async function loadTtsBackends() {
+    try {
+      if (typeof fetch !== "function") return;
+      const res = await fetch("/api/tts/backends");
+      if (!res || !res.ok) return;
+      const data = await res.json();
+      if (data && Array.isArray(data.backends)) ttsBackends = data.backends;
+      if (data && typeof data.active === "string") ttsActive = data.active;
+      renderTtsBackends();
+    } catch (_) {}
+  }
+
+  async function loadVoices() {
+    try {
+      if (typeof fetch !== "function") return;
+      const res = await fetch("/api/voices");
+      if (!res || !res.ok) return;
+      applyVoicesPayload(await res.json());
+    } catch (_) {}
+  }
+
+  async function loadAudioSettings() {
+    await Promise.all([loadTtsBackends(), loadVoices()]);
+  }
+
+  if ($ttsBackend) {
+    $ttsBackend.addEventListener("change", async () => {
+      const prev = ttsActive;
+      const next = $ttsBackend.value;
+      if (!next || next === prev) return;
+      $ttsBackend.disabled = true;
+      if ($settingsMsg) $settingsMsg.textContent = "切替中…";
+      try {
+        const res = await fetch("/api/tts/backend", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ backend: next }),
+        });
+        if (!res || !res.ok) {
+          throw new Error(await responseDetail(res, "TTS の切り替えに失敗した"));
+        }
+        const data = await res.json();
+        if (data && Array.isArray(data.backends)) ttsBackends = data.backends;
+        ttsActive = data && typeof data.active === "string" ? data.active : next;
+        renderTtsBackends();
+        showToast("TTS を切り替えた", "success");
+        loadVoices();
+      } catch (err) {
+        ttsActive = prev;
+        renderTtsBackends();
+        showToast(err && err.message ? err.message : "TTS の切り替えに失敗した");
+      } finally {
+        $ttsBackend.disabled = false;
+        if ($settingsMsg) $settingsMsg.textContent = "";
+      }
+    });
+  }
+
+  if ($voiceSelect) {
+    $voiceSelect.addEventListener("change", async () => {
+      const prev = voicesActive;
+      const next = $voiceSelect.value;
+      if (!next || next === prev) return;
+      $voiceSelect.disabled = true;
+      if ($settingsMsg) $settingsMsg.textContent = "切替中…";
+      try {
+        const res = await fetch("/api/voices/active", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ voice_id: next }),
+        });
+        if (!res || !res.ok) {
+          throw new Error(await responseDetail(res, "音声モデルの切り替えに失敗した"));
+        }
+        const data = await res.json();
+        const note = data && typeof data.note === "string" ? data.note.trim() : "";
+        applyVoicesPayload(data);
+        showToast(note || "音声モデルを切り替えた", "success");
+      } catch (err) {
+        voicesActive = prev;
+        applyVoicesPayload({ active: prev, voices: voicesList, note: voiceBackendNote, generate_available: voiceGenAvailable, generate_reason: voiceGenReason });
+        showToast(err && err.message ? err.message : "音声モデルの切り替えに失敗した");
+      } finally {
+        $voiceSelect.disabled = false;
+        if ($settingsMsg) $settingsMsg.textContent = "";
+      }
+    });
+  }
+
+  if ($voiceGenBtn) {
+    $voiceGenBtn.addEventListener("click", async () => {
+      if (voiceGenerating || !voiceGenAvailable) return;
+      const name = String($voiceGenName ? $voiceGenName.value : "").trim();
+      const label = String($voiceGenLabel ? $voiceGenLabel.value : "").trim();
+      const file = $voiceGenFile && $voiceGenFile.files ? $voiceGenFile.files[0] : null;
+      const replace = $voiceGenReplace ? $voiceGenReplace.checked : false;
+      if (!name) {
+        showToast("音声IDを入力して");
+        return;
+      }
+      if (!file) {
+        showToast("参照 WAV を選択して");
+        return;
+      }
+      if (file.size > 100 * 1024 * 1024) {
+        showToast("参照 WAV が大きすぎます（上限 100MB）");
+        return;
+      }
+      voiceGenerating = true;
+      if ($voiceGenMsg) $voiceGenMsg.textContent = "";
+      updateVoiceGenState();
+      try {
+        const params = new URLSearchParams();
+        params.set("name", name);
+        if (label) params.set("label", label);
+        params.set("replace", replace ? "1" : "0");
+        const res = await fetch("/api/voices/generate?" + params.toString(), {
+          method: "POST",
+          headers: { "Content-Type": "audio/wav" },
+          body: file,
+        });
+        if (!res || !res.ok) {
+          throw new Error(await responseDetail(res, "音声モデルの生成に失敗した"));
+        }
+        await res.json().catch(() => null);
+        if ($voiceGenFile) $voiceGenFile.value = "";
+        await loadVoices();
+        showToast("音声モデルを生成した", "success");
+      } catch (err) {
+        showToast(err && err.message ? err.message : "音声モデルの生成に失敗した");
+      } finally {
+        voiceGenerating = false;
+        updateVoiceGenState();
+      }
+    });
+  }
+
   if ($settingsToggle) {
     $settingsToggle.addEventListener("click", () => {
       if (!$settingsPanel) return;
       $settingsPanel.hidden = !$settingsPanel.hidden;
       $settingsToggle.setAttribute("aria-expanded", $settingsPanel.hidden ? "false" : "true");
+      if (!$settingsPanel.hidden) loadAudioSettings();
     });
   }
   if ($settingsSave) $settingsSave.addEventListener("click", saveSettings);

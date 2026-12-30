@@ -10,6 +10,7 @@ import mimetypes
 import os
 import queue
 import re
+import tempfile
 import threading
 import time
 import wave
@@ -19,7 +20,8 @@ from pathlib import Path
 
 import httpx
 import numpy as np
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -33,7 +35,7 @@ from aizuchi.audio import (
     resample_to_16k,
     rms,
 )
-from aizuchi import nous, task_store
+from aizuchi import nous, task_store, voices
 from aizuchi.compact import history_tokens, maybe_compact
 from aizuchi.maai_bc import BcGate, MaaiBcEngine, interpret_to_bc
 from aizuchi.text_bc import (
@@ -46,7 +48,7 @@ from aizuchi.text_bc import (
     resolve_text_bc,
     usable_partial_text,
 )
-from aizuchi.tts import AUDIO_DIR, split_sentences, get_tts
+from aizuchi.tts import AUDIO_DIR, list_tts_backends, split_sentences, get_tts
 from aizuchi.subagent import PiSubagentPool
 
 ROOT = Path(__file__).resolve().parent
@@ -1450,14 +1452,79 @@ _ORIGINAL_GENERATE_REPLY_STREAM = generate_reply_stream
 
 # --- TTS ---
 _tts = None
+_tts_current_backend: str | None = None
+_tts_inflight: dict[int, list] = {}
 _tts_lock = threading.Lock()
+_tts_switch_lock = threading.Lock()
 
 
 _shutting_down = threading.Event()
+_VOICE_BACKENDS = ("irodori-v5", "irodori-cpu")
+
+
+def _normalize_tts_backend_id(raw) -> str:
+    name = str(raw or "").strip().lower()
+    if name == "speechcpp":
+        return "irodori-v5"
+    return name or "irodori-v5"
+
+
+def _active_tts_backend_id() -> str:
+    saved = _load_settings().get("tts_backend")
+    if isinstance(saved, str) and saved.strip():
+        saved_id = _normalize_tts_backend_id(saved)
+        entry = next((b for b in list_tts_backends() if b.get("id") == saved_id), None)
+        if entry is not None and entry.get("available"):
+            return saved_id
+    return _normalize_tts_backend_id(os.environ.get("TTS_BACKEND"))
+
+
+def _backend_supports_voice(backend_id: str) -> bool:
+    return backend_id in _VOICE_BACKENDS
+
+
+def _tts_voice_arg(backend_id: str, voice: dict | None = None) -> dict | None:
+    if not _backend_supports_voice(backend_id):
+        return None
+    if voice is None:
+        try:
+            voice = voices.get_active_voice()
+        except Exception as exc:
+            LOG.warning("active voice lookup failed, using default voice: %s", exc)
+            return None
+    if not isinstance(voice, dict):
+        return None
+    vid = voice.get("id")
+    path = voice.get("path")
+    if not vid or not path or not voice.get("available", True) or not Path(path).is_file():
+        LOG.warning("active voice unavailable, falling back to default: %s (%s)", vid, path)
+        return None
+    if vid == voices.DEFAULT_VOICE_ID:
+        return None
+    try:
+        v_name, v_spec = voices.voice_worker_spec(voice)
+    except Exception:
+        v_name, v_spec = vid, path
+    return {"id": v_name, "path": v_spec}
+
+
+def _build_tts(backend_id: str, *, voice: dict | None = None):
+    voice_arg = _tts_voice_arg(backend_id, voice)
+    if voice_arg is None:
+        return get_tts(backend_id)
+    return get_tts(backend_id, voice=voice_arg)
+
+
+def _ensure_tts_locked():
+    global _tts, _tts_current_backend
+    if _tts is None:
+        backend_id = _active_tts_backend_id()
+        _tts = _build_tts(backend_id)
+        _tts_current_backend = backend_id
+    return _tts
 
 
 def _get_tts_instance():
-    global _tts
     if _shutting_down.is_set():
         raise RuntimeError("shutting down")
     tts = _tts
@@ -1465,14 +1532,349 @@ def _get_tts_instance():
         with _tts_lock:
             if _shutting_down.is_set():
                 raise RuntimeError("shutting down")
-            if _tts is None:
-                _tts = get_tts()
-            tts = _tts
+            tts = _ensure_tts_locked()
     return tts
 
 
+def _borrow_tts():
+    with _tts_lock:
+        if _shutting_down.is_set():
+            raise RuntimeError("shutting down")
+        tts = _ensure_tts_locked()
+        entry = _tts_inflight.get(id(tts))
+        if entry is None or entry[0] is not tts:
+            entry = [tts, 0, False]
+            _tts_inflight[id(tts)] = entry
+        entry[1] += 1
+        return tts
+
+
+def _release_tts(tts) -> None:
+    close_now = None
+    with _tts_lock:
+        entry = _tts_inflight.get(id(tts))
+        if entry is not None and entry[0] is tts:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                del _tts_inflight[id(tts)]
+                if entry[2]:
+                    close_now = tts
+    if close_now is not None:
+        _retire_tts_now(close_now)
+
+
 def synthesize_speech(text: str) -> Path:
-    return _get_tts_instance().synth(text)
+    tts = _borrow_tts()
+    try:
+        return tts.synth(text)
+    finally:
+        _release_tts(tts)
+
+
+def _swap_tts(new_tts, backend_id: str | None = None):
+    global _tts, _tts_current_backend
+    close_now = None
+    with _tts_lock:
+        if _shutting_down.is_set():
+            return None, False
+        old = _tts
+        _tts = new_tts
+        _tts_current_backend = backend_id or _active_tts_backend_id()
+        if old is not None and old is not new_tts:
+            entry = _tts_inflight.get(id(old))
+            if entry is None or entry[0] is not old:
+                close_now = old
+            else:
+                entry[2] = True
+                if entry[1] <= 0:
+                    del _tts_inflight[id(old)]
+                    close_now = old
+        return close_now, True
+
+
+def _retire_tts_now(tts) -> None:
+    if tts is None:
+        return
+    _signal_tts_closing(tts)
+    _close_quietly(tts)
+
+
+def _retire_tts(old, new) -> None:
+    if old is None or old is new:
+        return
+    _retire_tts_now(old)
+
+
+def _tts_backends_payload() -> dict:
+    active = _tts_current_backend if _tts is not None and _tts_current_backend else _active_tts_backend_id()
+    return {"active": active, "backends": list_tts_backends()}
+
+
+def _error_detail(exc) -> str:
+    text = str(exc).strip() or type(exc).__name__
+    limit = int(getattr(voices, "STDERR_TAIL", 400))
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _save_tts_backend_setting(backend_id: str | None, *, remove: bool = False) -> None:
+    with _settings_lock:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        data = _load_settings()
+        if remove:
+            data.pop("tts_backend", None)
+        else:
+            data["tts_backend"] = backend_id
+        tmp = SETTINGS_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(SETTINGS_PATH)
+
+
+def _restore_tts_backend_setting(prev) -> None:
+    try:
+        if prev is None:
+            _save_tts_backend_setting(None, remove=True)
+        else:
+            _save_tts_backend_setting(str(prev))
+    except Exception as exc:
+        LOG.warning("failed to restore tts_backend setting: %s", exc)
+
+
+def _voices_payload(note: str | None = None) -> dict:
+    ok, info = voices.voice_gen_available()
+    active_backend = _active_tts_backend_id()
+    supported = _backend_supports_voice(active_backend)
+    payload = {
+        "active": voices.get_active_voice()["id"],
+        "voices": voices.list_voices(),
+        "generate_available": bool(ok),
+        "generate_reason": "" if ok else str(info),
+        "voice_supported": supported,
+    }
+    if note:
+        payload["note"] = note
+    elif not supported:
+        if active_backend == "chibi-tts":
+            payload["note"] = "chibi-tts は固定音声（yamato/mio）のため、音声モデルの指定は反映されません"
+        else:
+            payload["note"] = "この TTS バックエンドは音声モデルの指定に対応していません"
+    return payload
+
+
+@app.get("/api/tts/backends")
+def get_tts_backends():
+    return _tts_backends_payload()
+
+
+@app.post("/api/tts/backend")
+def post_tts_backend(payload: dict):
+    raw = payload.get("backend") if isinstance(payload, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        raise HTTPException(status_code=400, detail="backend must be a string")
+    backend_id = _normalize_tts_backend_id(raw)
+    entry = next((b for b in list_tts_backends() if b.get("id") == backend_id), None)
+    if entry is None:
+        raise HTTPException(status_code=400, detail=f"unknown TTS backend: {raw}")
+    if not entry.get("available"):
+        reason = entry.get("reason") or "unavailable"
+        raise HTTPException(status_code=400, detail=f"TTS backend unavailable: {backend_id}: {reason}")
+    with _tts_switch_lock:
+        if _shutting_down.is_set():
+            raise HTTPException(status_code=503, detail="shutting down")
+        prev_saved = _load_settings().get("tts_backend")
+        try:
+            new_tts = _build_tts(backend_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=_error_detail(exc))
+        try:
+            new_tts.warmup()
+        except Exception as exc:
+            _close_quietly(new_tts)
+            raise HTTPException(status_code=502, detail="warmup failed: " + _error_detail(exc))
+        try:
+            _save_tts_backend_setting(backend_id)
+        except Exception as exc:
+            _close_quietly(new_tts)
+            raise HTTPException(status_code=500, detail="failed to save settings: " + _error_detail(exc))
+        old, swapped = _swap_tts(new_tts, backend_id)
+        if not swapped:
+            _close_quietly(new_tts)
+            _restore_tts_backend_setting(prev_saved)
+            raise HTTPException(status_code=503, detail="shutting down")
+        _retire_tts(old, new_tts)
+    return _tts_backends_payload()
+
+
+@app.get("/api/voices")
+def get_voices():
+    return _voices_payload()
+
+
+def _restore_active_voice(prev_id: str) -> None:
+    try:
+        voices.set_active_voice(prev_id)
+    except Exception as exc:
+        LOG.warning("failed to restore active voice %s: %s", prev_id, exc)
+
+
+@app.post("/api/voices/active")
+def post_voice_active(payload: dict):
+    voice_id = payload.get("voice_id") if isinstance(payload, dict) else None
+    if not isinstance(voice_id, str) or not voice_id.strip():
+        raise HTTPException(status_code=400, detail="voice_id must be a string")
+    voice_id = voice_id.strip()
+    with _tts_switch_lock:
+        if _shutting_down.is_set():
+            raise HTTPException(status_code=503, detail="shutting down")
+        prev_id = voices.get_active_voice()["id"]
+        try:
+            new_voice = voices.set_active_voice(voice_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        backend_id = _active_tts_backend_id()
+        if not _backend_supports_voice(backend_id):
+            note = (
+                "chibi-tts は固定音声のため、選択は次回 voice 対応バックエンドで反映されます"
+                if backend_id == "chibi-tts"
+                else "このバックエンドは音声モデルの指定に対応していないため、永続化のみ行いました"
+            )
+            return _voices_payload(note=note)
+        new_tts = None
+        try:
+            new_tts = _build_tts(backend_id, voice=new_voice)
+            new_tts.warmup()
+        except Exception as exc:
+            _close_quietly(new_tts)
+            _restore_active_voice(prev_id)
+            raise HTTPException(
+                status_code=502,
+                detail="voice switch failed: " + _error_detail(exc),
+            )
+        old, swapped = _swap_tts(new_tts, backend_id)
+        if not swapped:
+            _close_quietly(new_tts)
+            _restore_active_voice(prev_id)
+            raise HTTPException(status_code=503, detail="shutting down")
+        _retire_tts(old, new_tts)
+    return _voices_payload()
+
+
+def _parse_content_length(value: str | None, max_bytes: int) -> int | None:
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        declared = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Content-Length が不正です")
+    if declared < 0:
+        raise HTTPException(status_code=400, detail="Content-Length が不正です")
+    if declared > max_bytes:
+        raise HTTPException(status_code=413, detail="参照音声が大きすぎます")
+    return declared
+
+
+def _open_upload_tmp():
+    fd, name = tempfile.mkstemp(prefix="aizuchi_upload_", suffix=".wav")
+    return name, os.fdopen(fd, "wb")
+
+
+async def _stream_upload_to_temp(request, fh, max_bytes: int) -> int:
+    total = 0
+    iterator = request.stream().__aiter__()
+    try:
+        while True:
+            try:
+                chunk = await iterator.__anext__()
+            except StopAsyncIteration:
+                break
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(status_code=413, detail="参照音声が大きすぎます")
+            await run_in_threadpool(fh.write, chunk)
+    finally:
+        aclose = getattr(iterator, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:
+                pass
+    if total == 0:
+        raise HTTPException(status_code=400, detail="参照音声が空です")
+    return total
+
+
+@app.post("/api/voices/generate", status_code=201)
+async def post_voice_generate(request: Request, name: str = "", label: str | None = None, replace: str = "0"):
+    try:
+        voice_name = voices.validate_voice_id((name or "").strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    raw_label = (label or "").strip()
+    if raw_label:
+        if len(raw_label) > 40 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_label):
+            raise HTTPException(status_code=400, detail="label は1〜40文字・制御文字禁止です")
+        final_label = raw_label
+    else:
+        final_label = voice_name
+    replace_raw = (replace or "0").strip().lower()
+    if replace_raw in ("1", "true", "yes"):
+        replace_flag = True
+    elif replace_raw in ("", "0", "false", "no"):
+        replace_flag = False
+    else:
+        raise HTTPException(status_code=400, detail="replace must be 0 or 1")
+    max_bytes = int(getattr(voices, "MAX_WAV_BYTES", 100 * 1024 * 1024))
+    _parse_content_length(request.headers.get("content-length"), max_bytes)
+    if not replace_flag and any(v.get("id") == voice_name for v in voices.list_voices()):
+        raise HTTPException(status_code=409, detail=f"同名の音声が既に存在します: {voice_name}")
+    tmp_path: Path | None = None
+    fh = None
+    try:
+        tmp_name, fh = await run_in_threadpool(_open_upload_tmp)
+        tmp_path = Path(tmp_name)
+        await _stream_upload_to_temp(request, fh, max_bytes)
+        await run_in_threadpool(fh.close)
+        fh = None
+        try:
+            public = await run_in_threadpool(
+                voices.generate_voice,
+                voice_name,
+                [tmp_path],
+                label=final_label,
+                replace=replace_flag,
+            )
+        except ValueError as exc:
+            detail = str(exc)
+            exists_cls = getattr(voices, "VoiceExistsError", None)
+            if (exists_cls is not None and isinstance(exc, exists_cls)) or "既に存在" in detail:
+                raise HTTPException(status_code=409, detail=detail)
+            raise HTTPException(status_code=400, detail=detail)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=_error_detail(exc))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=_error_detail(f"{type(exc).__name__}: {exc}"),
+            )
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return {
+        "voice": public,
+        "voices": voices.list_voices(),
+        "active": voices.get_active_voice()["id"],
+    }
 
 
 def create_bc_engine():
@@ -1694,12 +2096,15 @@ def preload_workers() -> None:
         return
     if os.environ.get("AIZUCHI_TTS_PRELOAD", "1") != "0":
         try:
-            tts = _get_tts_instance()
-            if _shutting_down.is_set():
-                return
-            tts.warmup()
-            if _shutting_down.is_set():
-                _close_quietly(tts)
+            with _tts_switch_lock:
+                if _shutting_down.is_set():
+                    return
+                tts = _get_tts_instance()
+                if _shutting_down.is_set():
+                    return
+                tts.warmup()
+                if _shutting_down.is_set():
+                    _close_quietly(tts)
         except Exception as exc:
             if not _shutting_down.is_set():
                 LOG.warning("TTS preload failed: %s: %s", type(exc).__name__, exc)
@@ -3868,7 +4273,7 @@ def _signal_tts_closing(tts) -> None:
 @app.on_event("shutdown")
 def _shutdown_workers() -> None:
     # Else the speech workers outlive uvicorn when it is stopped.
-    global _tts, _shared_bc_engine, _shared_bc_engine_fresh, _shared_bc_owner, _preload_thread
+    global _tts, _tts_current_backend, _shared_bc_engine, _shared_bc_engine_fresh, _shared_bc_owner, _preload_thread
     global _subagent
     _shutting_down.set()
     with _subagent_lock:
@@ -3882,12 +4287,19 @@ def _shutdown_workers() -> None:
         _shared_bc_engine_cond.notify_all()
     with _tts_lock:
         tts, _tts = _tts, None
+        _tts_current_backend = None
+        retired = [entry[0] for entry in _tts_inflight.values() if entry[0] is not tts]
+        _tts_inflight.clear()
     _signal_tts_closing(tts)
+    for obj in retired:
+        _signal_tts_closing(obj)
     thread = _preload_thread
     if thread is not None and thread is not threading.current_thread() and thread.is_alive():
         thread.join(timeout=2.0)
     _preload_thread = None
     _close_quietly(tts)
+    for obj in retired:
+        _close_quietly(obj)
     with _shared_bc_engine_cond:
         engine, _shared_bc_engine = _shared_bc_engine, None
         _shared_bc_engine_fresh = False

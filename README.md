@@ -21,9 +21,9 @@
 - **STT**: speech.cpp 常駐ワーカー `haas-ja-v1.5:q8_0`（日本語専用）。失敗時は faster-whisper `large-v3` にフォールバック
 - **LLM**: LiteLLM（OpenAI 互換）の SSE ストリーミング。文単位で TTS を開始するので初声が速い
 - **TTS**: speech.cpp 常駐ワーカー `irodori-tts-v5-mf:q8_0`（Irodori-TTS v5-Small-MF, 48kHz）＋参照音声 `herta.wav` による声クローン
-- **TTS バックエンド**（モジュール実装済み）: `irodori-v5`（speech.cpp）/ `irodori-cpu` / `chibi-tts` / `irodori`（Python）/ `stub`
-- **コンテキスト圧縮**（モジュール実装済み）: pi/ACP 方式の要約ベース圧縮（`aizuchi/compact.py`）
-- **音声モデル管理**（モジュール実装済み）: 参照 WAV の検証と `speech voice` によるボイスファイル生成（`aizuchi/voices.py`）
+- **TTS バックエンド**: `irodori-v5`（speech.cpp）/ `irodori-cpu` / `chibi-tts` / `stub` を設定パネルまたは `POST /api/tts/backend` で切替（`chibi-tts` は固定音声 yamato/mio）。`irodori`（Python 版）は環境変数 `TTS_BACKEND=irodori` 専用
+- **コンテキスト圧縮**: pi/ACP 方式の要約ベース圧縮（`aizuchi/compact.py`）
+- **音声モデル管理**: 参照 WAV の検証と `speech voice` によるボイスファイル生成・切替（設定パネル / `GET /api/voices`・`POST /api/voices/active`・`POST /api/voices/generate`）
 
 ### 人格・記憶
 - **Nous サーバ**から system prompt（persona）を取得し、ターンごとに記憶＋wiki をハイブリッド検索（RRF 統合、JST の時間範囲指定対応）して回想として注入
@@ -38,7 +38,7 @@
 ### アバター・UI
 - VRM アバター（`static/avatar/`）: 頷き・口パク・感情表現、`set_avatar_emotion` tool から表情を変更
 - 単一 HTML・CDN なしの UI: アバター左・チャット右、チャットとログは独立スクロール、リロードでログ復元
-- エラーはトースト通知、設定パネルからアシスタント名を変更可能（`GET/POST /api/settings`）
+- エラーはトースト通知、設定パネルからアシスタント名変更（`GET/POST /api/settings`）・TTS バックエンド切替・音声モデル切替/生成が可能
 - 新しいタブで開くと旧タブのセッションを追い出して切り替わる（last-tab-wins）
 - アバター配信は Nous 互換ルート（`/api/chat/{persona}/avatar/manifest` / `files/{path}`）
 
@@ -53,7 +53,7 @@ server.py（FastAPI）
    ├─ ターンループ: STT（speech.cpp worker） → LLM（SSE ストリーミング） → 文分割 → TTS → say
    ├─ Nous: persona prompt / 記憶・wiki recall
    ├─ pi CLI サブエージェント（最大5並列） → agent_log / 完了レポート → 報告ターン
-   └─ HTTP: /api/settings, /clips/*, /audio/*, /api/chat/{persona}/avatar/*
+   └─ HTTP: /api/settings, /api/tts/backends, /api/tts/backend, /api/voices*, /clips/*, /audio/*, /api/chat/{persona}/avatar/*
 ```
 
 | パス | 役割 |
@@ -129,13 +129,14 @@ $p.Id | Out-File -Encoding ascii logs/server.pid
 | `AIZUCHI_NOUS_ENABLED` | `1` | `0` で Nous 連携を無効化 |
 
 - アシスタント表示名は UI の設定パネル、または `GET/POST /api/settings`（`data/settings.json` に保存）
+- TTS バックエンドは設定パネルまたは `POST /api/tts/backend`（`data/settings.json` の `tts_backend` が `TTS_BACKEND` より優先）、音声モデルは設定パネルまたは `/api/voices*`（詳細は REFERENCE）
 - 会話ログは `data/sessions/voice-*.jsonl` に全イベントを保存（gitignore）
 - 音声クリップは `clips/C1..C16.wav`（`scripts/make_bc_clips.py` で再生成可能）
 
 ## テスト
 
 ```powershell
-.venv\Scripts\python.exe -m pytest -q   # 581 passed
+.venv\Scripts\python.exe -m pytest -q   # 648 passed
 ```
 
 ## 開発メモ
@@ -143,10 +144,7 @@ $p.Id | Out-File -Encoding ascii logs/server.pid
 - 評価用スクリプト: `scripts/make_stt_eval.py`（TTS 音声＋正解テキストの生成）、`scripts/stt_battle.py`（CER・レイテンシ比較）、`scripts/smoke_ws.py`（WS の end-to-end smoke）
 - ログ: `data/sessions/*.jsonl`、`logs/server.out.log` / `server.err.log`
 - バックエンド未配線（モジュールは実装・テスト済み、HTTP/UI 統合は進行中）:
-  - コンテキスト圧縮（`aizuchi/compact.py`）のサーバー統合
-  - TTS バックエンド切替の Web UI / API
-  - 音声モデル切替・生成ツールの Web UI / API
-  - モバイル UI のレスポンシブ対応
+  - モバイル UI のレスポンシブ対応（#25 で対応済み・実機確認は随時）
 
 ## クレジット
 

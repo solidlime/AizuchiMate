@@ -40,6 +40,10 @@ _run = subprocess.run
 _lock = threading.Lock()
 
 
+class VoiceExistsError(ValueError):
+    """Raised when generating a voice whose id already exists (replace=False)."""
+
+
 def _now() -> str:
     return datetime.now(JST).isoformat(timespec="seconds")
 
@@ -87,7 +91,24 @@ def _load_index() -> dict:
     if not isinstance(raw, dict) or not isinstance(raw.get("voices"), dict):
         LOG.warning("voices index malformed, using empty index: %s", path)
         return _default_index()
-    index = {"active": raw.get("active") or DEFAULT_VOICE_ID, "voices": dict(raw["voices"])}
+    voices_map = {}
+    for vid, entry in raw["voices"].items():
+        if not isinstance(entry, dict):
+            continue
+        eid = entry.get("id") or vid
+        if not isinstance(eid, str) or not eid:
+            continue
+        epath = entry.get("path")
+        if not isinstance(epath, str) or not epath:
+            continue
+        clean = dict(entry)
+        clean["id"] = eid
+        clean["path"] = epath
+        voices_map[eid] = clean
+    active = raw.get("active")
+    if not isinstance(active, str) or not active:
+        active = DEFAULT_VOICE_ID
+    index = {"active": active, "voices": voices_map}
     index["voices"][DEFAULT_VOICE_ID] = _builtin_voice()
     return index
 
@@ -110,15 +131,19 @@ def _save_index(index: dict) -> None:
 
 
 def _public(voice: dict) -> dict:
-    path = Path(voice["path"])
-    exists = path.is_file()
+    path_raw = voice.get("path")
+    path = Path(path_raw) if isinstance(path_raw, str) and path_raw else None
+    exists = bool(path is not None and path.is_file())
+    vid = str(voice.get("id") or "")
+    label = str(voice.get("label") or vid)
+    vtype = str(voice.get("type") or "gguf")
     return {
-        "id": voice["id"],
-        "label": voice.get("label") or voice["id"],
-        "type": voice.get("type", "gguf"),
-        "path": str(path),
+        "id": vid,
+        "label": label,
+        "type": vtype,
+        "path": str(path) if path is not None else "",
         "available": exists,
-        "size": path.stat().st_size if exists else voice.get("size"),
+        "size": path.stat().st_size if exists and path is not None else voice.get("size"),
         "created_at": voice.get("created_at"),
     }
 
@@ -146,7 +171,7 @@ def set_active_voice(voice_id: str) -> dict:
         voice = index["voices"].get(voice_id)
         if not isinstance(voice, dict):
             raise ValueError(f"不明な音声IDです: {voice_id}")
-        if voice.get("type") != "builtin-wav" and not Path(voice["path"]).is_file():
+        if voice.get("type") != "builtin-wav" and not Path(voice.get("path") or "").is_file():
             raise ValueError(f"音声ファイルが見つかりません: {voice_id}")
         index["active"] = voice_id
         _save_index(index)
@@ -289,7 +314,7 @@ def generate_voice(
         with _lock:
             index = _load_index()
             if name in index["voices"] and not replace:
-                raise ValueError(f"同名の音声が既に存在します: {name}")
+                raise VoiceExistsError(f"同名の音声が既に存在します: {name}")
         binary = _resolve_bin() or "speech"
         cmd = [
             binary, "voice", model_name,
@@ -310,7 +335,7 @@ def generate_voice(
         with _lock:
             index = _load_index()
             if name in index["voices"] and not replace:
-                raise ValueError(f"同名の音声が既に存在します: {name}")
+                raise VoiceExistsError(f"同名の音声が既に存在します: {name}")
             assert tmp_out is not None
             os.replace(tmp_out, final_path)
             entry = {

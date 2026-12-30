@@ -677,18 +677,24 @@ def list_tts_backends() -> list[dict]:
     return items
 
 
-def get_tts(backend: str | None = None):
+def get_tts(backend: str | None = None, *, voice: dict | None = None):
     name = (backend or os.environ.get("TTS_BACKEND") or "irodori-v5").strip().lower()
     if name == "speechcpp":
         name = "irodori-v5"
+    voice_name = voice_spec = None
+    if isinstance(voice, dict):
+        vid = voice.get("id") or voice.get("voice_name")
+        vpath = voice.get("path") or voice.get("voice_spec")
+        if vid and vpath:
+            voice_name, voice_spec = str(vid), str(vpath)
     if name == "stub":
         return StubTts()
     if name == "irodori":
         return IrodoriTts()
     if name == "irodori-v5":
-        return SpeechCppTts()
+        return SpeechCppTts(voice_name=voice_name, voice_spec=voice_spec)
     if name == "irodori-cpu":
-        return IrodoriCpuTts()
+        return IrodoriCpuTts(voice_name=voice_name, voice_spec=voice_spec)
     if name == "chibi-tts":
         return ChibiTts()
     raise ValueError(f"unknown TTS_BACKEND: {name}")

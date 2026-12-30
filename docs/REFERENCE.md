@@ -182,7 +182,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `MAAI_NEMOTRON_THREADS` | `2` | MaAI Nemotron ONNX の intra-op スレッド数 |
 | `MAAI_ALLOW_SPINNING` / `MAAI_NEMOTRON_PRECISION` | 未設定 (maai 既定) | CPU 推論チューニング用 (任意) |
 | `MAAI_TORCH_THREADS` | `2` | PyTorch の CPU スレッド数 cap (`OMP_NUM_THREADS`/`MKL_NUM_THREADS` を setdefault、`torch.set_num_threads`、inter-op 1) |
-| `TTS_BACKEND` | `speechcpp` | `speechcpp` (既定) / `irodori` (Python fallback) / `stub` |
+| `TTS_BACKEND` | `speechcpp`（別名 `irodori-v5`） | `irodori-v5` / `irodori-cpu` / `chibi-tts` / `irodori` / `stub`。`data/settings.json` の `tts_backend` が有効（既知 id かつ利用可能）ならこちらが優先 |
 | `SPEECH_CPP_BIN` | `shutil.which("speech")` → `%LOCALAPPDATA%\Programs\speech.cpp\current\speech.exe` | speech.exe |
 | `SPEECH_CPP_MODEL` | `irodori-tts-v5-mf:q8_0` | speech.cpp モデル名 (`irodori-tts-mf` = v4.1 F16 も可) |
 | `SPEECH_CPP_DEVICE` | `gpu` | 実行デバイス |
@@ -319,13 +319,33 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `GET /api/settings` は `{"assistant_name": "..."}`（未保存は既定「ヘルタ」）を返す。`POST /api/settings` は JSON `{"assistant_name": "..."}` を受け付け、1〜30文字・制御文字禁止・trim 後に `data/settings.json` へアトミック保存する（空/不正は 400）。
 - UI は設定パネル（歯車）でアシスタント名を編集でき、assistant 行ラベル・ログ復元ラベル・タブ title に反映する。エラーと接続/マイク障害はトースト（右上固定・5秒自動消滅・複数可・role=status/aria-live・音声なし）で表示し、成功トーストは中立色、エラーは赤の別スタイル。LLM/ストリーム失敗時は assistant_text/say を出さず WS `{"type":"error","message":"応答の生成に失敗した"}` を emit し、JSONL に `kind:"error"` を記録する。
 
+## TTS / 音声モデル切替 API
+
+設定パネル（⚙）を開くと `GET /api/tts/backends` と `GET /api/voices` を読み込む。`tts_backend` は `data/settings.json` に保存され、未設定・利用不可のときは環境変数 `TTS_BACKEND`（既定 `irodori-v5`）にフォールバックする。
+
+- `GET /api/tts/backends` → `{"active": id, "backends": [{id, label, available, reason, detail}, ...]}`
+- `POST /api/tts/backend` `{"backend": id}` → 既知 id / 利用可能チェック後、active voice（`voices.get_active_voice()`）で新バックエンドを生成し `warmup()` 成功後に `_tts` を差し替え、`settings.json` に保存。未知/利用不可 400、warmup 失敗 502（旧バックエンド維持）、成功時は GET と同じ形。次回 synth から即時有効。
+  - speech.cpp 系（`irodori-v5` / `irodori-cpu`）は active voice を `--add-voice` で渡す。unavailable/ファイル欠損時は既定 herta にフォールバックし警告ログ。
+  - `chibi-tts` は固定音声（`yamato` / `mio`）なので voice を渡さず、UI に「固定音声」の注意を表示する。`irodori`（Python fallback）と `stub` も voice 非対応で、`POST /api/voices/active` は永続化のみ＋`note` を返す。
+- `GET /api/voices` → `{"active": id, "voices": [...], "generate_available": bool, "generate_reason": str, "voice_supported": bool, "note": str}`（生成可否は `voice_gen_available()`。chibi 時は `note` に固定音声の注意）
+- `POST /api/voices/active` `{"voice_id": id}` → `set_active_voice(id)` して永続化。voice 対応バックエンドなら新 voice で TTS を作り warmup 成功後に差し替え（失敗時は active voice を戻して 502）。chibi 時は永続化のみ（次回 voice 対応バックエンド選択時に反映）。未知 id/欠損 400。
+- `POST /api/voices/generate?name=<id>&label=<label>&replace=0|1` → リクエストボディに参照 WAV の生バイト（`Content-Type: audio/wav`、multipart 不使用）。100MB 超 413、空 400、既存 id 衝突 409、WAV 検証失敗 400、生成失敗 502。成功 201 `{"voice": ..., "voices": [...], "active": id}`。`name` は `^[a-z0-9][a-z0-9_-]{0,31}$`（`herta` 予約）、`label` は strip 後 1〜40 字・制御文字禁止（空なら name）。
+
+```powershell
+# バックエンド切替
+curl.exe -X POST http://127.0.0.1:8765/api/tts/backend -H "Content-Type: application/json" -d '{"backend":"irodori-cpu"}'
+
+# ブラウザからの音声生成（設定パネルのフォーム equivalent）
+curl.exe -X POST "http://127.0.0.1:8765/api/voices/generate?name=nilou&label=Nilou&replace=0" -H "Content-Type: audio/wav" --data-binary "@ref.wav"
+```
+
 ## テスト
 
 ```powershell
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-581 passed。内訳:
+648 passed。内訳:
 
 - `tests/test_vad.py` — VAD境界 (無音→発話→無音、ゼロ入力は無視)
 - `tests/test_aec.py` — 遅延エコー除去 (ERLE 10dB 以上)・二重発話の保持・参照なし/停止後バイパス
@@ -343,6 +363,7 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 - `tests/test_llm_stream.py` — SSE ストリームの content 抽出 (reasoning 無視)・区切り文字単独 delta/先頭句読点・文間空白除去・文単位 yield・3文上限・HTTP/形式/空エラー時の再試行と失敗時エラー・generate_reply monkeypatch 時の素通し・delegate tool 呼び出し/フォローアップ
 - `tests/test_tts.py` — worker reader のキュー分離、死亡→再起動、`SpeechCppTts` (ready→chunk×2→end→48kHz WAV、連続2回 synth、error 応答で例外、死亡→再起動で2回目成功)、`IrodoriCpuTts`/`ChibiTts` 起動・ready 処理・Windows テンプレート・list 可用性
 - `tests/test_voices.py` — 参照音声検証 (モノラル/ステレオ downmix と temp 掃除)・音声生成 (成功/失敗/タイムアウト/重複/replace)・active voice/index
+- `tests/test_server_audio_settings.py` — TTS バックエンド/voices 切替 API・in-flight synth 中の切替回帰・上限付きストリームアップロード・irodori 非 voice 対応・malformed voices index・設定保存失敗ロールバック
 - `tests/test_compact.py` — 履歴圧縮 (閾値/keep_recent/要約再圧縮/先頭 assistant/失敗時不変)
 - `tests/test_stt_speechcpp.py` — speech.cpp STT 常駐ワーカー (chunk→transcribe→end 往復・再利用、幻聴、error/stop/cancelled/fatal/stale/空text、write/read timeout と deadline 共有、close/起動競合のプロセス回収、同時アクセス直列化、cmd 変更時の旧 worker 破棄、circuit breaker、faster-whisper フォールバックと `_stt_idx` リセット、preload/shutdown フック、`transcribe_partial` の非起動/busy/タイムアウト無副作用/無効時)
 
