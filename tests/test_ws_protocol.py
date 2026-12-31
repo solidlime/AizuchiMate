@@ -286,3 +286,252 @@ def test_stream_bargein_during_second_tts_does_not_record_unspoken_history(monke
             hist = list(sess.history)
     assert not any("元気？" in str(m.get("content", "")) for m in hist)
     assert hist == []
+
+
+def test_text_input_turn_without_start(monkeypatch):
+    _setup(monkeypatch)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        seen = []
+        while True:
+            msg = ws.receive_json()
+            seen.append(msg)
+            if msg.get("type") == "say":
+                break
+        assert msg["text"]
+        assert isinstance(msg["gen"], int)
+        assert set(msg["timings"]) == {
+            "vad_silence_ms",
+            "stt_ms",
+            "llm_ms",
+            "tts_ms",
+            "total_ms",
+            "first_audio_ms",
+        }
+        types = [(m.get("type"), m.get("value")) for m in seen]
+        assert ("state", "thinking") in types
+        assert not any(m.get("type") == "flush" for m in seen)
+        assert any(m.get("type") == "user_text" and m.get("text") == "こんにちは" for m in seen)
+        assert any(m.get("type") == "assistant_text" for m in seen)
+        assert ("state", "speaking") in types
+        ws.send_json({"type": "playback_done", "gen": msg["gen"]})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        ws.send_json({"type": "stop"})
+        assert ws.receive_json() == {"type": "state", "value": "idle"}
+
+
+def test_text_input_ignores_empty_and_invalid(monkeypatch):
+    import time
+
+    _setup(monkeypatch)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "   "})
+        ws.send_json({"type": "text_input", "text": 123})
+        ws.send_json({"type": "text_input", "text": "x" * 4001})
+        time.sleep(0.2)
+        sess = server._current
+        assert sess is not None
+        assert sess.get_state() == "idle"
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        seen = []
+        while True:
+            msg = ws.receive_json()
+            seen.append(msg)
+            if msg.get("type") == "say":
+                break
+        types = [(m.get("type"), m.get("value")) for m in seen]
+        assert ("state", "thinking") in types
+        assert any(m.get("type") == "user_text" and m.get("text") == "こんにちは" for m in seen)
+        ws.send_json({"type": "stop"})
+        while True:
+            if ws.receive_json() == {"type": "state", "value": "idle"}:
+                break
+
+
+def test_text_input_while_speaking_flushes_and_supersedes(monkeypatch):
+    import threading
+    import time
+
+    _setup(monkeypatch)
+    release = threading.Event()
+
+    def fake_stream(history, text):
+        if text == "一回目":
+            yield "やあ。"
+            release.wait(3.0)
+            yield "元気？"
+        else:
+            yield "どうも。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "一回目"})
+        first = []
+        while True:
+            msg = ws.receive_json()
+            first.append(msg)
+            if msg.get("type") == "say":
+                break
+        assert msg["text"] == "やあ。"
+        gen1 = msg["gen"]
+
+        ws.send_json({"type": "text_input", "text": "二回目"})
+        m1 = ws.receive_json()
+        m2 = ws.receive_json()
+        assert m1.get("type") == "flush" and not m1.get("silent")
+        assert m2 == {"type": "state", "value": "thinking"}
+        release.set()
+
+        rest = []
+        while True:
+            msg = ws.receive_json()
+            rest.append(msg)
+            if msg.get("type") == "say":
+                break
+        assert msg["text"] == "どうも。"
+        assert msg["gen"] != gen1
+        types = [(m.get("type"), m.get("value")) for m in rest]
+        assert ("state", "thinking") in [(m.get("type"), m.get("value")) for m in first + rest]
+        assert any(m.get("type") == "user_text" and m.get("text") == "二回目" for m in rest)
+        assert ("state", "speaking") in types
+
+        time.sleep(0.15)
+        sess = server._current
+        assert sess is not None
+        with sess._state_lock:
+            hist = list(sess.history)
+        assert hist[-2:] == [
+            {"role": "user", "content": "二回目"},
+            {"role": "assistant", "content": "どうも。"},
+        ]
+        assert not any("元気？" in str(m.get("content", "")) for m in hist)
+        says = [m for m in first + rest if m.get("type") == "say"]
+        assert [m["text"] for m in says] == ["やあ。", "どうも。"]
+        assert all(m["gen"] == gen1 for m in says[:1])
+        assert all(m["gen"] != gen1 for m in says[1:])
+
+        ws.send_json({"type": "stop"})
+        while True:
+            if ws.receive_json() == {"type": "state", "value": "idle"}:
+                break
+
+
+def test_mic_frames_ignored_without_capturing(monkeypatch):
+    import threading
+    import time
+
+    _setup(monkeypatch)
+    calls = []
+
+    def fake_transcribe(audio):
+        calls.append(1)
+        return "こんにちは"
+
+    monkeypatch.setattr(server, "transcribe", fake_transcribe)
+    release = threading.Event()
+
+    def fake_stream(history, text):
+        release.wait(3.0)
+        yield "やあ。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    loud = float32_to_pcm16(np.full(640, 0.2, dtype=np.float32))
+    silence = float32_to_pcm16(np.zeros(640, dtype=np.float32))
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        assert ws.receive_json() == {"type": "state", "value": "thinking"}
+        for _ in range(10):
+            ws.send_bytes(loud)
+        for _ in range(21):
+            ws.send_bytes(silence)
+        time.sleep(0.2)
+        assert calls == []
+
+        release.set()
+        say = None
+        while True:
+            msg = ws.receive_json()
+            if msg.get("type") == "say":
+                say = msg
+                break
+        ws.send_json({"type": "playback_done", "gen": say["gen"]})
+        while True:
+            if ws.receive_json() == {"type": "state", "value": "listening"}:
+                break
+        for _ in range(10):
+            ws.send_bytes(loud)
+        for _ in range(21):
+            ws.send_bytes(silence)
+        time.sleep(0.3)
+        assert calls == []
+        sess = server._current
+        assert sess is not None
+        assert sess.get_state() != "thinking"
+        ws.send_json({"type": "stop"})
+        while True:
+            if ws.receive_json() == {"type": "state", "value": "idle"}:
+                break
+
+
+def test_playback_done_stale_gen_ignored(monkeypatch):
+    import time
+
+    _setup(monkeypatch)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        say = None
+        while True:
+            msg = ws.receive_json()
+            if msg.get("type") == "say":
+                say = msg
+                break
+        n = say["gen"]
+        ws.send_json({"type": "playback_done", "gen": n + 999})
+        time.sleep(0.1)
+        sess = server._current
+        assert sess is not None
+        assert sess.get_state() == "speaking"
+        ws.send_json({"type": "playback_done", "gen": n})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        ws.send_json({"type": "stop"})
+        assert ws.receive_json() == {"type": "state", "value": "idle"}
+
+
+def test_text_input_while_listening_sends_silent_flush(monkeypatch):
+    _setup(monkeypatch)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "一回目"})
+        first = None
+        while True:
+            msg = ws.receive_json()
+            if msg.get("type") == "say":
+                first = msg
+                break
+        ws.send_json({"type": "playback_done", "gen": first["gen"]})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+
+        ws.send_json({"type": "text_input", "text": "二回目"})
+        m1 = ws.receive_json()
+        m2 = ws.receive_json()
+        assert m1.get("type") == "flush" and m1.get("silent")
+        assert m1["silent"] is True
+        assert m2 == {"type": "state", "value": "thinking"}
+
+        second = None
+        while True:
+            msg = ws.receive_json()
+            if msg.get("type") == "say":
+                second = msg
+                break
+        assert second["text"]
+        assert second["url"] == "/audio/test_say.wav"
+        assert isinstance(second["gen"], int)
+        assert second["gen"] != first["gen"]
+        ws.send_json({"type": "stop"})
+        assert ws.receive_json() == {"type": "state", "value": "idle"}

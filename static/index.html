@@ -39,7 +39,11 @@
     #avatarMount { flex: 1 1 auto; }
     .avatar-stage { width: min(100cqw, calc(min(calc(var(--avatar-scale) * 1dvh), calc(100cqh - 40px)) * 985 / 1232)); }
   }
+  .chat-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
   #log { flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; scrollbar-width: thin; scrollbar-color: #2b4254 transparent; }
+  #composer { flex: 0 0 auto; display: flex; gap: 8px; }
+  #textInput { flex: 1 1 auto; min-width: 0; padding: 8px 10px; border: 1px solid #2b4254; border-radius: 8px; background: #0b1015; color: #e8f0f7; font-size: 1rem; }
+  #textSend { flex: 0 0 auto; padding: 8px 16px; }
   .line { padding: 8px 12px; border-radius: 8px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
   .user { background: #1c3040; align-self: flex-end; max-width: 85%; }
   .assistant { background: #233d2f; max-width: 85%; }
@@ -119,6 +123,7 @@
     .avatar-size input { height: 44px; }
     .chat-area { flex: 1 1 0; min-height: 248px; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(96px, 1fr); gap: 8px; }
     #log { min-height: 96px; }
+    #textInput { min-height: 44px; box-sizing: border-box; font-size: 16px; }
     #hint { margin-top: 6px; font-size: .78rem; line-height: 1.35; }
     #settingsPanel { padding: 8px; gap: 6px 8px; }
     #settingsPanel label { flex: 1 1 100%; }
@@ -214,7 +219,13 @@
         <span id="avatarScaleVal">60%</span>
       </label>
     </aside>
-    <div id="log"></div>
+    <div class="chat-col">
+      <div id="log"></div>
+      <form id="composer" autocomplete="off">
+        <input id="textInput" type="text" maxlength="4000" placeholder="メッセージを入力（Enterで送信）" aria-label="テキストメッセージ">
+        <button id="textSend" type="submit">送信</button>
+      </form>
+    </div>
   </div>
   <section id="agentPanel" hidden>
     <div id="agentHeader">
@@ -225,7 +236,7 @@
     <div id="agentQueued" hidden></div>
     <div id="agentGrid"></div>
   </section>
-  <div id="hint">マイク使用を許可すると、声に合わせてあいづちと返答が返ります。</div>
+  <div id="hint">マイク使用を許可すると、声に合わせてあいづちと返答が返ります。下の入力欄からテキストでも送信できます。</div>
 </main>
 <div id="toasts" role="status" aria-live="polite"></div>
 <script>
@@ -238,6 +249,8 @@
   const $agentPanel = document.getElementById("agentPanel");
   const $agentGrid = document.getElementById("agentGrid");
   const $agentQueued = document.getElementById("agentQueued");
+  const $composer = document.getElementById("composer");
+  const $textInput = document.getElementById("textInput");
   const $agentStatus = document.getElementById("agentStatus");
   const $agentToggle = document.getElementById("agentToggle");
   const $avatarMount = document.getElementById("avatarMount");
@@ -720,23 +733,31 @@
   let lastPlayedKind = null;
   let currentAudio = null;
   let sessionToken = 0;
+  let lastSayGen = null;
+  let composing = false;
 
   // --- avatar mouth meter (WebAudio AnalyserNode; 失敗時は null で sin フォールバック) ---
   let mouthCtx = null;
   let mouthAnalyser = null;
   let mouthData = null;
-  function attachMouthMeter(audio) {
+  function resumeMouthAudio() {
     try {
       if (!mouthCtx || mouthCtx.state === "closed") {
         const AC = window.AudioContext || window.webkitAudioContext;
-        if (!AC) return null;
+        if (!AC) return;
         mouthCtx = new AC();
         mouthAnalyser = mouthCtx.createAnalyser();
         mouthAnalyser.fftSize = 256;
         mouthData = new Float32Array(mouthAnalyser.fftSize);
         mouthAnalyser.connect(mouthCtx.destination);
       }
-      if (mouthCtx.state !== "running") return null;
+      if (mouthCtx.state === "suspended") mouthCtx.resume().catch(() => {});
+    } catch (_) {}
+  }
+  function attachMouthMeter(audio) {
+    try {
+      resumeMouthAudio();
+      if (!mouthCtx || mouthCtx.state !== "running") return null;
       const src = mouthCtx.createMediaElementSource(audio);
       src.connect(mouthAnalyser);
       const analyser = mouthAnalyser;
@@ -775,10 +796,23 @@
     try { localStorage.setItem(VOLUME_KEY, String(volume)); } catch (_) {}
   });
 
-  function enqueue(url, kind) {
+  function enqueue(url, kind, gen) {
     if (!url) return;
-    queue.push({ url, kind, token: sessionToken });
+    queue.push({ url, kind, gen, token: sessionToken });
     if (!playing) playNext();
+  }
+  function stopPlaybackLocal() {
+    if (currentAudio) {
+      detachAudio(currentAudio);
+      currentAudio = null;
+    }
+    queue = [];
+    playing = false;
+    lastPlayedKind = null;
+    lastSayGen = null;
+    sessionToken += 1;
+    setAvatarSpeaking(false);
+    clearPartial();
   }
   function detachAudio(audio) {
     if (!audio) return;
@@ -794,8 +828,10 @@
       playing = false;
       currentAudio = null;
       setAvatarSpeaking(false);
-      if (lastPlayedKind === "say" && ws && ws.readyState === WebSocket.OPEN && capturing) {
-        ws.send(JSON.stringify({ type: "playback_done" }));
+      if (lastPlayedKind === "say" && ws && ws.readyState === WebSocket.OPEN) {
+        const msg = { type: "playback_done" };
+        if (lastSayGen !== null && lastSayGen !== undefined) msg.gen = lastSayGen;
+        ws.send(JSON.stringify(msg));
       }
       lastPlayedKind = null;
       return;
@@ -821,6 +857,7 @@
       audio.onended = null;
       audio.onerror = null;
       lastPlayedKind = item.kind;
+      if (item.kind === "say") lastSayGen = item.gen;
       playNext();
     };
     audio.onplaying = () => {
@@ -1323,17 +1360,8 @@
   }
 
   function cleanupAudio() {
-    clearPartial();
-    setAvatarSpeaking(false);
-    sessionToken += 1;
+    stopPlaybackLocal();
     capturing = false;
-    if (currentAudio) {
-      detachAudio(currentAudio);
-      currentAudio = null;
-    }
-    queue = [];
-    playing = false;
-    lastPlayedKind = null;
     if (proc) { proc.onaudioprocess = null; try { proc.disconnect(); } catch (_) {} }
     if (source) { try { source.disconnect(); } catch (_) {} }
     if (stream) { stream.getTracks().forEach((t) => t.stop()); }
@@ -1353,6 +1381,96 @@
     setState("idle");
     $toggle.textContent = "会話を始める";
     $toggle.classList.remove("stop");
+  }
+
+  function connectSocket() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return ws;
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const sock = new WebSocket(proto + "//" + location.host + "/ws");
+    ws = sock;
+    sock.binaryType = "arraybuffer";
+    sock.onmessage = (e) => {
+      if (sock !== ws) return;
+      let msg;
+      try { msg = JSON.parse(e.data); } catch (_) { return; }
+      if (msg.type === "state") setState(msg.value);
+      else if (msg.type === "flush") {
+        stopPlaybackLocal();
+        if (!msg.silent) addLine("bc", "（割り込み）");
+      }
+      else if (msg.type === "partial_text") setPartial(msg.text || "");
+      else if (msg.type === "user_text") finalizePartial(msg.text || "");
+      else if (msg.type === "assistant_text") {
+        if (msg.append) {
+          let last = null;
+          for (let i = logRows.length - 1; i >= 0; i--) {
+            if (logRows[i].entry.kind === "assistant" && typeof logRows[i].entry.text === "string") {
+              last = logRows[i];
+              break;
+            }
+          }
+          if (last) {
+            last.el.textContent += msg.text;
+            last.entry.text += msg.text;
+            saveLog();
+          } else addLine("assistant", assistantPrefix() + msg.text);
+        } else addLine("assistant", assistantPrefix() + msg.text);
+      }
+      else if (msg.type === "bc") {
+        const bcLabel = msg.text || msg.name || msg.code || "";
+        if (!addPartialChip(msg)) addLine("bc", "（あいづち: " + bcLabel + "）");
+        if (avatarStage) avatarStage.playMotion("nod");
+        if (msg.clip) enqueue(msg.clip, "bc");
+      } else if (msg.type === "say") {
+        if (msg.url) enqueue(msg.url, "say", msg.gen);
+      } else if (msg.type === "emotion") {
+        if (avatarStage) avatarStage.setState({ emotion: msg.emotion });
+      } else if (msg.type === "agent_task") {
+        handleAgentTask(msg);
+      } else if (msg.type === "agent_log") {
+        handleAgentLog(msg);
+      } else if (msg.type === "error") {
+        clearPartial();
+        showToast(msg.message || "エラーが発生したよ");
+      }
+    };
+    sock.onerror = () => {
+      addLine("error", "接続エラー");
+      showToast("接続エラー");
+    };
+    sock.onclose = (ev) => {
+      if (sock === ws) {
+        cleanupAudio();
+        ws = null;
+        clearAgentPanes();
+        setState("idle");
+        $toggle.textContent = "会話を始める";
+        $toggle.classList.remove("stop");
+        $toggle.disabled = false;
+        const closeMsg = ev && ev.code === 4001
+          ? "別のタブで会話が始まりました"
+          : ev && ev.code === 1008
+          ? "このページからは接続できません（Origin拒否）"
+          : "";
+        if (closeMsg) {
+          setState("error");
+          $state.textContent = closeMsg;
+          addLine("error", closeMsg);
+          showToast(closeMsg);
+        }
+      }
+    };
+    return sock;
+  }
+  function waitSocketOpen(sock) {
+    if (sock.readyState === WebSocket.OPEN) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const onOpen = () => { cleanup(); resolve(); };
+      const onClose = () => { cleanup(); reject(new Error("接続が切れた")); };
+      function cleanup() { sock.removeEventListener("open", onOpen); sock.removeEventListener("close", onClose); }
+      sock.addEventListener("open", onOpen);
+      sock.addEventListener("close", onClose);
+    });
   }
 
   async function startSession() {
@@ -1377,125 +1495,66 @@
           suppressLocalAudioPlayback: true,
         }
       });
+
+      const sock = connectSocket();
+      await waitSocketOpen(sock);
+      if (sock !== ws || sock.readyState !== WebSocket.OPEN) throw new Error("接続が切れた");
+
+      stopPlaybackLocal();
       capturing = true;
+      sock.send(JSON.stringify({ type: "start" }));
 
-      const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const sock = new WebSocket(proto + "//" + location.host + "/ws");
-      ws = sock;
-      sock.binaryType = "arraybuffer";
-
-      sock.onopen = () => {
-        if (sock !== ws) return;
-        sock.send(JSON.stringify({ type: "start" }));
-        source = ctx.createMediaStreamSource(stream);
-        proc = ctx.createScriptProcessor(4096, 1, 1);
-        proc.onaudioprocess = (e) => {
-          if (!active()) return;
-          const input = e.inputBuffer.getChannelData(0);
-          sendFrames(resampleBlock(input, ctx.sampleRate));
-        };
-        source.connect(proc);
-        proc.connect(ctx.destination);
-        $toggle.textContent = "停止する";
-        $toggle.classList.add("stop");
-        $toggle.disabled = false;
+      source = ctx.createMediaStreamSource(stream);
+      proc = ctx.createScriptProcessor(4096, 1, 1);
+      proc.onaudioprocess = (e) => {
+        if (!active()) return;
+        const input = e.inputBuffer.getChannelData(0);
+        sendFrames(resampleBlock(input, ctx.sampleRate));
       };
-      sock.onmessage = (e) => {
-        if (sock !== ws) return;
-        let msg;
-        try { msg = JSON.parse(e.data); } catch (_) { return; }
-        if (msg.type === "state") setState(msg.value);
-        else if (msg.type === "flush") {
-          if (currentAudio) {
-            detachAudio(currentAudio);
-            currentAudio = null;
-          }
-          queue = [];
-          playing = false;
-          lastPlayedKind = null;
-          sessionToken += 1;
-          setAvatarSpeaking(false);
-          clearPartial();
-          addLine("bc", "（割り込み）");
-        }
-        else if (msg.type === "partial_text") setPartial(msg.text || "");
-        else if (msg.type === "user_text") finalizePartial(msg.text || "");
-        else if (msg.type === "assistant_text") {
-          if (msg.append) {
-            let last = null;
-            for (let i = logRows.length - 1; i >= 0; i--) {
-              if (logRows[i].entry.kind === "assistant" && typeof logRows[i].entry.text === "string") {
-                last = logRows[i];
-                break;
-              }
-            }
-            if (last) {
-              last.el.textContent += msg.text;
-              last.entry.text += msg.text;
-              saveLog();
-            } else addLine("assistant", assistantPrefix() + msg.text);
-          } else addLine("assistant", assistantPrefix() + msg.text);
-        }
-        else if (msg.type === "bc") {
-          const bcLabel = msg.text || msg.name || msg.code || "";
-          if (!addPartialChip(msg)) addLine("bc", "（あいづち: " + bcLabel + "）");
-          if (avatarStage) avatarStage.playMotion("nod");
-          if (msg.clip) enqueue(msg.clip, "bc");
-        } else if (msg.type === "say") {
-          if (msg.url) enqueue(msg.url, "say");
-        } else if (msg.type === "emotion") {
-          if (avatarStage) avatarStage.setState({ emotion: msg.emotion });
-        } else if (msg.type === "agent_task") {
-          handleAgentTask(msg);
-        } else if (msg.type === "agent_log") {
-          handleAgentLog(msg);
-        } else if (msg.type === "error") {
-          clearPartial();
-          showToast(msg.message || "エラーが発生したよ");
-        }
-      };
-      sock.onerror = () => {
-        addLine("error", "接続エラー");
-        showToast("接続エラー");
-      };
-      sock.onclose = (ev) => {
-        if (sock === ws) {
-          cleanupAudio();
-          ws = null;
-          clearAgentPanes();
-          setState("idle");
-          $toggle.textContent = "会話を始める";
-          $toggle.classList.remove("stop");
-          $toggle.disabled = false;
-          const closeMsg = ev && ev.code === 4001
-            ? "別のタブで会話が始まりました"
-            : ev && ev.code === 1008
-            ? "このページからは接続できません（Origin拒否）"
-            : "";
-          if (closeMsg) {
-            setState("error");
-            $state.textContent = closeMsg;
-            addLine("error", closeMsg);
-            showToast(closeMsg);
-          }
-        }
-      };
+      source.connect(proc);
+      proc.connect(ctx.destination);
+      $toggle.textContent = "停止する";
+      $toggle.classList.add("stop");
     } catch (err) {
       cleanupAudio();
-      ws = null;
       setState("idle");
       $toggle.textContent = "会話を始める";
       $toggle.classList.remove("stop");
-      $toggle.disabled = false;
       const micMsg = "マイクを取得できない: " + (err && err.message ? err.message : err);
       addLine("error", micMsg);
       showToast(micMsg);
+    } finally {
+      $toggle.disabled = false;
     }
   }
 
+  async function submitText() {
+    const text = ($textInput.value || "").trim();
+    if (!text) return;
+    resumeMouthAudio();
+    const sock = connectSocket();
+    try { await waitSocketOpen(sock); } catch (_) { showToast("接続エラー"); return; }
+    if (sock !== ws || sock.readyState !== WebSocket.OPEN) { showToast("接続エラー"); return; }
+    $textInput.value = "";
+    sock.send(JSON.stringify({ type: "text_input", text }));
+  }
+
+  $composer.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (composing || e.isComposing) return;
+    submitText();
+  });
+  $textInput.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    submitText();
+  });
+  $textInput.addEventListener("compositionstart", () => { composing = true; });
+  $textInput.addEventListener("compositionend", () => { composing = false; });
+
   $toggle.addEventListener("click", () => {
-    if (mouthCtx && mouthCtx.state === "suspended") mouthCtx.resume().catch(() => {});
-    if (capturing || ws) stopSession();
+    resumeMouthAudio();
+    if (capturing) stopSession();
     else startSession();
   });
 })();

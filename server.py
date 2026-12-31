@@ -2171,6 +2171,7 @@ class Session:
         self._vad_reset = threading.Event()
         self._stop = threading.Event()
         self.mic_q: queue.Queue = queue.Queue()
+        self.capturing = False
         self.turn_q: queue.Queue = queue.Queue()
         self.report_q: queue.Queue = queue.Queue()
         self.out_q: asyncio.Queue = asyncio.Queue()
@@ -2408,6 +2409,27 @@ class Session:
             self._vap_ts = None
         return True
 
+    def _submit_text_input(self, text: str) -> None:
+        with self._state_lock:
+            if self._closed or self._stop.is_set():
+                return
+            prev_state = self.state
+            self._gen += 1
+            gen = self._gen
+            self.active = True
+            self.turn_id = (self.turn_id or 0) + 1
+            self._reset_partial_locked()
+            changed = self._apply_state_locked("thinking")
+        if prev_state == "speaking":
+            self.mic_q.put(("playback_stop", None))
+            self.emit({"type": "flush"})
+        elif prev_state == "listening":
+            self.mic_q.put(("playback_stop", None))
+            self.emit({"type": "flush", "silent": True})
+        if changed:
+            self.emit({"type": "state", "value": "thinking"})
+        self.turn_q.put(("text", text, {"t_speech_end": time.monotonic()}, gen))
+
     def _handle_json(self, text: str) -> None:
         try:
             obj = json.loads(text)
@@ -2418,6 +2440,7 @@ class Session:
             with self._state_lock:
                 self._gen += 1
                 self.active = True
+                self.capturing = True
                 mic_q = queue.Queue()
                 mic_q.put(("playback_stop", None))
                 self.mic_q = mic_q
@@ -2429,17 +2452,32 @@ class Session:
             with self._state_lock:
                 self._gen += 1
                 self.active = False
+                self.capturing = False
                 self.mic_q.put(("playback_stop", None))
                 self._reset_partial_locked()
                 changed = self._apply_state_locked("idle")
             if changed:
                 self.emit({"type": "state", "value": "idle"})
+        elif kind == "text_input":
+            text = obj.get("text")
+            if isinstance(text, str):
+                text = text.strip()
+                if text and len(text) <= 4000:
+                    self._submit_text_input(text)
         elif kind == "playback_start":
             url = str(obj.get("url") or "")
             if url:
                 self.mic_q.put(("playback", url))
         elif kind == "playback_done":
+            gen_val = obj.get("gen")
             with self._state_lock:
+                if gen_val is not None:
+                    try:
+                        req_gen = int(gen_val)
+                    except (TypeError, ValueError):
+                        return
+                    if req_gen != self._gen:
+                        return
                 changed = self.state == "speaking" and self._apply_state_locked("listening")
             if changed:
                 self.emit({"type": "state", "value": "listening"})
@@ -2675,7 +2713,7 @@ class Session:
                             )
                 if item is None and not infos:
                     with self._state_lock:
-                        hot = self.active and self.state == "listening"
+                        hot = self.active and self.state == "listening" and self.capturing
                         idle_state = self.state
                     if idle_state != "listening" and (
                         detector.holding or hold_started_ts is not None
@@ -3382,6 +3420,7 @@ class Session:
                                 "text": chunk,
                                 "url": f"/audio/{path.name}",
                                 "timings": timings,
+                                "gen": gen if gen is not None else self._gen,
                             }
                         )
                         spoken.append(chunk)
@@ -3453,17 +3492,25 @@ class Session:
                 continue
             if item is None:
                 break
-            if len(item) == 3:
+            if len(item) == 4:
+                _, text, turn_ctx, gen = item
+                text_input = True
+            elif len(item) == 3:
                 utt, turn_ctx, gen = item
+                text_input = False
             else:
                 utt, turn_ctx = item
                 gen = None
+                text_input = False
             with self._state_lock:
                 if not self.active or (gen is not None and self._gen != gen):
                     continue
             try:
                 t_stt0 = time.monotonic()
-                user_text = transcribe(utt)
+                if text_input:
+                    user_text = text
+                else:
+                    user_text = transcribe(utt)
                 t_stt = time.monotonic()
                 with self._state_lock:
                     if not self.active or (gen is not None and self._gen != gen):
@@ -3562,6 +3609,7 @@ class Session:
                                     "text": chunk,
                                     "url": f"/audio/{path.name}",
                                     "timings": timings,
+                                    "gen": gen if gen is not None else self._gen,
                                 }
                             )
                             spoken.append(chunk)
@@ -3638,6 +3686,7 @@ class Session:
                                             "tts_ms": round((t_f1 - t_f0) * 1000.0, 1),
                                             "total_ms": round((t_f1 - t_f0) * 1000.0, 1),
                                         },
+                                        "gen": gen if gen is not None else self._gen,
                                     }
                                 )
                                 spoken.append(fallback)
@@ -4084,8 +4133,8 @@ class Session:
                         break
                     if msg.get("bytes") is not None:
                         with self._state_lock:
-                            active = self.active
-                        if active:
+                            accept_frames = self.active and self.capturing
+                        if accept_frames:
                             frame = pcm16_to_float32(msg["bytes"])
                             if frame.size:
                                 self.mic_q.put((time.monotonic(), frame))
