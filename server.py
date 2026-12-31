@@ -92,8 +92,16 @@ CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
 DATA_DIR = ROOT / "data"
 SETTINGS_PATH = DATA_DIR / "settings.json"
+CONVERSATION_PATH = DATA_DIR / "conversation.json"
+CONV_LOG_MAX = 300
 DEFAULT_ASSISTANT_NAME = "ヘルタ"
 _settings_lock = threading.Lock()
+
+
+def _conv_store() -> Path | None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    return CONVERSATION_PATH
 
 
 def _load_settings() -> dict:
@@ -2160,22 +2168,45 @@ def _load_reference(url: str) -> np.ndarray | None:
         return None
 
 
+class _ClientConn:
+    def __init__(
+        self, cid: int, ws: WebSocket, loop: asyncio.AbstractEventLoop
+    ):
+        self.id = cid
+        self.ws = ws
+        self.loop = loop
+        self.q: asyncio.Queue = asyncio.Queue()
+        self.sender_task: asyncio.Task | None = None
+
+
 class Session:
     def __init__(self):
-        self.ws: WebSocket | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.state = "idle"
         self.active = False
         self._gen = 0
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._emit_lock = threading.Lock()
         self._vad_reset = threading.Event()
         self._stop = threading.Event()
         self.mic_q: queue.Queue = queue.Queue()
         self.capturing = False
         self.turn_q: queue.Queue = queue.Queue()
         self.report_q: queue.Queue = queue.Queue()
-        self.out_q: asyncio.Queue = asyncio.Queue()
         self.history: list[dict] = []
+        self.clients: dict[int, _ClientConn] = {}
+        self._clients_lock = threading.Lock()
+        self._client_seq = 0
+        self._conv_seq = 0
+        self._playback_pending: dict[int, set[int]] = {}
+        self._pending_lock = threading.Lock()
+        self._mic_owner: int | None = None
+        self._started = False
+        self._start_lock = threading.Lock()
+        self._closing = False
+        self.conversation_log: list[dict] = []
+        self._conv_lock = threading.Lock()
+        self._conv_save_lock = threading.Lock()
         self.engine = None
         self._owns_engine = True
         self._closed = False
@@ -2196,15 +2227,191 @@ class Session:
         self._turn_detector = None
         self._text_bc_tried = False
         self._text_bc_preload_started = False
-        self.sender_task: asyncio.Task | None = None
         self.done = threading.Event()
-        self._evict_event: asyncio.Event | None = None
         self.session_id = f"voice-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(2).hex()}"
         self._log_path = SESSIONS_DIR / f"{self.session_id}.jsonl"
         self._t0 = time.monotonic()
         self.turn_id: int | None = None
         self._log_lock = threading.Lock()
         self._log_warned = False
+        self._load_conversation_data()
+
+    def _load_conversation_data(self) -> None:
+        path = _conv_store()
+        if path is None:
+            return
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            LOG.warning("conversation load failed: %s", type(exc).__name__)
+            return
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+        except Exception:
+            LOG.warning("conversation file corrupt; ignoring")
+            return
+        raw_history = data.get("history")
+        history = []
+        if isinstance(raw_history, list):
+            for item in raw_history:
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("role"), str)
+                    and isinstance(item.get("content"), str)
+                ):
+                    history.append(dict(item))
+        raw_log = data.get("log")
+        log = []
+        if isinstance(raw_log, list):
+            for item in raw_log:
+                if (
+                    isinstance(item, dict)
+                    and item.get("kind") in {"user", "assistant", "bc", "error"}
+                    and isinstance(item.get("text"), str)
+                    and isinstance(item.get("seq"), int)
+                    and not isinstance(item.get("seq"), bool)
+                    and item.get("seq") >= 0
+                ):
+                    log.append(
+                        {
+                            "kind": item["kind"],
+                            "text": item["text"],
+                            "seq": item["seq"],
+                        }
+                    )
+        loaded_max_seq = max((int(e["seq"]) for e in log), default=0)
+        with self._state_lock:
+            self.history = history
+        with self._conv_lock:
+            self.conversation_log = log[-CONV_LOG_MAX:]
+            self._conv_seq = loaded_max_seq
+
+    def _save_conversation(self) -> None:
+        path = _conv_store()
+        if path is None:
+            return
+        with self._conv_save_lock:
+            with self._state_lock:
+                history = [dict(m) for m in self.history]
+            with self._conv_lock:
+                log = [dict(e) for e in self.conversation_log]
+            try:
+                payload = json.dumps(
+                    {"history": history, "log": log}, ensure_ascii=False
+                )
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, path)
+            except Exception as exc:
+                LOG.warning("conversation save failed: %s", type(exc).__name__)
+
+    def conversation_snapshot(self) -> list[dict]:
+        with self._conv_lock:
+            return [dict(e) for e in self.conversation_log]
+
+    def _trim_conversation_locked(self) -> None:
+        while len(self.conversation_log) > CONV_LOG_MAX:
+            self.conversation_log.pop(0)
+
+    def _record_conversation_event(self, msg: dict) -> tuple[int, int] | None:
+        mtype = msg.get("type")
+        if mtype == "user_text":
+            text = msg.get("text")
+            if not isinstance(text, str):
+                return None
+            text = text.strip()
+            if not text:
+                return None
+            with self._conv_lock:
+                self._conv_seq += 1
+                seq = self._conv_seq
+                self.conversation_log.append(
+                    {"kind": "user", "text": text, "seq": seq}
+                )
+                self._trim_conversation_locked()
+            return seq, 0
+        if mtype == "assistant_text":
+            text = msg.get("text")
+            if not isinstance(text, str) or not text:
+                return None
+            with self._conv_lock:
+                if (
+                    msg.get("append")
+                    and self.conversation_log
+                    and self.conversation_log[-1].get("kind") == "assistant"
+                ):
+                    last = self.conversation_log[-1]
+                    offset = len(last.get("text", ""))
+                    seq = int(last.get("seq", self._conv_seq))
+                    last["text"] = last.get("text", "") + text
+                    return seq, offset
+                self._conv_seq += 1
+                seq = self._conv_seq
+                self.conversation_log.append(
+                    {"kind": "assistant", "text": text, "seq": seq}
+                )
+                self._trim_conversation_locked()
+            return seq, 0
+        if mtype == "bc":
+            label = str(msg.get("text") or msg.get("name") or msg.get("code") or "")
+            with self._conv_lock:
+                self._conv_seq += 1
+                seq = self._conv_seq
+                self.conversation_log.append(
+                    {"kind": "bc", "text": "（あいづち: " + label + "）", "seq": seq}
+                )
+                self._trim_conversation_locked()
+            return seq, 0
+        if mtype == "error":
+            text = str(msg.get("message") or msg.get("text") or "エラー")
+            with self._conv_lock:
+                self._conv_seq += 1
+                seq = self._conv_seq
+                self.conversation_log.append(
+                    {"kind": "error", "text": text, "seq": seq}
+                )
+                self._trim_conversation_locked()
+            return seq, 0
+        return None
+
+    def register_client(self, ws: WebSocket) -> int:
+        loop = asyncio.get_running_loop()
+        if self.loop is None or self.loop.is_closed():
+            self.loop = loop
+        with self._clients_lock:
+            self._client_seq += 1
+            cid = self._client_seq
+            self.clients[cid] = _ClientConn(cid, ws, loop)
+        return cid
+
+    def client_count(self) -> int:
+        with self._clients_lock:
+            return len(self.clients)
+
+    def _send_to(self, cid: int, msg: dict) -> None:
+        with self._clients_lock:
+            conn = self.clients.get(cid)
+        if conn is None:
+            return
+        loop = conn.loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                conn.q.put_nowait(msg)
+            else:
+                loop.call_soon_threadsafe(conn.q.put_nowait, msg)
+        except Exception:
+            pass
 
     def _log_event(self, msg: dict) -> None:
         rec = dict(msg)
@@ -2225,13 +2432,32 @@ class Session:
     def emit(self, msg: dict, log: bool = True) -> None:
         if log:
             self._log_event(msg)
-        loop = self.loop
-        if loop is None or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(self.out_q.put_nowait, msg)
-        except RuntimeError:
-            pass
+        with self._emit_lock:
+            meta = self._record_conversation_event(msg)
+            if meta is not None:
+                out_msg = dict(msg)
+                out_msg["seq"], out_msg["offset"] = meta
+            else:
+                out_msg = msg
+            with self._clients_lock:
+                conns = list(self.clients.values())
+            if msg.get("type") == "say" and msg.get("gen") is not None:
+                try:
+                    gen = int(msg.get("gen"))
+                except (TypeError, ValueError):
+                    gen = None
+                if gen is not None:
+                    cids = {conn.id for conn in conns}
+                    with self._pending_lock:
+                        self._playback_pending = {gen: set(cids)}
+            for conn in conns:
+                conn_loop = conn.loop or self.loop
+                if conn_loop is None or conn_loop.is_closed():
+                    continue
+                try:
+                    conn_loop.call_soon_threadsafe(conn.q.put_nowait, out_msg)
+                except RuntimeError:
+                    pass
 
     def get_state(self) -> str:
         with self._state_lock:
@@ -2430,7 +2656,7 @@ class Session:
             self.emit({"type": "state", "value": "thinking"})
         self.turn_q.put(("text", text, {"t_speech_end": time.monotonic()}, gen))
 
-    def _handle_json(self, text: str) -> None:
+    def _handle_json(self, text: str, cid: int | None = None) -> None:
         try:
             obj = json.loads(text)
         except Exception:
@@ -2438,6 +2664,9 @@ class Session:
         kind = obj.get("type")
         if kind == "start":
             with self._state_lock:
+                prev_state = self.state
+                prev_owner = self._mic_owner
+                self._mic_owner = cid
                 self._gen += 1
                 self.active = True
                 self.capturing = True
@@ -2446,18 +2675,39 @@ class Session:
                 self.mic_q = mic_q
                 self._reset_partial_locked()
                 changed = self._apply_state_locked("listening")
+            if prev_owner is not None and prev_owner != cid:
+                self._send_to(prev_owner, {"type": "capture_revoked"})
+            if prev_state == "speaking":
+                self.emit({"type": "flush"})
             if changed:
                 self.emit({"type": "state", "value": "listening"})
         elif kind == "stop":
             with self._state_lock:
+                if self._mic_owner not in (None, cid):
+                    return
+                prev_state = self.state
+                self._mic_owner = None
                 self._gen += 1
                 self.active = False
                 self.capturing = False
                 self.mic_q.put(("playback_stop", None))
                 self._reset_partial_locked()
                 changed = self._apply_state_locked("idle")
+            if prev_state == "speaking":
+                self.emit({"type": "flush", "silent": True})
             if changed:
                 self.emit({"type": "state", "value": "idle"})
+        elif kind == "sync":
+            if cid is not None:
+                self._send_to(
+                    cid,
+                    {
+                        "type": "conversation",
+                        "log": self.conversation_snapshot(),
+                        "state": self.get_state(),
+                    },
+                )
+                return
         elif kind == "text_input":
             text = obj.get("text")
             if isinstance(text, str):
@@ -2470,14 +2720,27 @@ class Session:
                 self.mic_q.put(("playback", url))
         elif kind == "playback_done":
             gen_val = obj.get("gen")
+            req_gen = None
+            if gen_val is not None:
+                try:
+                    req_gen = int(gen_val)
+                except (TypeError, ValueError):
+                    return
             with self._state_lock:
-                if gen_val is not None:
-                    try:
-                        req_gen = int(gen_val)
-                    except (TypeError, ValueError):
-                        return
+                if req_gen is not None:
                     if req_gen != self._gen:
                         return
+                    if cid is not None:
+                        with self._clients_lock:
+                            live_ids = set(self.clients.keys())
+                        with self._pending_lock:
+                            pending = self._playback_pending.get(req_gen)
+                            if pending is not None:
+                                pending.discard(cid)
+                                pending.intersection_update(live_ids)
+                                if pending:
+                                    return
+                                self._playback_pending.pop(req_gen, None)
                 changed = self.state == "speaking" and self._apply_state_locked("listening")
             if changed:
                 self.emit({"type": "state", "value": "listening"})
@@ -3157,6 +3420,7 @@ class Session:
                     LOG.warning("auto compaction discarded: turn superseded")
                     return snapshot
                 self.history = [dict(m) for m in result.history]
+            self._save_conversation()
             self._record_compact_event(
                 auto=True,
                 tokens_before=result.tokens_before,
@@ -3242,6 +3506,7 @@ class Session:
                         LOG.warning("manual compaction discarded: turn superseded")
                         return
                     self.history = [dict(m) for m in result.history]
+                self._save_conversation()
                 self._record_compact_event(
                     auto=False,
                     tokens_before=result.tokens_before,
@@ -3435,6 +3700,7 @@ class Session:
                 return
             if spoken:
                 acked = False
+                history_updated = False
                 with self._state_lock:
                     if self.active and self._gen == gen:
                         self.history.extend(
@@ -3446,7 +3712,10 @@ class Session:
                                 {"role": "assistant", "content": "".join(spoken)},
                             ]
                         )
+                        history_updated = True
                         acked = bool(rep.get("id"))
+                if history_updated:
+                    self._save_conversation()
                 if acked:
                     try:
                         task_store.get_task_store().ack(str(rep["id"]))
@@ -3468,6 +3737,7 @@ class Session:
                     )
                     if self._apply_state_locked("listening"):
                         self.emit({"type": "state", "value": "listening"})
+        self._save_conversation()
 
     def _turn_loop(self) -> None:
         while not self._stop.is_set():
@@ -3691,6 +3961,7 @@ class Session:
                                 )
                                 spoken.append(fallback)
                 if spoken:
+                    history_updated = False
                     with self._state_lock:
                         if self.active and (gen is None or self._gen == gen):
                             self.history.extend(
@@ -3699,6 +3970,9 @@ class Session:
                                     {"role": "assistant", "content": "".join(spoken)},
                                 ]
                             )
+                            history_updated = True
+                    if history_updated:
+                        self._save_conversation()
                 if compact_requests:
                     self._apply_manual_compaction(compact_requests, gen)
                 if delegations:
@@ -4016,73 +4290,39 @@ class Session:
                         if self.state != "idle":
                             if self._apply_state_locked("listening"):
                                 self.emit({"type": "state", "value": "listening"})
+            self._save_conversation()
 
-    async def _sender_loop(self) -> None:
+    async def _sender_loop(self, conn: _ClientConn) -> None:
         try:
             while True:
-                msg = await self.out_q.get()
+                msg = await conn.q.get()
                 if msg is None:
                     break
-                if self.ws is None:
-                    break
+                msg = dict(msg)
                 if "_t_arrival" in msg:
                     t_arrival = msg.pop("_t_arrival")
                     msg["latency_ms"] = round((time.monotonic() - t_arrival) * 1000.0, 2)
                 try:
-                    await self.ws.send_json(msg)
+                    await conn.ws.send_json(msg)
                 except Exception:
+                    try:
+                        await conn.ws.close()
+                    except Exception:
+                        pass
                     break
         except asyncio.CancelledError:
             pass
 
-    async def _close_ws(self, code: int) -> None:
-        ws = self.ws
-        if ws is not None:
+    def _init_workers_once(self) -> bool:
+        with self._start_lock:
+            if self._started:
+                return True
             try:
-                await ws.close(code=code)
-            except Exception:
-                pass
-
-    async def evict(self) -> None:
-        self._stop.set()
-        loop = self.loop
-        event = self._evict_event
-        if loop is not None and event is not None and not loop.is_closed():
-            try:
-                loop.call_soon_threadsafe(event.set)
-            except RuntimeError:
-                pass
-        with self._state_lock:
-            self.active = False
-            self._gen += 1
-        if loop is not None and not loop.is_closed():
-            try:
-                fut = asyncio.run_coroutine_threadsafe(self._close_ws(4001), loop)
-                await asyncio.wrap_future(fut)
-                return
-            except Exception:
-                pass
-        await self._close_ws(4001)
-
-    async def run(self, ws: WebSocket) -> None:
-        self.ws = ws
-        self.loop = asyncio.get_running_loop()
-        evict_task = None
-        try:
-            self._evict_event = asyncio.Event()
-            if self._stop.is_set():
-                self._evict_event.set()
-            self.sender_task = asyncio.create_task(self._sender_loop())
-            try:
-                self.engine, self._owns_engine = await asyncio.to_thread(_acquire_bc_engine, self)
+                self.engine, self._owns_engine = _acquire_bc_engine(self)
             except Exception as exc:
                 if isinstance(exc, RuntimeError) and "shutting down" in str(exc):
                     LOG.warning("BC engine unavailable: %s", type(exc).__name__)
-                    try:
-                        await ws.close(code=1011)
-                    except Exception:
-                        pass
-                    return
+                    return False
                 LOG.warning("BC engine unavailable: %s", type(exc).__name__)
                 self.engine = None
             self._partial_enabled = self._partial_thread_enabled()
@@ -4112,45 +4352,99 @@ class Session:
                     daemon=True,
                 )
                 self._partial_thread.start()
-            evict_event = self._evict_event
-            assert evict_event is not None
-            evict_task = asyncio.create_task(evict_event.wait())
+            self._started = True
+            return True
+
+    async def start_client(self, cid: int) -> bool:
+        ok = await asyncio.to_thread(self._init_workers_once)
+        if not ok:
+            return False
+        with self._clients_lock:
+            conn = self.clients.get(cid)
+        if conn is None:
+            return False
+        if conn.sender_task is None or conn.sender_task.done():
+            conn.sender_task = asyncio.create_task(self._sender_loop(conn))
+        return True
+
+    async def serve(self, ws: WebSocket, cid: int) -> None:
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+                if msg.get("bytes") is not None:
+                    with self._state_lock:
+                        accept_frames = (
+                            self.active and self.capturing and self._mic_owner == cid
+                        )
+                    if accept_frames:
+                        frame = pcm16_to_float32(msg["bytes"])
+                        if frame.size:
+                            self.mic_q.put((time.monotonic(), frame))
+                elif msg.get("text") is not None:
+                    self._handle_json(msg["text"], cid)
+        except WebSocketDisconnect:
+            pass
+
+    async def detach(self, cid: int) -> None:
+        with self._clients_lock:
+            conn = self.clients.pop(cid, None)
+        if conn is not None and conn.sender_task is not None:
+            conn.sender_task.cancel()
             try:
-                while True:
-                    recv_task = asyncio.create_task(ws.receive())
-                    done, _ = await asyncio.wait(
-                        {recv_task, evict_task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if evict_task in done:
-                        recv_task.cancel()
-                        try:
-                            await recv_task
-                        except BaseException:
-                            pass
-                        break
-                    msg = recv_task.result()
-                    if msg["type"] == "websocket.disconnect":
-                        break
-                    if msg.get("bytes") is not None:
-                        with self._state_lock:
-                            accept_frames = self.active and self.capturing
-                        if accept_frames:
-                            frame = pcm16_to_float32(msg["bytes"])
-                            if frame.size:
-                                self.mic_q.put((time.monotonic(), frame))
-                    elif msg.get("text") is not None:
-                        self._handle_json(msg["text"])
-            except WebSocketDisconnect:
+                await conn.sender_task
+            except asyncio.CancelledError:
                 pass
-        finally:
-            if evict_task is not None:
-                if not evict_task.done():
-                    evict_task.cancel()
+            except Exception:
+                pass
+        with self._state_lock:
+            prev_state = self.state
+            was_owner = self._mic_owner == cid
+            changed_idle = False
+            if was_owner:
+                self._mic_owner = None
+                self._gen += 1
+                self.active = False
+                self.capturing = False
+                self.mic_q.put(("playback_stop", None))
+                self._reset_partial_locked()
+                changed_idle = self._apply_state_locked("idle")
+            with self._clients_lock:
+                live_ids = set(self.clients.keys())
+            with self._pending_lock:
+                for pending in self._playback_pending.values():
+                    pending.discard(cid)
+                    pending.intersection_update(live_ids)
+                current_pending = self._playback_pending.get(self._gen)
+                pending_empty = current_pending is not None and not current_pending
+                if pending_empty:
+                    self._playback_pending.pop(self._gen, None)
+            changed_listening = False
+            if self.state == "speaking" and pending_empty:
+                changed_listening = self._apply_state_locked("listening")
+        if was_owner and prev_state == "speaking":
+            self.emit({"type": "flush", "silent": True})
+        if changed_idle:
+            self.emit({"type": "state", "value": "idle"})
+        elif changed_listening:
+            self.emit({"type": "state", "value": "listening"})
+
+    async def run(self, ws: WebSocket) -> None:
+        cid = self.register_client(ws)
+        try:
+            ok = await self.start_client(cid)
+            if not ok:
                 try:
-                    await evict_task
-                except BaseException:
+                    await ws.close(code=1011)
+                except Exception:
                     pass
-            await self.close()
+                return
+            await self.serve(ws, cid)
+        finally:
+            await self.detach(cid)
+            if self.client_count() == 0:
+                await self.close()
 
     async def close(self) -> None:
         if self._close_lock is None:
@@ -4196,21 +4490,9 @@ class Session:
                     else:
                         healthy = self.analysis_thread is None or not self.analysis_thread.is_alive()
                         _release_bc_engine(engine, healthy, self)
-                try:
-                    self.out_q.put_nowait(None)
-                except Exception:
-                    pass
+                self._save_conversation()
             if cancelled:
-                if self.sender_task is not None:
-                    self.sender_task.cancel()
                 return
-            if self.sender_task is not None:
-                try:
-                    await asyncio.wait_for(self.sender_task, timeout=1.0)
-                except asyncio.CancelledError:
-                    self.sender_task.cancel()
-                except Exception:
-                    self.sender_task.cancel()
 
 
 _LOCAL_ORIGIN_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -4251,28 +4533,44 @@ async def ws_endpoint(ws: WebSocket):
         return
     await ws.accept()
     while True:
+        wait_sess = None
         with _session_lock:
-            old = _current
-            if old is None:
+            session = _current
+            if session is None:
                 session = Session()
                 _current = session
-                break
-        await old.evict()
-        await asyncio.to_thread(old.done.wait)
-        with _session_lock:
-            if _current is old:
-                _current = None
+            if session._closing or session._closed:
+                wait_sess = session
+                session = None
+            else:
+                cid = session.register_client(ws)
+        if session is not None:
+            break
+        await asyncio.to_thread(wait_sess.done.wait)
     try:
-        await session.run(ws)
+        ok = await session.start_client(cid)
+        if not ok:
+            try:
+                await ws.close(code=1011)
+            except Exception:
+                pass
+            return
+        await session.serve(ws, cid)
     finally:
-        try:
-            if not session._closed:
+        await session.detach(cid)
+        should_close = False
+        with _session_lock:
+            if session.client_count() == 0 and _current is session and not session._closing:
+                session._closing = True
+                should_close = True
+        if should_close:
+            try:
                 await session.close()
-        finally:
-            session.done.set()
-            with _session_lock:
-                if _current is session:
-                    _current = None
+            finally:
+                session.done.set()
+                with _session_lock:
+                    if _current is session:
+                        _current = None
 
 
 @app.on_event("startup")

@@ -585,7 +585,9 @@ def test_ws_zero_content_tool_call_speaks_fallback_and_submits(tmp_path, monkeyp
         says = [m for m in seen if m.get("type") == "say"]
         assert [s["text"] for s in says] == ["任せて。"]
         assistant = [m for m in seen if m.get("type") == "assistant_text"]
-        assert assistant == [{"type": "assistant_text", "text": "任せて。"}]
+        assert assistant == [
+            {"type": "assistant_text", "text": "任せて。", "seq": 2, "offset": 0}
+        ]
         tasks = [m for m in seen if m.get("type") == "agent_task"]
         assert tasks == [
             {
@@ -664,7 +666,12 @@ def test_ws_auto_report_after_done(tmp_path, monkeypatch):
             "timeout_sec": 120.0,
             "attempts": 1,
         }
-        assert {"type": "assistant_text", "text": "調べた結果、東京は晴れだったよ。"} in seen
+        assert {
+            "type": "assistant_text",
+            "text": "調べた結果、東京は晴れだったよ。",
+            "seq": 3,
+            "offset": 0,
+        } in seen
         says = [m for m in seen if m.get("type") == "say"]
         assert says[-1]["text"] == "調べた結果、東京は晴れだったよ。"
         assert "vad_silence_ms" not in says[-1]["timings"]
@@ -938,6 +945,7 @@ def test_stop_start_keeps_agent_result_and_report_speaks(tmp_path, monkeypatch):
         _recv_until(ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started")
         sub = fake_mgr.submissions[0]
         ws.send_json({"type": "stop"})
+        assert ws.receive_json() == {"type": "flush", "silent": True}
         assert ws.receive_json() == {"type": "state", "value": "idle"}
         ws.send_json({"type": "start"})
         assert ws.receive_json() == {"type": "state", "value": "listening"}
@@ -2530,7 +2538,12 @@ def test_ws_llm_failure_emits_error_only_and_logs_kind_error(tmp_path, monkeypat
         seen = _recv_until(ws, lambda m: m.get("type") == "error")
         assert not any(m.get("type") in ("assistant_text", "say") for m in seen)
         err = seen[-1]
-        assert err == {"type": "error", "message": "応答の生成に失敗した"}
+        assert err == {
+            "type": "error",
+            "message": "応答の生成に失敗した",
+            "seq": 2,
+            "offset": 0,
+        }
         sess = server._current
         deadline = time.time() + 2.0
         events = []
@@ -2575,7 +2588,12 @@ def test_ws_llm_stream_exception_emits_error_only(tmp_path, monkeypatch):
         _send_utterance(ws)
         seen = _recv_until(ws, lambda m: m.get("type") == "error")
         assert not any(m.get("type") in ("assistant_text", "say") for m in seen)
-        assert seen[-1] == {"type": "error", "message": "応答の生成に失敗した"}
+        assert seen[-1] == {
+            "type": "error",
+            "message": "応答の生成に失敗した",
+            "seq": 2,
+            "offset": 0,
+        }
 
 
 def test_ws_steer_sends_pool_and_emits_agent_log(tmp_path, monkeypatch):

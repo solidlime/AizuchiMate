@@ -1,3 +1,6 @@
+import json
+import time
+
 import numpy as np
 from fastapi.testclient import TestClient
 import server
@@ -105,7 +108,9 @@ def test_assistant_streaming_sentence_by_sentence(monkeypatch):
         }
         assert says[0]["timings"]["total_ms"] >= 0
         assistant = [m for m in first if m.get("type") == "assistant_text"]
-        assert assistant == [{"type": "assistant_text", "text": "やあ。"}]
+        assert assistant == [
+            {"type": "assistant_text", "text": "やあ。", "seq": 2, "offset": 0}
+        ]
         kinds = [(m.get("type"), m.get("value")) for m in first]
         assert kinds.index(("state", "speaking")) > kinds.index(("assistant_text", None))
         assert kinds.index(("state", "speaking")) < kinds.index(("say", None))
@@ -124,8 +129,14 @@ def test_assistant_streaming_sentence_by_sentence(monkeypatch):
         assert says[1]["timings"]["tts_ms"] >= 0
         assistant = [m for m in msgs if m.get("type") == "assistant_text"]
         assert assistant == [
-            {"type": "assistant_text", "text": "やあ。"},
-            {"type": "assistant_text", "text": "元気？", "append": True},
+            {"type": "assistant_text", "text": "やあ。", "seq": 2, "offset": 0},
+            {
+                "type": "assistant_text",
+                "text": "元気？",
+                "append": True,
+                "seq": 2,
+                "offset": len("やあ。"),
+            },
         ]
 
         sess = server._current
@@ -228,7 +239,12 @@ def test_stream_tts_failure_emits_error_after_first_say(monkeypatch):
             if msg.get("type") == "error":
                 break
         assert [m["text"] for m in seen if m.get("type") == "say"] == ["やあ。"]
-        assert seen[-1] == {"type": "error", "message": "応答の生成に失敗した"}
+        assert seen[-1] == {
+            "type": "error",
+            "message": "応答の生成に失敗した",
+            "seq": 3,
+            "offset": 0,
+        }
         assert ws.receive_json() == {"type": "state", "value": "listening"}
 
 
@@ -534,4 +550,592 @@ def test_text_input_while_listening_sends_silent_flush(monkeypatch):
         assert isinstance(second["gen"], int)
         assert second["gen"] != first["gen"]
         ws.send_json({"type": "stop"})
+        assert ws.receive_json() == {"type": "flush", "silent": True}
         assert ws.receive_json() == {"type": "state", "value": "idle"}
+
+
+def _wait_client_count(n, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        sess = server._current
+        if sess is not None and sess.client_count() >= n:
+            return sess
+        time.sleep(0.01)
+    raise AssertionError(f"expected {n} clients")
+
+
+def _collect_until(ws, kind):
+    seen = []
+    while True:
+        msg = ws.receive_json()
+        seen.append(msg)
+        if msg.get("type") == kind:
+            return seen
+
+
+def test_second_client_shares_session_and_receives_broadcast(monkeypatch):
+    _setup(monkeypatch)
+
+    def fake_stream(history, text):
+        yield "やあ。元気？"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws1:
+        with client.websocket_connect("/ws") as ws2:
+            sess = _wait_client_count(2)
+            ws1.send_json({"type": "start"})
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+            ws1.send_json({"type": "text_input", "text": "こんにちは"})
+            seen1 = _collect_until(ws1, "say")
+            seen2 = _collect_until(ws2, "say")
+            for seen in (seen1, seen2):
+                types = [m.get("type") for m in seen]
+                assert "user_text" in types
+                assert "assistant_text" in types
+                assert any(
+                    m.get("type") == "user_text" and m.get("text") == "こんにちは"
+                    for m in seen
+                )
+            say1 = seen1[-1]
+            say2 = seen2[-1]
+            assert say1["url"] == say2["url"]
+            assert say1["gen"] == say2["gen"]
+            ws2.send_json({"type": "playback_done", "gen": say1["gen"]})
+            ws1.send_json({"type": "playback_done", "gen": say1["gen"]})
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+            ws1.send_json({"type": "stop"})
+            assert ws1.receive_json() == {"type": "state", "value": "idle"}
+            assert ws2.receive_json() == {"type": "state", "value": "idle"}
+            assert server._current is sess
+
+
+def test_capture_handover_revokes_previous_owner(monkeypatch):
+    _setup(monkeypatch)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws1:
+        with client.websocket_connect("/ws") as ws2:
+            _wait_client_count(2)
+            ws1.send_json({"type": "start"})
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+            ws2.send_json({"type": "start"})
+            assert ws1.receive_json() == {"type": "capture_revoked"}
+            ws1.send_json({"type": "stop"})
+            ws2.send_json({"type": "stop"})
+            assert ws2.receive_json() == {"type": "state", "value": "idle"}
+            assert ws1.receive_json() == {"type": "state", "value": "idle"}
+    with client.websocket_connect("/ws") as ws2:
+        ws1_cm = client.websocket_connect("/ws")
+        ws1 = ws1_cm.__enter__()
+        try:
+            _wait_client_count(2)
+            ws1.send_json({"type": "start"})
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+        finally:
+            ws1_cm.__exit__(None, None, None)
+        assert ws2.receive_json() == {"type": "state", "value": "idle"}
+
+
+def test_sync_returns_conversation_snapshot_and_persists(monkeypatch, tmp_path):
+    _setup(monkeypatch)
+    conv_path = tmp_path / "conversation.json"
+    monkeypatch.setattr(server, "_conv_store", lambda: conv_path)
+
+    def fake_stream(history, text):
+        yield "やあ。"
+        yield "元気？"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _wait_client_count(1)
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        seen = []
+        while True:
+            msg = ws.receive_json()
+            seen.append(msg)
+            if sum(1 for m in seen if m.get("type") == "say") == 2:
+                break
+        sess = server._current
+        assert sess is not None
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if conv_path.exists():
+                try:
+                    saved = json.loads(conv_path.read_text(encoding="utf-8"))
+                    if len(saved.get("history", [])) >= 2:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.02)
+        ws.send_json({"type": "sync"})
+        conv = None
+        while True:
+            msg = ws.receive_json()
+            if msg.get("type") == "conversation":
+                conv = msg
+                break
+        assert conv is not None
+        expected_log = [
+            {"kind": "user", "text": "こんにちは", "seq": 1},
+            {"kind": "assistant", "text": "やあ。元気？", "seq": 2},
+        ]
+        assert conv["log"] == expected_log
+        assert isinstance(conv.get("state"), str)
+        data = json.loads(conv_path.read_text(encoding="utf-8"))
+        assert data["log"] == expected_log
+        assert data["history"][-2:] == [
+            {"role": "user", "content": "こんにちは"},
+            {"role": "assistant", "content": "やあ。元気？"},
+        ]
+        persisted_history = data["history"]
+
+    deadline = time.time() + 5.0
+    while time.time() < deadline and not (sess._closed and server._current is None):
+        time.sleep(0.02)
+    assert sess._closed is True
+    assert server._current is None
+
+    with client.websocket_connect("/ws") as ws2:
+        deadline = time.time() + 3.0
+        cur = None
+        while time.time() < deadline:
+            cur = server._current
+            if cur is not None and cur.client_count() >= 1:
+                break
+            time.sleep(0.01)
+        assert cur is not None
+        assert cur.history == persisted_history
+        ws2.send_json({"type": "sync"})
+        msg = None
+        while True:
+            m = ws2.receive_json()
+            if m.get("type") == "conversation":
+                msg = m
+                break
+        assert msg["log"] == expected_log
+
+
+def test_persistence_disabled_under_pytest_by_default(monkeypatch):
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/test_ws_protocol.py::test")
+    assert server._conv_store() is None
+
+
+def test_first_client_close_keeps_broadcast_for_remaining(monkeypatch):
+    _setup(monkeypatch)
+
+    def fake_stream(history, text):
+        yield "まだ聞こえる？"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    ws1_cm = client.websocket_connect("/ws")
+    ws1 = ws1_cm.__enter__()
+    try:
+        with client.websocket_connect("/ws") as ws2:
+            sess = _wait_client_count(2)
+            ws1_cm.__exit__(None, None, None)
+            ws1 = None
+            deadline = time.time() + 3.0
+            while time.time() < deadline and sess.client_count() != 1:
+                time.sleep(0.02)
+            assert sess.client_count() == 1
+            ws2.send_json({"type": "text_input", "text": "こんにちは"})
+            seen = _collect_until(ws2, "say")
+            types = [m.get("type") for m in seen]
+            assert "user_text" in types
+            assert "assistant_text" in types
+            assert seen[-1]["type"] == "say"
+    finally:
+        if ws1 is not None:
+            ws1_cm.__exit__(None, None, None)
+
+
+def test_stream_seq_offset_and_bc_error_in_snapshot(monkeypatch):
+    _setup(monkeypatch)
+
+    def fake_stream(history, text):
+        yield "やあ。"
+        yield "元気？"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        sess = _wait_client_count(1)
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        seen = []
+        while True:
+            msg = ws.receive_json()
+            seen.append(msg)
+            if sum(1 for m in seen if m.get("type") == "say") == 2:
+                break
+        user_msgs = [m for m in seen if m.get("type") == "user_text"]
+        assistant_msgs = [m for m in seen if m.get("type") == "assistant_text"]
+        assert len(user_msgs) == 1
+        assert user_msgs[0]["seq"] == 1
+        assert user_msgs[0]["offset"] == 0
+        assert len(assistant_msgs) == 2
+        assert assistant_msgs[0]["seq"] == 2
+        assert assistant_msgs[0]["offset"] == 0
+        assert assistant_msgs[1]["seq"] == 2
+        assert assistant_msgs[1]["offset"] == len("やあ。")
+
+        sess.emit({"type": "bc", "code": "C1", "name": "うん", "text": "うん"})
+        bc_msg = ws.receive_json()
+        assert bc_msg["type"] == "bc"
+        assert bc_msg["seq"] == 3
+        assert bc_msg["offset"] == 0
+        sess.emit({"type": "error", "message": "テストエラー"}, log=False)
+        err_msg = ws.receive_json()
+        assert err_msg["type"] == "error"
+        assert err_msg["seq"] == 4
+        assert err_msg["offset"] == 0
+
+        ws.send_json({"type": "sync"})
+        conv = None
+        while True:
+            m = ws.receive_json()
+            if m.get("type") == "conversation":
+                conv = m
+                break
+        assert conv is not None
+        assert conv["log"] == [
+            {"kind": "user", "text": "こんにちは", "seq": 1},
+            {"kind": "assistant", "text": "やあ。元気？", "seq": 2},
+            {"kind": "bc", "text": "（あいづち: うん）", "seq": 3},
+            {"kind": "error", "text": "テストエラー", "seq": 4},
+        ]
+
+
+def test_playback_done_waits_for_all_clients(monkeypatch):
+    _setup(monkeypatch)
+
+    def fake_stream(history, text):
+        yield "やあ。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws1:
+        with client.websocket_connect("/ws") as ws2:
+            sess = _wait_client_count(2)
+            ws1.send_json({"type": "text_input", "text": "こんにちは"})
+            seen1 = _collect_until(ws1, "say")
+            seen2 = _collect_until(ws2, "say")
+            say1 = seen1[-1]
+            say2 = seen2[-1]
+            assert say1["gen"] == say2["gen"]
+            ws2.send_json({"type": "playback_done", "gen": say1["gen"]})
+            time.sleep(0.15)
+            assert sess.get_state() == "speaking"
+            ws1.send_json({"type": "playback_done", "gen": say1["gen"]})
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+
+
+def test_detach_of_pending_player_releases_speaking(monkeypatch):
+    _setup(monkeypatch)
+
+    def fake_stream(history, text):
+        yield "やあ。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    ws1_cm = client.websocket_connect("/ws")
+    ws1 = ws1_cm.__enter__()
+    try:
+        ws1.send_json({"type": "text_input", "text": "こんにちは"})
+        seen = _collect_until(ws1, "say")
+        assert seen[-1]["type"] == "say"
+        with client.websocket_connect("/ws") as ws2:
+            sess = _wait_client_count(2)
+            assert sess.get_state() == "speaking"
+            ws1_cm.__exit__(None, None, None)
+            ws1 = None
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+            assert sess.get_state() == "listening"
+    finally:
+        if ws1 is not None:
+            ws1_cm.__exit__(None, None, None)
+
+
+def test_start_while_speaking_flushes_and_revokes_capture(monkeypatch):
+    _setup(monkeypatch)
+
+    def fake_stream(history, text):
+        yield "やあ。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws1:
+        with client.websocket_connect("/ws") as ws2:
+            _wait_client_count(2)
+            ws1.send_json({"type": "start"})
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+            ws1.send_json({"type": "text_input", "text": "こんにちは"})
+            _collect_until(ws1, "say")
+            _collect_until(ws2, "say")
+            ws2.send_json({"type": "start"})
+            assert ws1.receive_json() == {"type": "capture_revoked"}
+            assert ws1.receive_json() == {"type": "flush"}
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert ws2.receive_json() == {"type": "flush"}
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+
+
+def test_owner_stop_while_speaking_flushes_all_clients(monkeypatch):
+    _setup(monkeypatch)
+
+    def fake_stream(history, text):
+        yield "やあ。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws1:
+        with client.websocket_connect("/ws") as ws2:
+            _wait_client_count(2)
+            ws1.send_json({"type": "start"})
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+            ws1.send_json({"type": "text_input", "text": "こんにちは"})
+            _collect_until(ws1, "say")
+            _collect_until(ws2, "say")
+            ws1.send_json({"type": "stop"})
+            assert ws1.receive_json() == {"type": "flush", "silent": True}
+            assert ws2.receive_json() == {"type": "flush", "silent": True}
+            assert ws1.receive_json() == {"type": "state", "value": "idle"}
+            assert ws2.receive_json() == {"type": "state", "value": "idle"}
+
+
+def test_owner_disconnect_while_speaking_flushes_remaining(monkeypatch):
+    _setup(monkeypatch)
+
+    def fake_stream(history, text):
+        yield "やあ。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws2:
+        ws1_cm = client.websocket_connect("/ws")
+        ws1 = ws1_cm.__enter__()
+        try:
+            _wait_client_count(2)
+            ws1.send_json({"type": "start"})
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+            ws1.send_json({"type": "text_input", "text": "こんにちは"})
+            _collect_until(ws1, "say")
+            _collect_until(ws2, "say")
+            ws1_cm.__exit__(None, None, None)
+            ws1 = None
+            assert ws2.receive_json() == {"type": "flush", "silent": True}
+            assert ws2.receive_json() == {"type": "state", "value": "idle"}
+        finally:
+            if ws1 is not None:
+                ws1_cm.__exit__(None, None, None)
+
+
+def test_emit_serializes_seq_and_dispatch_order(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(server, "_conv_store", lambda: None)
+    sess = server.Session()
+    sink = []
+
+    class StubConn:
+        def __init__(self, cid):
+            self.id = cid
+            self.loop = self
+            self.q = self
+
+        def is_closed(self):
+            return False
+
+        def call_soon_threadsafe(self, fn, arg):
+            fn(arg)
+
+        def put_nowait(self, msg):
+            sink.append((msg.get("type"), msg.get("seq")))
+
+    with sess._clients_lock:
+        sess.clients[1] = StubConn(1)
+    orig_record = sess._record_conversation_event
+
+    def slow_record(msg):
+        res = orig_record(msg)
+        time.sleep(0.001)
+        return res
+
+    sess._record_conversation_event = slow_record
+    barrier = threading.Barrier(2)
+
+    def worker(kind):
+        barrier.wait()
+        for i in range(50):
+            if kind == "bc":
+                sess.emit({"type": "bc", "text": f"bc{i}", "code": "C1"}, log=False)
+            else:
+                sess.emit({"type": "error", "message": f"err{i}"}, log=False)
+
+    threads = [
+        threading.Thread(target=worker, args=("bc",)),
+        threading.Thread(target=worker, args=("error",)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(sink) == 100
+    assert [seq for _, seq in sink] == list(range(1, 101))
+
+
+def test_playback_done_after_peer_disconnect_releases(monkeypatch):
+    _setup(monkeypatch)
+
+    def fake_stream(history, text):
+        yield "やあ。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws1:
+        ws2_cm = client.websocket_connect("/ws")
+        ws2 = ws2_cm.__enter__()
+        try:
+            sess = _wait_client_count(2)
+            ws1.send_json({"type": "text_input", "text": "こんにちは"})
+            seen1 = _collect_until(ws1, "say")
+            seen2 = _collect_until(ws2, "say")
+            say = seen1[-1]
+            assert seen2[-1]["gen"] == say["gen"]
+            ws2_cm.__exit__(None, None, None)
+            ws2 = None
+            deadline = time.time() + 3.0
+            while time.time() < deadline and sess.client_count() != 1:
+                time.sleep(0.02)
+            assert sess.get_state() == "speaking"
+            ws1.send_json({"type": "playback_done", "gen": say["gen"]})
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+            assert sess.get_state() == "listening"
+        finally:
+            if ws2 is not None:
+                ws2_cm.__exit__(None, None, None)
+
+
+def test_second_say_same_gen_tracks_new_client(monkeypatch):
+    import threading
+
+    _setup(monkeypatch)
+    release = threading.Event()
+
+    def fake_stream(history, text):
+        yield "やあ。"
+        release.wait(3.0)
+        yield "元気？"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws1:
+        ws1.send_json({"type": "text_input", "text": "こんにちは"})
+        first = _collect_until(ws1, "say")
+        gen = first[-1]["gen"]
+        with client.websocket_connect("/ws") as ws2:
+            sess = _wait_client_count(2)
+            release.set()
+            rest1 = _collect_until(ws1, "say")
+            assert rest1[-1].get("gen") == gen
+            seen2 = _collect_until(ws2, "say")
+            assert seen2[-1].get("gen") == gen
+            assert seen2[-1].get("text") == "元気？"
+            ws1.send_json({"type": "playback_done", "gen": gen})
+            time.sleep(0.15)
+            assert sess.get_state() == "speaking"
+            ws2.send_json({"type": "playback_done", "gen": gen})
+            assert ws2.receive_json() == {"type": "state", "value": "listening"}
+            assert ws1.receive_json() == {"type": "state", "value": "listening"}
+
+
+def test_detach_does_not_prune_client_connected_during_cancel(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_conv_store", lambda: None)
+    sess = server.Session()
+
+    class StubConn:
+        def __init__(self, cid):
+            self.id = cid
+            self.loop = self
+            self.q = self
+            self.sender_task = None
+            self.sent = []
+
+        def is_closed(self):
+            return False
+
+        def call_soon_threadsafe(self, fn, arg):
+            fn(arg)
+
+        def put_nowait(self, msg):
+            self.sent.append(msg)
+
+    class SlowCancel:
+        def __init__(self):
+            self.cancel_called = False
+            self.release = None
+
+        def cancel(self):
+            self.cancel_called = True
+
+        def __await__(self):
+            return self.release.wait().__await__()
+
+    a = StubConn(1)
+    b = StubConn(2)
+    c = StubConn(3)
+    slow = SlowCancel()
+    b.sender_task = slow
+    with sess._clients_lock:
+        sess.clients[1] = a
+        sess.clients[2] = b
+    with sess._state_lock:
+        sess.state = "speaking"
+        sess._gen = 1
+    sess.emit(
+        {"type": "say", "gen": 1, "url": "/audio/x.wav", "text": "やあ。"},
+        log=False,
+    )
+    for conn in (a, b, c):
+        conn.sent.clear()
+
+    async def scenario():
+        slow.release = asyncio.Event()
+        task = asyncio.create_task(sess.detach(2))
+        for _ in range(100):
+            if slow.cancel_called:
+                break
+            await asyncio.sleep(0)
+        assert slow.cancel_called
+        with sess._clients_lock:
+            sess.clients[3] = c
+        sess.emit(
+            {"type": "say", "gen": 1, "url": "/audio/x.wav", "text": "やあ。"},
+            log=False,
+        )
+        for conn in (a, c):
+            conn.sent.clear()
+        slow.release.set()
+        await task
+        assert sess.get_state() == "speaking"
+        assert sess._playback_pending.get(1) == {1, 3}
+        sess._handle_json(json.dumps({"type": "playback_done", "gen": 1}), 1)
+        assert sess.get_state() == "speaking"
+        assert not [m for m in c.sent if m.get("type") == "state"]
+        sess._handle_json(json.dumps({"type": "playback_done", "gen": 1}), 3)
+        assert sess.get_state() == "listening"
+        assert {"type": "state", "value": "listening"} in c.sent
+        assert {"type": "state", "value": "listening"} in a.sent
+
+    asyncio.run(scenario())

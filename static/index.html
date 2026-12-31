@@ -328,6 +328,7 @@
   const LOG_MAX = 300;
   const LOG_KINDS = new Set(["user", "assistant", "bc", "error"]);
   const logRows = [];
+  let convSeq = 0;
   function saveLog() {
     try {
       localStorage.setItem(LOG_KEY, JSON.stringify(logRows.map((r) => r.entry)));
@@ -404,10 +405,15 @@
           parts.push({ text: p.text });
         }
       }
-      return parts.length ? { kind: e.kind, parts } : null;
+      if (!parts.length) return null;
+      const entry = { kind: e.kind, parts };
+      if (typeof e.seq === "number") entry.seq = e.seq;
+      return entry;
     }
     if (typeof e.text !== "string") return null;
-    return { kind: e.kind, text: e.text };
+    const entry = { kind: e.kind, text: e.text };
+    if (typeof e.seq === "number") entry.seq = e.seq;
+    return entry;
   }
   function restoreLog() {
     let raw = null;
@@ -416,15 +422,48 @@
     let parsed;
     try { parsed = JSON.parse(raw); } catch (_) { return; }
     if (!Array.isArray(parsed)) return;
+    let maxSeq = 0;
     for (const item of parsed.slice(-LOG_MAX)) {
       const entry = normalizeEntry(item);
       if (!entry) continue;
+      if (typeof entry.seq === "number" && entry.seq > maxSeq) maxSeq = entry.seq;
       const el = entry.parts ? createPartsLine(entry.kind, entry.parts) : createLogLine(entry.kind, entry.text);
       $log.appendChild(el);
       logRows.push({ entry, el });
     }
     while (logRows.length > LOG_MAX) logRows.shift().el.remove();
+    convSeq = maxSeq;
     scrollLogToEnd();
+  }
+  function applyConversation(entries, state) {
+    clearPartial();
+    while ($log.firstChild) $log.removeChild($log.firstChild);
+    logRows.length = 0;
+    let maxSeq = 0;
+    const list = Array.isArray(entries) ? entries : [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      if (typeof item.kind !== "string" || !LOG_KINDS.has(item.kind)) continue;
+      if (typeof item.text !== "string") continue;
+      const text = item.kind === "user"
+        ? "あなた: " + item.text
+        : item.kind === "assistant"
+        ? assistantPrefix() + item.text
+        : item.text;
+      const el = createLogLine(item.kind, text);
+      $log.appendChild(el);
+      const entry = { kind: item.kind, text };
+      if (typeof item.seq === "number") {
+        entry.seq = item.seq;
+        if (item.seq > maxSeq) maxSeq = item.seq;
+      }
+      logRows.push({ entry, el });
+    }
+    convSeq = maxSeq;
+    while (logRows.length > LOG_MAX) logRows.shift().el.remove();
+    saveLog();
+    scrollLogToEnd();
+    if (typeof state === "string" && state) setState(state);
   }
   restoreLog();
   setAssistantName(assistantName);
@@ -876,9 +915,10 @@
     });
   }
 
-  function addLine(kind, text) {
+  function addLine(kind, text, seq) {
     const stick = nearLogBottom();
     const entry = { kind, text };
+    if (typeof seq === "number") entry.seq = seq;
     const div = createLogLine(kind, text);
     $log.appendChild(div);
     pushLogRow(entry, div);
@@ -948,9 +988,9 @@
     updatePartialText(value);
     if (stick) scrollLogToEnd();
   }
-  function finalizePartial(text) {
+  function finalizePartial(text, seq) {
     const value = String(text || "");
-    if (!partialEl) { addLine("user", "あなた: " + value); return; }
+    if (!partialEl) { addLine("user", "あなた: " + value, seq); return; }
     const stick = nearLogBottom();
     const el = partialEl.el;
     updatePartialText(value);
@@ -966,7 +1006,9 @@
       }
     }
     partialEl = null;
-    pushLogRow({ kind: "user", parts }, el);
+    const entry = { kind: "user", parts };
+    if (typeof seq === "number") entry.seq = seq;
+    pushLogRow(entry, el);
     if (stick) scrollLogToEnd();
   }
   function addPartialChip(msg) {
@@ -1371,16 +1413,14 @@
   }
 
   function stopSession() {
-    const old = ws;
-    if (old && old.readyState === WebSocket.OPEN) {
-      try { old.send(JSON.stringify({ type: "stop" })); } catch (_) {}
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify({ type: "stop" })); } catch (_) {}
     }
     cleanupAudio();
-    ws = null;
-    if (old) { try { old.close(); } catch (_) {} }
     setState("idle");
     $toggle.textContent = "会話を始める";
     $toggle.classList.remove("stop");
+    $toggle.disabled = false;
   }
 
   function connectSocket() {
@@ -1389,19 +1429,50 @@
     const sock = new WebSocket(proto + "//" + location.host + "/ws");
     ws = sock;
     sock.binaryType = "arraybuffer";
+    sock.onopen = () => {
+      if (sock === ws) {
+        try { sock.send(JSON.stringify({ type: "sync" })); } catch (_) {}
+      }
+    };
     sock.onmessage = (e) => {
       if (sock !== ws) return;
       let msg;
       try { msg = JSON.parse(e.data); } catch (_) { return; }
-      if (msg.type === "state") setState(msg.value);
+      if (msg.type === "conversation") applyConversation(msg.log || [], msg.state);
+      else if (msg.type === "capture_revoked") {
+        if (capturing) {
+          cleanupAudio();
+          $toggle.textContent = "会話を始める";
+          $toggle.classList.remove("stop");
+          $toggle.disabled = false;
+        }
+      }
+      else if (msg.type === "state") {
+        if (msg.value === "idle") stopPlaybackLocal();
+        setState(msg.value);
+      }
       else if (msg.type === "flush") {
         stopPlaybackLocal();
         if (!msg.silent) addLine("bc", "（割り込み）");
       }
       else if (msg.type === "partial_text") setPartial(msg.text || "");
-      else if (msg.type === "user_text") finalizePartial(msg.text || "");
+      else if (msg.type === "user_text") {
+        const seq = typeof msg.seq === "number" ? msg.seq : null;
+        if (seq === null || seq > convSeq) {
+          finalizePartial(msg.text || "", seq === null ? undefined : seq);
+          if (seq !== null) convSeq = Math.max(convSeq, seq);
+        }
+      }
       else if (msg.type === "assistant_text") {
-        if (msg.append) {
+        const hasSeq = typeof msg.seq === "number";
+        const seq = hasSeq ? msg.seq : null;
+        if (!msg.append) {
+          if (!hasSeq) addLine("assistant", assistantPrefix() + msg.text);
+          else if (seq > convSeq) {
+            addLine("assistant", assistantPrefix() + msg.text, seq);
+            convSeq = Math.max(convSeq, seq);
+          }
+        } else if (!hasSeq) {
           let last = null;
           for (let i = logRows.length - 1; i >= 0; i--) {
             if (logRows[i].entry.kind === "assistant" && typeof logRows[i].entry.text === "string") {
@@ -1414,13 +1485,49 @@
             last.entry.text += msg.text;
             saveLog();
           } else addLine("assistant", assistantPrefix() + msg.text);
-        } else addLine("assistant", assistantPrefix() + msg.text);
+        } else {
+          let row = null;
+          for (let i = logRows.length - 1; i >= 0; i--) {
+            const e = logRows[i].entry;
+            if (e.kind === "assistant" && e.seq === seq && typeof e.text === "string") {
+              row = logRows[i];
+              break;
+            }
+          }
+          if (row) {
+            const prefix = assistantPrefix();
+            const rawLen = row.entry.text.startsWith(prefix)
+              ? row.entry.text.length - prefix.length
+              : row.entry.text.length;
+            if (typeof msg.offset === "number" && msg.offset > rawLen) {
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                try { ws.send(JSON.stringify({ type: "sync" })); } catch (_) {}
+              }
+            } else {
+              const off = typeof msg.offset === "number" ? msg.offset : rawLen;
+              if (rawLen - off < msg.text.length) {
+                const suffix = msg.text.slice(rawLen - off);
+                row.el.textContent += suffix;
+                row.entry.text += suffix;
+                saveLog();
+              }
+            }
+            convSeq = Math.max(convSeq, seq);
+          } else if (seq > convSeq) {
+            addLine("assistant", assistantPrefix() + msg.text, seq);
+            convSeq = Math.max(convSeq, seq);
+          }
+        }
       }
       else if (msg.type === "bc") {
-        const bcLabel = msg.text || msg.name || msg.code || "";
-        if (!addPartialChip(msg)) addLine("bc", "（あいづち: " + bcLabel + "）");
-        if (avatarStage) avatarStage.playMotion("nod");
-        if (msg.clip) enqueue(msg.clip, "bc");
+        const seq = typeof msg.seq === "number" ? msg.seq : null;
+        if (seq === null || seq > convSeq) {
+          if (seq !== null) convSeq = Math.max(convSeq, seq);
+          const bcLabel = msg.text || msg.name || msg.code || "";
+          if (!addPartialChip(msg)) addLine("bc", "（あいづち: " + bcLabel + "）", seq === null ? undefined : seq);
+          if (avatarStage) avatarStage.playMotion("nod");
+          if (msg.clip) enqueue(msg.clip, "bc");
+        }
       } else if (msg.type === "say") {
         if (msg.url) enqueue(msg.url, "say", msg.gen);
       } else if (msg.type === "emotion") {
@@ -1431,6 +1538,11 @@
         handleAgentLog(msg);
       } else if (msg.type === "error") {
         clearPartial();
+        const seq = typeof msg.seq === "number" ? msg.seq : null;
+        if (seq === null || seq > convSeq) {
+          if (seq !== null) convSeq = Math.max(convSeq, seq);
+          addLine("error", msg.message || "エラーが発生したよ", seq === null ? undefined : seq);
+        }
         showToast(msg.message || "エラーが発生したよ");
       }
     };
@@ -1447,9 +1559,7 @@
         $toggle.textContent = "会話を始める";
         $toggle.classList.remove("stop");
         $toggle.disabled = false;
-        const closeMsg = ev && ev.code === 4001
-          ? "別のタブで会話が始まりました"
-          : ev && ev.code === 1008
+        const closeMsg = ev && ev.code === 1008
           ? "このページからは接続できません（Origin拒否）"
           : "";
         if (closeMsg) {
@@ -1557,6 +1667,7 @@
     if (capturing) stopSession();
     else startSession();
   });
+  connectSocket();
 })();
 </script>
 </body>

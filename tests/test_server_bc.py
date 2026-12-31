@@ -307,17 +307,19 @@ def test_bad_origin_rejected_before_engine_load(monkeypatch, tmp_path):
             ws.receive_json()
 
 
-def test_new_connection_evicts_old_with_4001(monkeypatch, tmp_path):
+def test_new_connection_shares_session_without_evicting(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws1:
         _start(ws1)
         with client.websocket_connect("/ws") as ws2:
-            _start(ws2)
-            with pytest.raises(WebSocketDisconnect) as ei:
-                while True:
-                    ws1.receive_json()
-            assert ei.value.code == 4001
+            ws2.send_json({"type": "start"})
+            # 旧クライアントは切断されず、マイク所有権の移動だけが通知される
+            assert ws1.receive_json() == {"type": "capture_revoked"}
+            # 両方接続したまま、共有状態が両方へ配信される
+            ws2.send_json({"type": "stop"})
+            assert ws1.receive_json() == {"type": "state", "value": "idle"}
+            assert ws2.receive_json() == {"type": "state", "value": "idle"}
 
 
 def test_out_of_range_bc_code_skipped(monkeypatch, tmp_path):
@@ -360,9 +362,9 @@ def test_new_session_starts_after_old_cleanup(monkeypatch, tmp_path):
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws1:
         _start(ws1)
-        with client.websocket_connect("/ws") as ws2:
-            _start(ws2)
-            assert events == ["create_0", "close_start_0", "close_end_0", "create_1"]
+    with client.websocket_connect("/ws") as ws2:
+        _start(ws2)
+        assert events == ["create_0", "close_start_0", "close_end_0", "create_1"]
 
 
 def _send_turn(ws):
@@ -477,7 +479,9 @@ def test_short_noise_during_speaking_does_not_barge_in(monkeypatch, tmp_path):
         ws.send_bytes(_zero())
         time.sleep(0.2)
         msgs = _drain_until_idle(ws)
-    assert not [m for m in msgs if m.get("type") == "flush"]
+    assert not [
+        m for m in msgs if m.get("type") == "flush" and not m.get("silent")
+    ]
     assert not [m for m in msgs if m == {"type": "state", "value": "listening"}]
 
 
@@ -517,7 +521,9 @@ def test_bargein_during_thinking_does_not_interrupt_old_reply(monkeypatch, tmp_p
             if m.get("type") == "say":
                 break
         msgs += _drain_until_idle(ws)
-    assert not [m for m in msgs if m.get("type") == "flush"]
+    assert not [
+        m for m in msgs if m.get("type") == "flush" and not m.get("silent")
+    ]
     assert not [m for m in msgs if m == {"type": "state", "value": "listening"}]
     assert [m for m in msgs if m.get("type") == "assistant_text" and m.get("text") == "古い返答"]
     assert [m for m in msgs if m.get("type") == "say"]
