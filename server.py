@@ -4304,7 +4304,8 @@ class Session:
                     msg["latency_ms"] = round((time.monotonic() - t_arrival) * 1000.0, 2)
                 try:
                     await conn.ws.send_json(msg)
-                except Exception:
+                except Exception as exc:
+                    LOG.warning("ws send failed cid=%s type=%s: %s", conn.id, msg.get("type"), type(exc).__name__)
                     try:
                         await conn.ws.close()
                     except Exception:
