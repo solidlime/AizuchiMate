@@ -211,6 +211,7 @@ Get-Process speech -ErrorAction SilentlyContinue | Stop-Process -Force
 | `AIZUCHI_STT_PRELOAD` | `1` | `0` でサーバ startup 時の STT ワーカー preload を無効化 |
 | `AIZUCHI_MAAI_PRELOAD` | `1` | `0` でサーバ startup 時の共有 MaAI BC エンジン preload を無効化 |
 | `AIZUCHI_TTS_PRELOAD` | `1` | `0` でサーバ startup 時の TTS ワーカー preload を無効化 |
+| `AIZUCHI_ACTING_PRELOAD` | `1` | `0` でサーバ startup 時の演技タグワーカー warmup を無効化 |
 | `AVATAR_DIR` | `vendor/avatar` | アバター配信ルート (`/api/chat/{persona}/avatar/manifest`, `/api/chat/{persona}/avatar/files/{path}`) が読むルートディレクトリ |
 
 サーバ startup 時は STT に加え、共有 MaAI BC エンジンと TTS ワーカーがバックグラウンドで先読みされる (uvicorn は即座に listen し、初回セッションのロード待ちを避ける)。BC エンジンはプロセス全体で 1 個をセッション間で `reset()` して使い回す。
@@ -317,8 +318,23 @@ API キーは `auth.json` から実行時に読み、コード・ログ・README
 
 ## 設定 API と UI 通知
 
-- `GET /api/settings` は `{"assistant_name": "..."}`（未保存は既定「ヘルタ」）を返す。`POST /api/settings` は JSON `{"assistant_name": "..."}` を受け付け、1〜30文字・制御文字禁止・trim 後に `data/settings.json` へアトミック保存する（空/不正は 400）。
+- `GET /api/settings` は `{"assistant_name": "...", "acting_tags": true, "acting_available": true}`（未保存の名前は既定「ヘルタ」、`acting_tags` 既定 true、`acting_available` は `.venv-acting/Scripts/python.exe` と `scripts/acting_worker.py` の存在）を返す。`POST /api/settings` は部分更新で、`assistant_name`（str・1〜30文字・制御文字禁止・trim）と `acting_tags`（bool 必須）のどちらか/両方を受け付け、`data/settings.json` へアトミック保存して GET と同じフル payload を返す（空/不正・どちらも無しは 400）。
 - UI は設定パネル（歯車）でアシスタント名を編集でき、assistant 行ラベル・ログ復元ラベル・タブ title に反映する。エラーと接続/マイク障害はトースト（右上固定・5秒自動消滅・複数可・role=status/aria-live・音声なし）で表示し、成功トーストは中立色、エラーは赤の別スタイル。LLM/ストリーム失敗時は assistant_text/say を出さず WS `{"type":"error","message":"応答の生成に失敗した"}` を emit し、JSONL に `kind:"error"` を記録する。
+
+## 演技タグ（音響監督 / irodori-acting）
+
+- 対象バックエンドは irodori 系（`irodori-v5` / `irodori-cpu` / `irodori`）のみ。`chibi-tts` / `stub` や `acting_tags` OFF では素の文で合成する。
+- 合成前にだけ演技タグを付与し、WS の `assistant_text` / `say.text`・履歴・ログには素の文を出す。ターン内の各文は直前の文を `context` に使い、最初の文はユーザー発話を `context` にする（report 発話は context 空）。
+- 失敗（python 不在・プロセス死亡・タイムアウト・error 応答・例外）時は None 扱いで素の文にフォールバックし、ワーカーは次回再起動する。例外は外へ出さない。
+- ワーカー: `scripts/acting_worker.py` を専用 venv `.venv-acting` の Python で常駐起動。stdout は JSONL プロトコル専用、ログは stderr。
+  - stdin: `{"id": "<str>", "text": "<str>", "context": "<str|null>"}`（1行1リクエスト、context が空/None なら `predict(text)` のみ）
+  - stdout: 起動完了で `{"ready": true}`、応答は `{"id": ..., "tagged": "<str>"}` または `{"id": ..., "error": "<str>"}`。predict の例外は error 応答にして継続、stdin EOF で終了。
+- サーバ startup 時は演技タグワーカーをバックグラウンドで warmup する（モデルロードのみ、tag は送らない）。pytest 実行中、`acting_available()` が False、`acting_tags` OFF、irodori 系以外のバックエンド選択中、`AIZUCHI_ACTING_PRELOAD=0` ではスキップする。
+- 環境変数: `ACTING_TAGGER_PYTHON`（既定 `ROOT/.venv-acting/Scripts/python.exe`）、`ACTING_TIMEOUT_SEC`（既定 15 秒、1リクエスト応答待ちの上限）、`ACTING_READY_TIMEOUT_SEC`（既定 60 秒、起動・モデルロードの ready 待ち上限）。`ACTING_RETRY_COOLDOWN_SEC`（既定 30 秒、失敗後の再試行を抑止するクールダウン）。
+
+```powershell
+'{"id":"1","text":"本当に？","context":""}' | .venv-acting\Scripts\python.exe scripts\acting_worker.py
+```
 
 ## TTS / 音声モデル切替 API
 

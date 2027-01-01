@@ -22,6 +22,7 @@
 - **LLM**: LiteLLM（OpenAI 互換）の SSE ストリーミング。文単位で TTS を開始するので初声が速い
 - **TTS**: speech.cpp 常駐ワーカー `irodori-tts-v5-mf:q8_0`（Irodori-TTS v5-Small-MF, 48kHz）＋参照音声 `herta.wav` による声クローン
 - **TTS バックエンド**: `irodori-v5`（speech.cpp）/ `irodori-cpu` / `chibi-tts` / `stub` を設定パネルまたは `POST /api/tts/backend` で切替（`chibi-tts` は固定音声 yamato/mio）。`irodori`（Python 版）は環境変数 `TTS_BACKEND=irodori` 専用
+- **演技タグ（音響監督）**: `irodori-acting` 常駐ワーカーが文へ `[excited]` 等の演技タグを自動付与し、irodori 系バックエンドの合成テキストにだけ渡す（表示・履歴は素の文のまま）。ON/OFF は設定パネルまたは `POST /api/settings` の `acting_tags`（既定 ON）。有効化には専用 venv `.venv-acting`（`pip install irodori-acting`）が必要で、未導入・OFF・失敗時は素の文で合成する
 - **コンテキスト圧縮**: pi/ACP 方式の要約ベース圧縮（`aizuchi/compact.py`）
 - **音声モデル管理**: 参照 WAV の検証と `speech voice` によるボイスファイル生成・切替（設定パネル / `GET /api/voices`・`POST /api/voices/active`・`POST /api/voices/generate`）
 
@@ -67,6 +68,7 @@ server.py（FastAPI）
 | `aizuchi/nous.py` | Nous persona / 記憶検索 |
 | `aizuchi/stt.py` | STT バックエンド（speech.cpp worker / faster-whisper） |
 | `aizuchi/tts.py` | TTS バックエンド群と文分割 |
+| `aizuchi/acting.py` | 演技タグ付けクライアント（`scripts/acting_worker.py` 常駐ワーカー） |
 | `aizuchi/subagent.py` | pi CLI RPC サブエージェント、プール |
 | `aizuchi/task_store.py` | タスク状態の永続化・検索・依存関係 |
 | `aizuchi/compact.py` | 会話履歴の圧縮（要約） |
@@ -88,7 +90,7 @@ server.py（FastAPI）
   - `vap-nod_mimi_state_dict_erica_12.5hz_20000msec.pt`
 - **文脈 BC モデル**（`vendor/modernbert_aizuchi/`, gitignore）: `aizuchi.int8.onnx`, `tokenizer.json`, `labels.json`（`sakasegawa/modernbert-ja-70m-aizuchi`, MIT）
 - **声クローン参照 WAV**: `%LOCALAPPDATA%\speech.cpp\models\herta.wav`
-- 任意: **pi CLI**（サブエージェント利用時）、GPU（TTS/STT ワーカーは既定 `--device gpu`）
+- 任意: **pi CLI**（サブエージェント利用時）、GPU（TTS/STT ワーカーは既定 `--device gpu`）、**演技タグ**（`.venv-acting` に `irodori-acting`。無い場合は素の文で合成）
 
 ## セットアップ
 
@@ -129,7 +131,7 @@ $p.Id | Out-File -Encoding ascii logs/server.pid
 | `BC_TEXT` | `1` | `0` で文脈 BC と部分 STT を無効化 |
 | `AIZUCHI_NOUS_ENABLED` | `1` | `0` で Nous 連携を無効化 |
 
-- アシスタント表示名は UI の設定パネル、または `GET/POST /api/settings`（`data/settings.json` に保存）
+- アシスタント表示名は UI の設定パネル、または `GET/POST /api/settings`（`data/settings.json` に保存）。同 API の `acting_tags` で演技タグの ON/OFF を切替（詳細は REFERENCE）
 - TTS バックエンドは設定パネルまたは `POST /api/tts/backend`（`data/settings.json` の `tts_backend` が `TTS_BACKEND` より優先）、音声モデルは設定パネルまたは `/api/voices*`（詳細は REFERENCE）
 - 会話ログは `data/sessions/voice-*.jsonl` に全イベントを保存（gitignore）
 - 音声クリップは `clips/C1..C16.wav`（`scripts/make_bc_clips.py` で再生成可能）

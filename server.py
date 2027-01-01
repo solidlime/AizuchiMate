@@ -36,6 +36,7 @@ from aizuchi.audio import (
     rms,
 )
 from aizuchi import nous, task_store, voices
+from aizuchi.acting import acting_available, close_acting_tagger, get_acting_tagger
 from aizuchi.compact import history_tokens, maybe_compact
 from aizuchi.maai_bc import BcGate, MaaiBcEngine, interpret_to_bc
 from aizuchi.text_bc import (
@@ -121,27 +122,57 @@ def get_assistant_name() -> str:
     return DEFAULT_ASSISTANT_NAME
 
 
+def get_acting_tags_enabled() -> bool:
+    raw = _load_settings().get("acting_tags")
+    return raw if isinstance(raw, bool) else True
+
+
+def _settings_payload() -> dict:
+    return {
+        "assistant_name": get_assistant_name(),
+        "acting_tags": get_acting_tags_enabled(),
+        "acting_available": acting_available(),
+    }
+
+
 @app.get("/api/settings")
 async def get_settings():
-    return {"assistant_name": get_assistant_name()}
+    return _settings_payload()
 
 
 @app.post("/api/settings")
 async def post_settings(payload: dict):
-    raw = payload.get("assistant_name") if isinstance(payload, dict) else None
-    if not isinstance(raw, str):
-        raise HTTPException(status_code=400, detail="assistant_name must be a string")
-    name = raw.strip()
-    if not 1 <= len(name) <= 30 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
-        raise HTTPException(status_code=400, detail="assistant_name invalid")
+    if not isinstance(payload, dict):
+        payload = {}
+    has_name = "assistant_name" in payload
+    has_acting = "acting_tags" in payload
+    if not has_name and not has_acting:
+        raise HTTPException(status_code=400, detail="assistant_name or acting_tags is required")
+    name = None
+    if has_name:
+        raw = payload.get("assistant_name")
+        if not isinstance(raw, str):
+            raise HTTPException(status_code=400, detail="assistant_name must be a string")
+        name = raw.strip()
+        if not 1 <= len(name) <= 30 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+            raise HTTPException(status_code=400, detail="assistant_name invalid")
+    acting_tags = None
+    if has_acting:
+        raw_acting = payload.get("acting_tags")
+        if not isinstance(raw_acting, bool):
+            raise HTTPException(status_code=400, detail="acting_tags must be a boolean")
+        acting_tags = raw_acting
     with _settings_lock:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         data = _load_settings()
-        data["assistant_name"] = name
+        if name is not None:
+            data["assistant_name"] = name
+        if acting_tags is not None:
+            data["acting_tags"] = acting_tags
         tmp = SETTINGS_PATH.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         tmp.replace(SETTINGS_PATH)
-    return {"assistant_name": name}
+    return _settings_payload()
 
 
 @app.get("/")
@@ -1577,6 +1608,83 @@ def synthesize_speech(text: str) -> Path:
         return tts.synth(text)
     finally:
         _release_tts(tts)
+
+
+_ACTING_BACKENDS = ("irodori", "irodori-v5", "irodori-cpu")
+
+
+def _acting_backend_supported() -> bool:
+    active = _tts_current_backend if _tts is not None and _tts_current_backend else _active_tts_backend_id()
+    return active in _ACTING_BACKENDS
+
+
+_ACTING_DELIVERY = frozenset(
+    [
+        "calm", "warm", "gentle", "bright", "excited", "amused", "playful",
+        "surprised", "worried", "relieved", "reassuring", "hesitant", "shy", "sad",
+        "apologetic", "frustrated", "angry", "firm", "serious", "urgent", "weary",
+        "intimate", "breathy", "teasing", "tender",
+    ]
+)
+_ACTING_EVENT = frozenset(
+    [
+        "soft inhale", "soft exhale", "soft sigh", "quick gasp", "brief pause",
+        "soft chuckle", "shaky exhale", "soft breathy giggle", "soft breathy exhale",
+        "kissing sound",
+    ]
+)
+_ACTING_SCOPE = frozenset(["soft", "whisper", "slow", "fast", "forceful", "emphasis", "stress"])
+_ACTING_TAG_RE = re.compile(r"\[([^\[\]\r\n]+)\]|<(/?)([a-z]+)>")
+
+
+def _is_acting_tag_body(body: str) -> bool:
+    if body.strip() in _ACTING_EVENT:
+        return True
+    parts = [part.strip() for part in body.split(",")]
+    if not (1 <= len(parts) <= 2) or len(set(parts)) != len(parts):
+        return False
+    return set(parts).issubset(_ACTING_DELIVERY)
+
+
+def _strip_acting_tags(text: str) -> str:
+    if not text:
+        return text
+
+    def _repl(match: re.Match) -> str:
+        if match.group(1) is not None:
+            return "" if _is_acting_tag_body(match.group(1)) else match.group(0)
+        if match.group(3) in _ACTING_SCOPE:
+            return ""
+        return match.group(0)
+
+    cleaned = _ACTING_TAG_RE.sub(_repl, text)
+    if cleaned == text:
+        return text
+    return cleaned.strip()
+
+
+def _keep_llm_acting_tags() -> bool:
+    return get_acting_tags_enabled() and acting_available() and _acting_backend_supported()
+
+
+def _speak_text_for_tts(text: str, context: str = "") -> str:
+    """Add acting tags for synthesis only; plain text on OFF/unsupported/failure."""
+    if not text or not get_acting_tags_enabled() or not acting_available() or not _acting_backend_supported():
+        return text
+    if any(ch in text for ch in "[]<>"):
+        return text
+    try:
+        tagged = get_acting_tagger().tag(text, context or "")
+    except Exception as exc:
+        LOG.warning("acting tag failed, using plain text: %s", exc)
+        return text
+    return tagged or text
+
+
+def _tts_text_for_chunk(raw: str, display: str, prev_text: str = "") -> str:
+    if raw != display and _keep_llm_acting_tags():
+        return raw
+    return _speak_text_for_tts(display, prev_text)
 
 
 def _swap_tts(new_tts, backend_id: str | None = None):
@@ -3636,7 +3744,15 @@ class Session:
             history_snapshot = self._auto_compact_history(gen)
             stream = generate_reply_stream(history_snapshot, report_text)
             try:
+                carry = ""
                 for chunk in stream:
+                    combined = carry + chunk
+                    display = _strip_acting_tags(combined)
+                    if not display:
+                        carry = combined
+                        continue
+                    raw = combined
+                    carry = ""
                     with self._state_lock:
                         if self._closed or self._stop.is_set():
                             break
@@ -3651,16 +3767,17 @@ class Session:
                                 requeued = True
                                 break
                             t_llm = time.monotonic()
-                            self.emit({"type": "assistant_text", "text": chunk})
+                            self.emit({"type": "assistant_text", "text": display})
                             emitted = True
                             if self._apply_state_locked("speaking"):
                                 self.emit({"type": "state", "value": "speaking"})
                         else:
                             self.emit(
-                                {"type": "assistant_text", "text": chunk, "append": True}
+                                {"type": "assistant_text", "text": display, "append": True}
                             )
                     t_synth0 = time.monotonic()
-                    path = Path(synthesize_speech(chunk))
+                    tts_text = _tts_text_for_chunk(raw, display)
+                    path = Path(synthesize_speech(tts_text))
                     t_tts = time.monotonic()
                     with self._state_lock:
                         if (
@@ -3682,13 +3799,13 @@ class Session:
                             {
                                 "type": "say",
                                 "id": path.stem,
-                                "text": chunk,
+                                "text": display,
                                 "url": f"/audio/{path.name}",
                                 "timings": timings,
                                 "gen": gen if gen is not None else self._gen,
                             }
                         )
-                        spoken.append(chunk)
+                        spoken.append(display)
             finally:
                 close = getattr(stream, "close", None)
                 if close:
@@ -3698,6 +3815,8 @@ class Session:
                     if not self._closed and not self._stop.is_set():
                         self.report_q.put(rep)
                 return
+            if not spoken and carry.strip():
+                raise LLMGenerationError("acting-tag-only reply")
             if spoken:
                 acked = False
                 history_updated = False
@@ -3813,6 +3932,7 @@ class Session:
                     self.emit(user_msg)
                 speech_end = float(turn_ctx.get("t_speech_end", t_stt0))
                 spoken: list[str] = []
+                prev_text = user_text
                 delegations: list[dict] = []
                 emotions: list[str] = []
                 delegate_errors: list[str] = []
@@ -3830,7 +3950,15 @@ class Session:
                 else:
                     stream = generate_reply_stream(history_snapshot, user_text)
                 try:
+                    carry = ""
                     for chunk in stream:
+                        combined = carry + chunk
+                        display = _strip_acting_tags(combined)
+                        if not display:
+                            carry = combined
+                            continue
+                        raw = combined
+                        carry = ""
                         with self._state_lock:
                             if not self.active or (gen is not None and self._gen != gen):
                                 break
@@ -3838,19 +3966,21 @@ class Session:
                             if first:
                                 t_llm = time.monotonic()
                             if first:
-                                self.emit({"type": "assistant_text", "text": chunk})
+                                self.emit({"type": "assistant_text", "text": display})
                                 if self._apply_state_locked("speaking"):
                                     self.emit({"type": "state", "value": "speaking"})
                             else:
                                 self.emit(
                                     {
                                         "type": "assistant_text",
-                                        "text": chunk,
+                                        "text": display,
                                         "append": True,
                                     }
                                 )
                         t_synth0 = time.monotonic()
-                        path = Path(synthesize_speech(chunk))
+                        tts_text = _tts_text_for_chunk(raw, display, prev_text)
+                        path = Path(synthesize_speech(tts_text))
+                        prev_text = display
                         t_tts = time.monotonic()
                         with self._state_lock:
                             if not self.active or (gen is not None and self._gen != gen):
@@ -3876,13 +4006,13 @@ class Session:
                                 {
                                     "type": "say",
                                     "id": path.stem,
-                                    "text": chunk,
+                                    "text": display,
                                     "url": f"/audio/{path.name}",
                                     "timings": timings,
                                     "gen": gen if gen is not None else self._gen,
                                 }
                             )
-                            spoken.append(chunk)
+                            spoken.append(display)
                 finally:
                     close = getattr(stream, "close", None)
                     if close:
@@ -3934,32 +4064,37 @@ class Session:
                             [str(d.get("action") or "submit") for d in delegations],
                             [str(d.get("result") or "") for d in delegations if d.get("result")],
                         )
-                        with self._state_lock:
-                            if self.active and (gen is None or self._gen == gen):
-                                self.emit({"type": "assistant_text", "text": fallback})
-                                if self._apply_state_locked("speaking"):
-                                    self.emit({"type": "state", "value": "speaking"})
-                        t_f0 = time.monotonic()
-                        fpath = Path(synthesize_speech(fallback))
-                        t_f1 = time.monotonic()
-                        with self._state_lock:
-                            if not self.active or (gen is not None and self._gen != gen):
-                                pass
-                            else:
-                                self.emit(
-                                    {
-                                        "type": "say",
-                                        "id": fpath.stem,
-                                        "text": fallback,
-                                        "url": f"/audio/{fpath.name}",
-                                        "timings": {
-                                            "tts_ms": round((t_f1 - t_f0) * 1000.0, 1),
-                                            "total_ms": round((t_f1 - t_f0) * 1000.0, 1),
-                                        },
-                                        "gen": gen if gen is not None else self._gen,
-                                    }
-                                )
-                                spoken.append(fallback)
+                        fallback_display = _strip_acting_tags(fallback)
+                        if fallback_display:
+                            with self._state_lock:
+                                if self.active and (gen is None or self._gen == gen):
+                                    self.emit({"type": "assistant_text", "text": fallback_display})
+                                    if self._apply_state_locked("speaking"):
+                                        self.emit({"type": "state", "value": "speaking"})
+                            t_f0 = time.monotonic()
+                            ftts = _tts_text_for_chunk(fallback, fallback_display, prev_text)
+                            fpath = Path(synthesize_speech(ftts))
+                            t_f1 = time.monotonic()
+                            with self._state_lock:
+                                if not self.active or (gen is not None and self._gen != gen):
+                                    pass
+                                else:
+                                    self.emit(
+                                        {
+                                            "type": "say",
+                                            "id": fpath.stem,
+                                            "text": fallback_display,
+                                            "url": f"/audio/{fpath.name}",
+                                            "timings": {
+                                                "tts_ms": round((t_f1 - t_f0) * 1000.0, 1),
+                                                "total_ms": round((t_f1 - t_f0) * 1000.0, 1),
+                                            },
+                                            "gen": gen if gen is not None else self._gen,
+                                        }
+                                    )
+                                    spoken.append(fallback_display)
+                if not spoken and carry.strip():
+                    raise LLMGenerationError("acting-tag-only reply")
                 if spoken:
                     history_updated = False
                     with self._state_lock:
@@ -4595,6 +4730,24 @@ def _preload_stt() -> None:
         LOG.warning("STT preload failed: %s: %s", type(exc).__name__, exc)
 
 
+def _warmup_acting() -> None:
+    try:
+        get_acting_tagger().warmup()
+    except Exception as exc:
+        LOG.warning("acting preload failed: %s: %s", type(exc).__name__, exc)
+
+
+@app.on_event("startup")
+def _preload_acting() -> None:
+    # Load the acting-tag worker in the background when enabled so the first
+    # utterance skips the cold model load. Skipped under pytest.
+    if os.environ.get("AIZUCHI_ACTING_PRELOAD", "1") == "0" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    if not acting_available() or not get_acting_tags_enabled() or not _acting_backend_supported():
+        return
+    threading.Thread(target=_warmup_acting, daemon=True).start()
+
+
 @app.on_event("startup")
 def _preload_models() -> None:
     # Load the shared BC engine and TTS worker in the background so uvicorn
@@ -4656,6 +4809,10 @@ def _shutdown_workers() -> None:
     _close_quietly(engine)
     try:
         close_stt()
+    except Exception:
+        pass
+    try:
+        close_acting_tagger()
     except Exception:
         pass
 

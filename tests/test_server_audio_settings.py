@@ -521,16 +521,25 @@ def test_voice_generate_conflict_race_valueerror_maps_409(client, monkeypatch):
     assert r.status_code == 409
 
 
-def test_settings_post_preserves_tts_backend_setting(client):
+def test_settings_post_preserves_tts_backend_setting(client, monkeypatch):
+    monkeypatch.setattr(server, "acting_available", lambda: True)
     server.SETTINGS_PATH.write_text(json.dumps({"tts_backend": "stub"}), encoding="utf-8")
     r = client.post("/api/settings", json={"assistant_name": "  ハル  "})
     assert r.status_code == 200
-    assert r.json() == {"assistant_name": "ハル"}
+    assert r.json() == {
+        "assistant_name": "ハル",
+        "acting_tags": True,
+        "acting_available": True,
+    }
     assert json.loads(server.SETTINGS_PATH.read_text(encoding="utf-8")) == {
         "tts_backend": "stub",
         "assistant_name": "ハル",
     }
-    assert client.get("/api/settings").json() == {"assistant_name": "ハル"}
+    assert client.get("/api/settings").json() == {
+        "assistant_name": "ハル",
+        "acting_tags": True,
+        "acting_available": True,
+    }
 
 
 def test_ui_audio_settings_present_and_uses_textcontent():

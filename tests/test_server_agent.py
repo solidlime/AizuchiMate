@@ -2498,17 +2498,30 @@ def test_delegate_new_invalid_args_skipped(args_json, tmp_path, monkeypatch):
 def test_settings_api_get_post_persistence_and_validation(tmp_path, monkeypatch):
     settings_path = tmp_path / "settings.json"
     monkeypatch.setattr(server, "SETTINGS_PATH", settings_path)
+    monkeypatch.setattr(server, "acting_available", lambda: False)
     client = TestClient(server.app)
     r = client.get("/api/settings")
     assert r.status_code == 200
-    assert r.json() == {"assistant_name": "ヘルタ"}
+    assert r.json() == {
+        "assistant_name": "ヘルタ",
+        "acting_tags": True,
+        "acting_available": False,
+    }
     r = client.post("/api/settings", json={"assistant_name": "  ハル  "})
     assert r.status_code == 200
-    assert r.json() == {"assistant_name": "ハル"}
+    assert r.json() == {
+        "assistant_name": "ハル",
+        "acting_tags": True,
+        "acting_available": False,
+    }
     assert json.loads(settings_path.read_text(encoding="utf-8")) == {
         "assistant_name": "ハル"
     }
-    assert client.get("/api/settings").json() == {"assistant_name": "ハル"}
+    assert client.get("/api/settings").json() == {
+        "assistant_name": "ハル",
+        "acting_tags": True,
+        "acting_available": False,
+    }
     for body in [
         {"assistant_name": ""},
         {"assistant_name": "   "},
@@ -2835,3 +2848,28 @@ def test_handle_report_llm_failure_emits_error_only(tmp_path, monkeypatch):
     errs = [e for e in events if e.get("type") == "error"]
     assert len(errs) == 1
     assert errs[0] == {"type": "error", "message": "応答の生成に失敗した"}
+
+
+def test_report_tag_only_stream_emits_error_and_returns_listening(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "generate_reply_stream", lambda history, text: iter(["[amused]"]))
+    monkeypatch.setattr(
+        server, "synthesize_speech", lambda text: server.AUDIO_DIR / "test_say.wav"
+    )
+    sess = server.Session()
+    sess.active = True
+    sess.state = "listening"
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    rep = {
+        "id": "task-1",
+        "goal": "調べ物",
+        "ok": True,
+        "result": "結果",
+        "error": "",
+        "task": "調べ物",
+    }
+    sess._handle_report(rep)
+    assert not any(m.get("type") in ("assistant_text", "say") for m in emitted)
+    assert any(m.get("type") == "error" for m in emitted)
+    assert sess.state == "listening"

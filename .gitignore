@@ -1,4 +1,5 @@
 .venv/
+.venv-acting/
 __pycache__/
 *.pyc
 .pytest_cache/

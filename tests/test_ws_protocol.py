@@ -337,6 +337,117 @@ def test_text_input_turn_without_start(monkeypatch):
         assert ws.receive_json() == {"type": "state", "value": "idle"}
 
 
+def test_text_input_applies_acting_tags_only_to_tts(monkeypatch, tmp_path):
+    _setup(monkeypatch)
+    monkeypatch.setattr(server, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(server, "_tts", None)
+    monkeypatch.setattr(server, "_tts_current_backend", None)
+    monkeypatch.setattr(server, "_active_tts_backend_id", lambda: "irodori-v5")
+
+    class FakeTagger:
+        def __init__(self):
+            self.calls = []
+
+        def tag(self, text, context=""):
+            self.calls.append((text, context))
+            return "[excited]" + text
+
+    tagger = FakeTagger()
+    monkeypatch.setattr(server, "acting_available", lambda: True)
+    monkeypatch.setattr(server, "get_acting_tagger", lambda: tagger)
+    synth_texts = []
+
+    def fake_synth(text):
+        synth_texts.append(text)
+        return server.AUDIO_DIR / "test_say.wav"
+
+    monkeypatch.setattr(server, "synthesize_speech", fake_synth)
+    monkeypatch.setattr(server, "generate_reply_stream", lambda history, text: iter(["やあ。", "元気？"]))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        seen = []
+        while True:
+            msg = ws.receive_json()
+            seen.append(msg)
+            if msg.get("type") == "say" and len([m for m in seen if m.get("type") == "say"]) == 2:
+                break
+        says = [m for m in seen if m.get("type") == "say"]
+        assert [m["text"] for m in says] == ["やあ。", "元気？"]
+        assert synth_texts == ["[excited]やあ。", "[excited]元気？"]
+        assert tagger.calls == [("やあ。", "こんにちは"), ("元気？", "やあ。")]
+        assistant = "".join(m["text"] for m in seen if m.get("type") == "assistant_text")
+        assert assistant == "やあ。元気？"
+        ws.send_json({"type": "playback_done", "gen": says[-1]["gen"]})
+        ws.receive_json()
+        ws.send_json({"type": "stop"})
+        ws.receive_json()
+
+
+def test_text_input_strips_llm_acting_tags_from_display_but_keeps_for_tts(monkeypatch, tmp_path):
+    _setup(monkeypatch)
+    monkeypatch.setattr(server, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(server, "_tts", None)
+    monkeypatch.setattr(server, "_tts_current_backend", None)
+    monkeypatch.setattr(server, "_active_tts_backend_id", lambda: "irodori-v5")
+
+    class FakeTagger:
+        def __init__(self):
+            self.calls = []
+
+        def tag(self, text, context=""):
+            self.calls.append((text, context))
+            return "[excited]" + text
+
+    tagger = FakeTagger()
+    monkeypatch.setattr(server, "acting_available", lambda: True)
+    monkeypatch.setattr(server, "get_acting_tagger", lambda: tagger)
+    synth_texts = []
+
+    def fake_synth(text):
+        synth_texts.append(text)
+        return server.AUDIO_DIR / "test_say.wav"
+
+    monkeypatch.setattr(server, "synthesize_speech", fake_synth)
+    monkeypatch.setattr(
+        server,
+        "generate_reply_stream",
+        lambda history, text: iter(["[amused] 演技タグのテストだって？", "[amused] ", "元気？"]),
+    )
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        seen = []
+        while True:
+            msg = ws.receive_json()
+            seen.append(msg)
+            if msg.get("type") == "say" and len([m for m in seen if m.get("type") == "say"]) == 2:
+                break
+        says = [m for m in seen if m.get("type") == "say"]
+        assert [m["text"] for m in says] == ["演技タグのテストだって？", "元気？"]
+        assert synth_texts == ["[amused] 演技タグのテストだって？", "[amused] 元気？"]
+        assert tagger.calls == []
+        assistant = "".join(m["text"] for m in seen if m.get("type") == "assistant_text")
+        assert assistant == "演技タグのテストだって？元気？"
+        assert "[amused]" not in assistant
+        sess = server._current
+        assert sess is not None
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            with sess._state_lock:
+                if sess.history:
+                    break
+            time.sleep(0.02)
+        with sess._state_lock:
+            assistant_entries = [m["content"] for m in sess.history if m.get("role") == "assistant"]
+        assert assistant_entries == ["演技タグのテストだって？元気？"]
+        assert "[amused]" not in "".join(m["text"] for m in sess.conversation_log if m.get("kind") == "assistant")
+        ws.send_json({"type": "playback_done", "gen": says[-1]["gen"]})
+        ws.receive_json()
+        ws.send_json({"type": "stop"})
+        ws.receive_json()
+
+
 def test_text_input_ignores_empty_and_invalid(monkeypatch):
     import time
 
@@ -1139,3 +1250,84 @@ def test_detach_does_not_prune_client_connected_during_cancel(monkeypatch):
         assert {"type": "state", "value": "listening"} in a.sent
 
     asyncio.run(scenario())
+
+
+def _run_tagged_llm_turn(monkeypatch, tmp_path, backend, settings):
+    _setup(monkeypatch)
+    sp = tmp_path / "settings.json"
+    if settings is not None:
+        sp.write_text(json.dumps(settings), encoding="utf-8")
+    monkeypatch.setattr(server, "SETTINGS_PATH", sp)
+    monkeypatch.setattr(server, "_tts", None)
+    monkeypatch.setattr(server, "_tts_current_backend", None)
+    monkeypatch.setattr(server, "_active_tts_backend_id", lambda: backend)
+    monkeypatch.setattr(server, "acting_available", lambda: True)
+
+    class FakeTagger:
+        def __init__(self):
+            self.calls = []
+
+        def tag(self, text, context=""):
+            self.calls.append((text, context))
+            return "[excited]" + text
+
+    tagger = FakeTagger()
+    monkeypatch.setattr(server, "get_acting_tagger", lambda: tagger)
+    synth_texts = []
+
+    def fake_synth(text):
+        synth_texts.append(text)
+        return server.AUDIO_DIR / "test_say.wav"
+
+    monkeypatch.setattr(server, "synthesize_speech", fake_synth)
+    monkeypatch.setattr(
+        server,
+        "generate_reply_stream",
+        lambda history, text: iter(["[amused] やあ。"]),
+    )
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        seen = []
+        while True:
+            msg = ws.receive_json()
+            seen.append(msg)
+            if msg.get("type") == "say":
+                break
+        assert synth_texts == ["やあ。"]
+        assert "[amused]" not in synth_texts[0]
+        displayed = "".join(m["text"] for m in seen if m.get("type") == "assistant_text")
+        assert displayed == "やあ。"
+        say = [m for m in seen if m.get("type") == "say"][0]
+        ws.send_json({"type": "playback_done", "gen": say["gen"]})
+        ws.receive_json()
+        ws.send_json({"type": "stop"})
+        ws.receive_json()
+
+
+def test_llm_tags_not_passed_to_tts_when_acting_off(monkeypatch, tmp_path):
+    _run_tagged_llm_turn(monkeypatch, tmp_path, "irodori-v5", {"acting_tags": False})
+
+
+def test_llm_tags_not_passed_to_tts_on_unsupported_backend(monkeypatch, tmp_path):
+    _run_tagged_llm_turn(monkeypatch, tmp_path, "chibi-tts", None)
+
+
+def test_tag_only_stream_reports_error_and_returns_listening(monkeypatch, tmp_path):
+    _setup(monkeypatch)
+    monkeypatch.setattr(server, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(server, "generate_reply_stream", lambda history, text: iter(["[amused]"]))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "text_input", "text": "こんにちは"})
+        seen = []
+        for _ in range(20):
+            msg = ws.receive_json()
+            seen.append(msg)
+            if msg.get("type") == "state" and msg.get("value") == "listening":
+                break
+        assert not any(m.get("type") == "say" for m in seen)
+        assert any(m.get("type") == "error" for m in seen)
+        assert any(m.get("type") == "state" and m.get("value") == "listening" for m in seen)
+        ws.send_json({"type": "stop"})
+        ws.receive_json()

@@ -194,6 +194,11 @@
   <div id="settingsPanel" hidden>
     <label for="assistantName">アシスタント名</label>
     <input id="assistantName" type="text" maxlength="30" autocomplete="off">
+    <label class="inline-check" for="actingTags">
+      <input id="actingTags" type="checkbox" checked>
+      演技タグ（音響監督）
+    </label>
+    <span id="actingNote" hidden>未導入（.venv-acting が必要）</span>
     <button id="settingsSave" type="button">保存</button>
     <span id="settingsMsg" aria-live="polite"></span>
     <label for="ttsBackend">TTS バックエンド</label>
@@ -259,6 +264,8 @@
   const $settingsToggle = document.getElementById("settingsToggle");
   const $settingsPanel = document.getElementById("settingsPanel");
   const $assistantNameInput = document.getElementById("assistantName");
+  const $actingTags = document.getElementById("actingTags");
+  const $actingNote = document.getElementById("actingNote");
   const $settingsSave = document.getElementById("settingsSave");
   const $settingsMsg = document.getElementById("settingsMsg");
   const $ttsBackend = document.getElementById("ttsBackend");
@@ -474,6 +481,11 @@
       if (!res || !res.ok) return;
       const data = await res.json();
       if (data && typeof data.assistant_name === "string") setAssistantName(data.assistant_name);
+      if (data && typeof data.acting_tags === "boolean" && $actingTags) $actingTags.checked = data.acting_tags;
+      if (data && data.acting_available === false) {
+        if ($actingTags) $actingTags.disabled = true;
+        if ($actingNote) $actingNote.hidden = false;
+      }
     } catch (_) {
     } finally {
       if ($assistantNameInput) $assistantNameInput.value = assistantName;
@@ -488,16 +500,18 @@
     }
     try {
       if (typeof fetch !== "function") throw new Error("no fetch");
+      const body = { assistant_name: name };
+      if ($actingTags && !$actingTags.disabled) body.acting_tags = !!$actingTags.checked;
       const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ assistant_name: name }),
+        body: JSON.stringify(body),
       });
       if (!res || !res.ok) throw new Error("save failed");
       const data = await res.json();
       setAssistantName(data && data.assistant_name ? data.assistant_name : name);
       if ($settingsMsg) $settingsMsg.textContent = "保存した";
-      showToast("アシスタント名を保存した", "success");
+      showToast("設定を保存した", "success");
     } catch (_) {
       if ($settingsMsg) $settingsMsg.textContent = "保存に失敗した";
       showToast("設定の保存に失敗したよ");
