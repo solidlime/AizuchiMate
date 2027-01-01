@@ -316,6 +316,7 @@ class TaskStore:
         with self._lock:
             now = _now()
             count = 0
+            changed = False
             for t in self._data["tasks"]:
                 if t.get("status") == "pending":
                     t["status"] = "cancelled"
@@ -324,6 +325,32 @@ class TaskStore:
                     t["updated_at"] = now
                     t["finished_at"] = now
                     count += 1
+                    changed = True
+                elif not t.get("reported"):
+                    # A previous process finished it with no session left to report to.
+                    t["reported"] = True
+                    t["updated_at"] = now
+                    changed = True
+            if changed:
+                self._save()
+            return count
+
+    def ack_other_sessions(self, current_session_id: str) -> int:
+        cur = str(current_session_id or "")
+        if not cur:
+            return 0
+        with self._lock:
+            now = _now()
+            count = 0
+            for t in self._data["tasks"]:
+                sid = str(t.get("session_id") or "")
+                if not sid or sid == cur:
+                    continue
+                if t.get("status") == "pending" or t.get("reported"):
+                    continue
+                t["reported"] = True
+                t["updated_at"] = now
+                count += 1
             if count:
                 self._save()
             return count

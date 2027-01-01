@@ -132,6 +132,24 @@ def test_mark_stale_on_startup(tmp_path):
     assert rec_r is not None and rec_r["status"] == "cancelled"
 
 
+def test_mark_stale_on_startup_acks_unreported_finished(tmp_path):
+    path = tmp_path / "t.json"
+    store = TaskStore(path)
+    done = store.create("g", "t", 10, session_id="old")
+    store.mark_done(done, True, "ok")
+    timeout = store.create("g", "t", 10, session_id="old")
+    store.mark_done(timeout, False, "", "timeout")
+    failed = store.create("g", "t", 10, session_id="old")
+    store.mark_done(failed, False, "", "boom")
+    assert store.pending_brief()
+    assert store.mark_stale_on_startup() == 0
+    for tid in (done, timeout, failed):
+        assert store.get(tid)["reported"] is True
+    assert store.pending_brief() == ""
+    reloaded = TaskStore(path)
+    assert all(reloaded.get(tid)["reported"] is True for tid in (done, timeout, failed))
+
+
 def test_broken_json_recovers_to_empty_store(tmp_path):
     path = tmp_path / "t.json"
     path.write_text("{not json", encoding="utf-8")

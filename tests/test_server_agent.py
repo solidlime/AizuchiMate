@@ -1599,6 +1599,7 @@ def test_parallel_delegation_done_goals_do_not_cross(tmp_path, monkeypatch):
         ]
 
     _setup_ws(monkeypatch, fake_mgr, handler)
+    report_sess = server.Session()
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"type": "start"})
@@ -1631,13 +1632,13 @@ def test_parallel_delegation_done_goals_do_not_cross(tmp_path, monkeypatch):
         server, "synthesize_speech", lambda text: server.AUDIO_DIR / "test_say.wav"
     )
     for rep in reps:
-        sess = server.Session()
-        sess.active = True
-        sess.state = "listening"
-        monkeypatch.setattr(sess, "emit", lambda msg, log=True: None)
-        sess._handle_report(rep)
-        with sess._state_lock:
-            sess._stop.set()
+        report_sess.active = True
+        report_sess.state = "listening"
+        report_sess._stop.clear()
+        monkeypatch.setattr(report_sess, "emit", lambda msg, log=True: None)
+        report_sess._handle_report(rep)
+        with report_sess._state_lock:
+            report_sess._stop.set()
     assert "依頼: 株価" in prompts[0] and "株価結果" in prompts[0]
     assert "依頼: 天気" in prompts[1] and "天気結果" in prompts[1]
 
@@ -1898,7 +1899,7 @@ def test_ws_report_includes_task_id_and_auto_acks(tmp_path, monkeypatch):
         assert any("依頼ID: task-1" in c for c in report_msgs)
 
 
-def test_discarded_report_does_not_ack(tmp_path, monkeypatch):
+def test_discarded_report_acks_task(tmp_path, monkeypatch):
     _auth(tmp_path, monkeypatch)
     store = server.task_store.reset_task_store(tmp_path / "tasks.json")
     tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
@@ -1909,8 +1910,67 @@ def test_discarded_report_does_not_ack(tmp_path, monkeypatch):
     )
     sess._discard_reports()
     assert sess.report_q.empty()
-    assert store.get(tid)["reported"] is False
-    assert tid in store.pending_brief()
+    assert store.get(tid)["reported"] is True
+    assert tid not in store.pending_brief()
+
+
+def test_delegation_fallback_status_search_never_speaks_raw_dump():
+    raw = "- id=task-1 status=done result=**前提** hogehoge"
+    assert server._delegation_fallback(["status"], [raw]) == "状況を確認したよ。"
+    assert server._delegation_fallback(["search"], [raw]) == "検索したよ。"
+
+
+def test_new_session_acks_other_session_unreported(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    old_done = store.create(goal="旧", task="旧", timeout_sec=60.0, session_id="voice-old")
+    store.mark_done(old_done, ok=True, result="結果")
+    old_pending = store.create(
+        goal="旧待ち", task="旧待ち", timeout_sec=60.0, session_id="voice-old"
+    )
+    blank = store.create(goal="無所属", task="無所属", timeout_sec=60.0)
+    store.mark_done(blank, ok=True, result="結果")
+    server.Session()
+    assert store.get(old_done)["reported"] is True
+    assert store.get(old_pending)["reported"] is False
+    assert store.get(blank)["reported"] is False
+
+
+def test_closed_session_on_done_acks_task(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    fake_mgr = FakeManager()
+    _setup_ws(monkeypatch, fake_mgr, _report_handler("レポート。"))
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "state", "value": "listening"}
+        _send_utterance(ws)
+        _recv_until(
+            ws, lambda m: m.get("type") == "agent_task" and m.get("status") == "started"
+        )
+        sub = fake_mgr.submissions[0]
+        sess = server._current
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not sess._closed:
+        time.sleep(0.02)
+    assert sess._closed
+    sub["on_done"](
+        {
+            "ok": True,
+            "result": "close後結果",
+            "error": "",
+            "task": sub["task"],
+            "id": "task-1",
+        }
+    )
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not store.get("task-1")["reported"]:
+        time.sleep(0.02)
+    rec = store.get("task-1")
+    assert rec["status"] == "done"
+    assert rec["reported"] is True
+    assert store.pending_brief() == ""
 
 
 def _capture_llm_calls(tmp_path, monkeypatch):

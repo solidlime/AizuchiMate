@@ -954,15 +954,14 @@ def _delegate_search_text(query: str = "") -> str:
 
 
 def _delegation_fallback(actions: list[str], results: list[str] | None = None) -> str:
-    texts = [" ".join(str(r).split()) for r in (results or []) if str(r or "").strip()]
     if "compact_error" in actions:
         return "ごめん、会話の圧縮ができなかったよ。"
     if "error" in actions:
         return "ごめん、依頼を受け付けられなかったよ。"
     if "status" in actions:
-        return ("状況: " + texts[0][:200]) if texts else "状況を確認したよ。"
+        return "状況を確認したよ。"
     if "search" in actions:
-        return ("検索結果: " + texts[0][:200]) if texts else "検索したよ。"
+        return "検索したよ。"
     if "submit" in actions:
         return "任せて。"
     if "steer" in actions:
@@ -1009,7 +1008,6 @@ def generate_reply_stream(
         collected: list[dict] = []
         tool_results: dict[int, str] = {}
         action_kinds: list[str] = []
-        result_texts: list[str] = []
         got_content = False
         try:
             if use_tools:
@@ -1260,7 +1258,6 @@ def generate_reply_stream(
                             delegations.append(entry)
                             tool_results[id(tc)] = text
                             action_kinds.append("status")
-                            result_texts.append(text)
                             appended += 1
                             processed.append((tc, str(name)))
                             continue
@@ -1282,7 +1279,6 @@ def generate_reply_stream(
                             )
                             tool_results[id(tc)] = text
                             action_kinds.append("search")
-                            result_texts.append(text)
                             appended += 1
                             processed.append((tc, str(name)))
                             continue
@@ -1464,7 +1460,7 @@ def generate_reply_stream(
                         model,
                         f"{type(exc).__name__}:{exc}" if str(exc) else type(exc).__name__,
                     )
-                yield _delegation_fallback(action_kinds, result_texts)
+                yield _delegation_fallback(action_kinds)
                 return
             rest = buf.strip()
             if rest and len(yielded) < 3:
@@ -2337,6 +2333,10 @@ class Session:
         self._text_bc_preload_started = False
         self.done = threading.Event()
         self.session_id = f"voice-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(2).hex()}"
+        try:
+            task_store.get_task_store().ack_other_sessions(self.session_id)
+        except Exception as exc:
+            LOG.warning("task store session cleanup failed: %s", type(exc).__name__)
         self._log_path = SESSIONS_DIR / f"{self.session_id}.jsonl"
         self._t0 = time.monotonic()
         self.turn_id: int | None = None
@@ -3323,9 +3323,16 @@ class Session:
     def _discard_reports(self) -> None:
         while True:
             try:
-                self.report_q.get_nowait()
+                rep = self.report_q.get_nowait()
             except queue.Empty:
                 return
+            rid = str(rep.get("id") or "")
+            if not rid:
+                continue
+            try:
+                task_store.get_task_store().ack(rid)
+            except Exception as exc:
+                LOG.warning("task store ack failed: %s", type(exc).__name__)
 
     def _drop_queued_report(self, tid: str) -> None:
         kept = []
@@ -4061,8 +4068,7 @@ class Session:
                         )
                     if still and not spoken:
                         fallback = _delegation_fallback(
-                            [str(d.get("action") or "submit") for d in delegations],
-                            [str(d.get("result") or "") for d in delegations if d.get("result")],
+                            [str(d.get("action") or "submit") for d in delegations]
                         )
                         fallback_display = _strip_acting_tags(fallback)
                         if fallback_display:
@@ -4323,6 +4329,14 @@ class Session:
                                         )
                                 with self._state_lock:
                                     if self._closed or self._stop.is_set():
+                                        if tid:
+                                            try:
+                                                task_store.get_task_store().ack(tid)
+                                            except Exception as exc:
+                                                LOG.warning(
+                                                    "task store ack failed: %s",
+                                                    type(exc).__name__,
+                                                )
                                         return
                                     if is_cancelled:
                                         if not holder["cancelled_emitted"]:
