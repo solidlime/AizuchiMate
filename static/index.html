@@ -806,7 +806,9 @@
           analyser.getFloatTimeDomainData(data);
           let sum = 0;
           for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
-          return Math.min(1, Math.sqrt(sum / data.length) * 4);
+          // audio.volume は要素側で掛かるので、スライダーが低くても口パクが弱まらないよう割り戻す
+          const gain = Math.max(0.02, audio.volume);
+          return Math.min(1, Math.sqrt(sum / data.length) * 4 / gain);
         },
         release() { try { src.disconnect(); } catch (_) {} },
       };
