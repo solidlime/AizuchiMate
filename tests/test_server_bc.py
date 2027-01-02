@@ -2797,6 +2797,35 @@ def test_new_vap_env_defaults_and_nan_guard(monkeypatch, tmp_path):
         assert captured[name] == pytest.approx(expected), name
 
 
+def test_bc_state_changed_after_gate_emits_nothing(monkeypatch, tmp_path):
+    engine = _setup(monkeypatch, tmp_path)
+    engine.infos_by_feed = {1: [dict(BC_INFO)]}
+    orig = server.resolve_text_bc
+
+    def flip(acoustic_code, text_result):
+        sess = server._current
+        with sess._state_lock:
+            sess.state = "speaking"
+        return orig(acoustic_code, text_result)
+
+    monkeypatch.setattr(server, "resolve_text_bc", flip)
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws") as ws:
+        _start(ws)
+        ws.send_bytes(_loud())
+        time.sleep(0.15)
+        msgs = _drain_until_idle(ws)
+    assert not [m for m in msgs if m.get("type") == "bc"]
+    logs = list((tmp_path / "sessions").glob("*.jsonl"))
+    assert logs
+    recs = [json.loads(line) for line in logs[0].read_text(encoding="utf-8").splitlines()]
+    skips = [
+        r for r in recs if r.get("type") == "bc_skip" and r.get("reason") == "state_changed"
+    ]
+    assert len(skips) == 1
+    assert skips[0]["code"] == "C1"
+
+
 def test_vap_cache_cleared_on_listening_departure():
     sess = server.Session()
     sess.state = "listening"

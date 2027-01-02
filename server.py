@@ -15,7 +15,7 @@ import threading
 import time
 import wave
 from datetime import datetime
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from pathlib import Path
 
 import httpx
@@ -35,6 +35,7 @@ from aizuchi.audio import (
     resample_to_16k,
     rms,
 )
+from aizuchi import attachments as attach
 from aizuchi import nous, task_store, voices
 from aizuchi.acting import acting_available, close_acting_tagger, get_acting_tagger
 from aizuchi.compact import history_tokens, maybe_compact
@@ -96,6 +97,7 @@ SETTINGS_PATH = DATA_DIR / "settings.json"
 CONVERSATION_PATH = DATA_DIR / "conversation.json"
 CONV_LOG_MAX = 300
 DEFAULT_ASSISTANT_NAME = "ヘルタ"
+REPORT_SILENCE_SEC = 0.8
 _settings_lock = threading.Lock()
 
 
@@ -103,6 +105,15 @@ def _conv_store() -> Path | None:
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
     return CONVERSATION_PATH
+
+
+ATTACH_DIR = DATA_DIR / "attachments"
+
+
+def _attach_store() -> Path | None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    return ATTACH_DIR
 
 
 def _load_settings() -> dict:
@@ -380,7 +391,8 @@ def _get_subagent() -> PiSubagentPool:
     global _subagent
     with _subagent_lock:
         if _subagent is None:
-            _subagent = PiSubagentPool()
+            root = _attach_store()
+            _subagent = PiSubagentPool(outbox_root=(root / "outbox") if root is not None else None)
         return _subagent
 
 
@@ -748,9 +760,10 @@ def _with_turn_context(user_text: str) -> str:
 
     Kept out of _system_prompt so the cached system prefix stays stable.
     """
+    raw_query = attach.split_attachment_block(user_text)
     parts = []
     try:
-        recall = nous.recall(user_text)
+        recall = nous.recall(raw_query)
     except Exception as exc:
         LOG.warning("nous recall failed: %s", type(exc).__name__)
         recall = ""
@@ -951,28 +964,6 @@ def _delegate_search_text(query: str = "") -> str:
         LOG.warning("task search failed: %s", type(exc).__name__)
         hits = []
     return task_store.format_search(hits)
-
-
-def _delegation_fallback(actions: list[str], results: list[str] | None = None) -> str:
-    if "compact_error" in actions:
-        return "ごめん、会話の圧縮ができなかったよ。"
-    if "error" in actions:
-        return "ごめん、依頼を受け付けられなかったよ。"
-    if "status" in actions:
-        return "状況を確認したよ。"
-    if "search" in actions:
-        return "検索したよ。"
-    if "submit" in actions:
-        return "任せて。"
-    if "steer" in actions:
-        return "追加指示を送ったよ。"
-    if "cancel" in actions:
-        return "中止したよ。"
-    if "ack" in actions or "list" in actions:
-        return "わかった。"
-    if "compact" in actions:
-        return "会話を圧縮するね。"
-    return "うん。"
 
 
 def generate_reply_stream(
@@ -1460,7 +1451,36 @@ def generate_reply_stream(
                         model,
                         f"{type(exc).__name__}:{exc}" if str(exc) else type(exc).__name__,
                     )
-                yield _delegation_fallback(action_kinds)
+                # 固定文の保険は使わず、最後にもう一度だけ LLM に一言言わせる
+                nudge = [dict(m) for m in follow_messages]
+                nudge.append(
+                    {
+                        "role": "user",
+                        "content": "（システム通知：直前のツール実行について、ユーザーへ一言だけ自然に短く返して。"
+                        "結果の生データは読み上げない。）",
+                    }
+                )
+                lrest = ""
+                try:
+                    lstream = _llm_attempt_stream(
+                        base_url, key, model, nudge, max_tokens=min(max_tokens, 300)
+                    )
+                    try:
+                        for text in _filtered_stream(lstream):
+                            lrest += text
+                    finally:
+                        close = getattr(lstream, "close", None)
+                        if close:
+                            close()
+                except Exception as exc:
+                    LOG.warning(
+                        "LLM last-resort reply failed: model=%s reason=%s",
+                        model,
+                        f"{type(exc).__name__}:{exc}" if str(exc) else type(exc).__name__,
+                    )
+                ltext = lrest.strip()[:400]
+                if ltext:
+                    yield ltext
                 return
             rest = buf.strip()
             if rest and len(yielded) < 3:
@@ -1870,7 +1890,9 @@ def post_voice_active(payload: dict):
     return _voices_payload()
 
 
-def _parse_content_length(value: str | None, max_bytes: int) -> int | None:
+def _parse_content_length(
+    value: str | None, max_bytes: int, too_large_detail: str = "参照音声が大きすぎます"
+) -> int | None:
     if value is None or str(value).strip() == "":
         return None
     try:
@@ -1880,7 +1902,7 @@ def _parse_content_length(value: str | None, max_bytes: int) -> int | None:
     if declared < 0:
         raise HTTPException(status_code=400, detail="Content-Length が不正です")
     if declared > max_bytes:
-        raise HTTPException(status_code=413, detail="参照音声が大きすぎます")
+        raise HTTPException(status_code=413, detail=too_large_detail)
     return declared
 
 
@@ -1889,7 +1911,14 @@ def _open_upload_tmp():
     return name, os.fdopen(fd, "wb")
 
 
-async def _stream_upload_to_temp(request, fh, max_bytes: int) -> int:
+async def _stream_upload_to_temp(
+    request,
+    fh,
+    max_bytes: int,
+    *,
+    empty_detail: str = "参照音声が空です",
+    too_large_detail: str = "参照音声が大きすぎます",
+) -> int:
     total = 0
     iterator = request.stream().__aiter__()
     try:
@@ -1902,7 +1931,7 @@ async def _stream_upload_to_temp(request, fh, max_bytes: int) -> int:
                 continue
             total += len(chunk)
             if total > max_bytes:
-                raise HTTPException(status_code=413, detail="参照音声が大きすぎます")
+                raise HTTPException(status_code=413, detail=too_large_detail)
             await run_in_threadpool(fh.write, chunk)
     finally:
         aclose = getattr(iterator, "aclose", None)
@@ -1912,7 +1941,7 @@ async def _stream_upload_to_temp(request, fh, max_bytes: int) -> int:
             except Exception:
                 pass
     if total == 0:
-        raise HTTPException(status_code=400, detail="参照音声が空です")
+        raise HTTPException(status_code=400, detail=empty_detail)
     return total
 
 
@@ -1987,6 +2016,102 @@ async def post_voice_generate(request: Request, name: str = "", label: str | Non
         "voices": voices.list_voices(),
         "active": voices.get_active_voice()["id"],
     }
+
+
+def _open_attach_tmp(root: Path):
+    root.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="aizuchi_attach_", dir=str(root))
+    return Path(tmp_name), os.fdopen(fd, "wb")
+
+
+def _read_file_head(path: Path, size: int = 16) -> bytes:
+    with path.open("rb") as f:
+        return f.read(size)
+
+
+@app.post("/api/attachments", status_code=201)
+async def post_attachment(request: Request, name: str = ""):
+    root = _attach_store()
+    if root is None:
+        raise HTTPException(status_code=503, detail="添付機能は無効です")
+    try:
+        attach.validate_name(name)
+        kind, mime = attach.classify(name)
+    except attach.AttachmentError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+    ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if ctype != "application/octet-stream":
+        raise HTTPException(status_code=415, detail="Content-Type は application/octet-stream が必要です")
+    too_large = "ファイルが大きすぎます（25MB 以下）"
+    declared = _parse_content_length(
+        request.headers.get("content-length"),
+        attach.MAX_FILE_BYTES,
+        too_large,
+    )
+    if declared is None:
+        raise HTTPException(status_code=411, detail="Content-Length が必要です")
+    if attach.total_size(root) + declared > attach.MAX_TOTAL_BYTES:
+        raise HTTPException(status_code=507, detail="添付ストレージの容量を超えています")
+    tmp_path: Path | None = None
+    fh = None
+    try:
+        tmp_path, fh = await run_in_threadpool(_open_attach_tmp, root)
+        size = await _stream_upload_to_temp(
+            request,
+            fh,
+            attach.MAX_FILE_BYTES,
+            empty_detail="ファイルが空です",
+            too_large_detail=too_large,
+        )
+        await run_in_threadpool(fh.close)
+        fh = None
+        head = await run_in_threadpool(_read_file_head, tmp_path)
+        try:
+            attach.check_magic(kind, head)
+        except attach.AttachmentError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+        if attach.total_size(root) + size > attach.MAX_TOTAL_BYTES:
+            raise HTTPException(status_code=507, detail="添付ストレージの容量を超えています")
+        try:
+            payload = await run_in_threadpool(
+                attach.commit_upload, root, name, kind, mime, tmp_path
+            )
+        except attach.AttachmentError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+        tmp_path = None
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return payload
+
+
+@app.get("/attachments/{att_id}/{name}")
+async def get_attachment(att_id: str, name: str):
+    root = _attach_store()
+    try:
+        path, meta = attach.resolve_download(root, att_id, name)
+    except attach.AttachmentError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+    headers = {}
+    if meta["kind"] == "text":
+        media = "text/plain; charset=utf-8"
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(name, safe='')}"
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    elif meta["kind"] == "pdf":
+        media = "application/pdf"
+        headers["Content-Disposition"] = "inline"
+    else:
+        media = meta["mime"]
+        headers["Content-Disposition"] = "inline"
+    return FileResponse(path, media_type=media, headers=headers)
 
 
 def create_bc_engine():
@@ -2297,6 +2422,8 @@ class Session:
         self.capturing = False
         self.turn_q: queue.Queue = queue.Queue()
         self.report_q: queue.Queue = queue.Queue()
+        self._user_voice_ts: float | None = None
+        self._user_holding = False
         self.history: list[dict] = []
         self.clients: dict[int, _ClientConn] = {}
         self._clients_lock = threading.Lock()
@@ -2384,13 +2511,15 @@ class Session:
                     and not isinstance(item.get("seq"), bool)
                     and item.get("seq") >= 0
                 ):
-                    log.append(
-                        {
-                            "kind": item["kind"],
-                            "text": item["text"],
-                            "seq": item["seq"],
-                        }
-                    )
+                    entry = {
+                        "kind": item["kind"],
+                        "text": item["text"],
+                        "seq": item["seq"],
+                    }
+                    stored_att = attach.normalize_stored_list(item.get("attachments"))
+                    if stored_att:
+                        entry["attachments"] = stored_att
+                    log.append(entry)
         loaded_max_seq = max((int(e["seq"]) for e in log), default=0)
         with self._state_lock:
             self.history = history
@@ -2406,7 +2535,12 @@ class Session:
             with self._state_lock:
                 history = [dict(m) for m in self.history]
             with self._conv_lock:
-                log = [dict(e) for e in self.conversation_log]
+                log = []
+                for e in self.conversation_log:
+                    copy_e = {k: v for k, v in e.items() if k != "attachments"}
+                    if e.get("attachments"):
+                        copy_e["attachments"] = [dict(a) for a in e["attachments"]]
+                    log.append(copy_e)
             try:
                 payload = json.dumps(
                     {"history": history, "log": log}, ensure_ascii=False
@@ -2420,7 +2554,14 @@ class Session:
 
     def conversation_snapshot(self) -> list[dict]:
         with self._conv_lock:
-            return [dict(e) for e in self.conversation_log]
+            out = []
+            for e in self.conversation_log:
+                item = {k: v for k, v in e.items() if k != "attachments"}
+                stored = attach.normalize_stored_list(e.get("attachments"))
+                if stored:
+                    item["attachments"] = [attach.public_payload(a) for a in stored]
+                out.append(item)
+            return out
 
     def _trim_conversation_locked(self) -> None:
         while len(self.conversation_log) > CONV_LOG_MAX:
@@ -2433,36 +2574,52 @@ class Session:
             if not isinstance(text, str):
                 return None
             text = text.strip()
-            if not text:
+            stored_att = attach.normalize_stored_list(msg.get("attachments"))
+            if not text and not stored_att:
                 return None
             with self._conv_lock:
                 self._conv_seq += 1
                 seq = self._conv_seq
-                self.conversation_log.append(
-                    {"kind": "user", "text": text, "seq": seq}
-                )
+                entry = {"kind": "user", "text": text, "seq": seq}
+                if stored_att:
+                    entry["attachments"] = stored_att
+                self.conversation_log.append(entry)
                 self._trim_conversation_locked()
             return seq, 0
         if mtype == "assistant_text":
             text = msg.get("text")
-            if not isinstance(text, str) or not text:
+            if not isinstance(text, str):
+                return None
+            if msg.get("append"):
+                if not text:
+                    return None
+                with self._conv_lock:
+                    if (
+                        self.conversation_log
+                        and self.conversation_log[-1].get("kind") == "assistant"
+                    ):
+                        last = self.conversation_log[-1]
+                        offset = len(last.get("text", ""))
+                        seq = int(last.get("seq", self._conv_seq))
+                        last["text"] = last.get("text", "") + text
+                        return seq, offset
+                    self._conv_seq += 1
+                    seq = self._conv_seq
+                    self.conversation_log.append(
+                        {"kind": "assistant", "text": text, "seq": seq}
+                    )
+                    self._trim_conversation_locked()
+                return seq, 0
+            stored_att = attach.normalize_stored_list(msg.get("attachments"))
+            if not text and not stored_att:
                 return None
             with self._conv_lock:
-                if (
-                    msg.get("append")
-                    and self.conversation_log
-                    and self.conversation_log[-1].get("kind") == "assistant"
-                ):
-                    last = self.conversation_log[-1]
-                    offset = len(last.get("text", ""))
-                    seq = int(last.get("seq", self._conv_seq))
-                    last["text"] = last.get("text", "") + text
-                    return seq, offset
                 self._conv_seq += 1
                 seq = self._conv_seq
-                self.conversation_log.append(
-                    {"kind": "assistant", "text": text, "seq": seq}
-                )
+                entry = {"kind": "assistant", "text": text, "seq": seq}
+                if stored_att:
+                    entry["attachments"] = stored_att
+                self.conversation_log.append(entry)
                 self._trim_conversation_locked()
             return seq, 0
         if mtype == "bc":
@@ -2545,6 +2702,8 @@ class Session:
             if meta is not None:
                 out_msg = dict(msg)
                 out_msg["seq"], out_msg["offset"] = meta
+                if msg.get("type") == "assistant_text" and msg.get("append"):
+                    out_msg.pop("attachments", None)
             else:
                 out_msg = msg
             with self._clients_lock:
@@ -2739,11 +2898,30 @@ class Session:
             self._vap_ts = None
         elif old_state == "listening":
             self._reset_partial_locked()
+            self._user_voice_ts = None
+            self._user_holding = False
             self._vap_signal = None
             self._vap_ts = None
         return True
 
-    def _submit_text_input(self, text: str) -> None:
+    def _user_busy_locked(self, now: float) -> bool:
+        # 呼び出し側が _state_lock を保持
+        return (
+            not self.turn_q.empty()
+            or self._user_holding
+            or (
+                self._user_voice_ts is not None
+                and now - self._user_voice_ts < REPORT_SILENCE_SEC
+            )
+        )
+
+    def _bc_can_emit_locked(self) -> bool:
+        # 呼び出し側が _state_lock を保持
+        return self.active and self.state == "listening"
+
+    def _submit_text_input(
+        self, text: str, attachments: list[dict] | None = None, paths: list[str] | None = None
+    ) -> None:
         with self._state_lock:
             if self._closed or self._stop.is_set():
                 return
@@ -2762,7 +2940,11 @@ class Session:
             self.emit({"type": "flush", "silent": True})
         if changed:
             self.emit({"type": "state", "value": "thinking"})
-        self.turn_q.put(("text", text, {"t_speech_end": time.monotonic()}, gen))
+        turn_ctx: dict = {"t_speech_end": time.monotonic()}
+        if attachments:
+            turn_ctx["attachments"] = [dict(a) for a in attachments]
+            turn_ctx["paths"] = list(paths or [])
+        self.turn_q.put(("text", text, turn_ctx, gen))
 
     def _handle_json(self, text: str, cid: int | None = None) -> None:
         try:
@@ -2818,10 +3000,31 @@ class Session:
                 return
         elif kind == "text_input":
             text = obj.get("text")
-            if isinstance(text, str):
-                text = text.strip()
-                if text and len(text) <= 4000:
-                    self._submit_text_input(text)
+            if not isinstance(text, str):
+                return
+            raw_text = text.strip()
+            if "attachments" not in obj or obj.get("attachments") is None:
+                if raw_text and len(raw_text) <= 4000:
+                    self._submit_text_input(raw_text)
+                return
+            try:
+                entries = attach.resolve_ids(_attach_store(), obj.get("attachments"))
+            except attach.AttachmentError:
+                if cid is not None:
+                    self._send_to(
+                        cid,
+                        {"type": "error", "message": "添付ファイルが見つからないよ"},
+                    )
+                return
+            if not entries:
+                if raw_text and len(raw_text) <= 4000:
+                    self._submit_text_input(raw_text)
+                return
+            if len(raw_text) > 4000:
+                raw_text = raw_text[:4000]
+            payloads = [{k: v for k, v in e.items() if k != "path"} for e in entries]
+            paths = [e.get("path", "") for e in entries]
+            self._submit_text_input(raw_text, payloads, paths)
         elif kind == "playback_start":
             url = str(obj.get("url") or "")
             if url:
@@ -2943,6 +3146,10 @@ class Session:
                             hold_started_ts = None
                             detector.reset()
                             pending_ts.clear()
+                            with self._state_lock:
+                                self._user_holding = (
+                                    speech_onset is not None or detector.holding
+                                )
                         interruptible = not blocked and state == "speaking" and active
                         audio = clean if listening else np.zeros(len(clean), dtype=np.float32)
                         frame = clean
@@ -2995,6 +3202,8 @@ class Session:
                                         for f in barge_frames:
                                             detector.push(f)
                                         last_voice = last_run_ts
+                                        with self._state_lock:
+                                            self._user_voice_ts = time.time()
                             else:
                                 barge_run = []
                         else:
@@ -3003,6 +3212,8 @@ class Session:
                         if listening:
                             if rms(frame) > threshold:
                                 last_voice = frame_ts
+                                with self._state_lock:
+                                    self._user_voice_ts = time.time()
                                 if speech_onset is None:
                                     speech_onset = frame_ts
                             ready = detector.push(frame)
@@ -3040,6 +3251,10 @@ class Session:
                                     hold_started_ts = frame_ts
                             else:
                                 hold_started_ts = None
+                            with self._state_lock:
+                                self._user_holding = (
+                                    speech_onset is not None or detector.holding
+                                )
                 infos = []
                 signals: list[dict] = []
                 if engine is not None:
@@ -3260,9 +3475,6 @@ class Session:
                                         }
                                     )
                                     continue
-                                last_bc = anchor
-                                last_code = emit_code
-                                last_code_anchor = anchor
                                 is_text = resolved["source"] == "text"
                                 if is_text:
                                     name = str(resolved["class"])
@@ -3309,7 +3521,22 @@ class Session:
                                         msg["text_complete"] = round(
                                             float(text_info["complete"]), 4
                                         )
-                                self.emit(msg)
+                                with self._state_lock:
+                                    can_emit = self._bc_can_emit_locked()
+                                    if can_emit:
+                                        last_bc = anchor
+                                        last_code = emit_code
+                                        last_code_anchor = anchor
+                                if can_emit:
+                                    self.emit(msg)
+                                else:
+                                    self._log_event(
+                                        {
+                                            "type": "bc_skip",
+                                            "reason": "state_changed",
+                                            "code": emit_code,
+                                        }
+                                    )
                         except Exception as exc:
                             LOG.warning("BC info failed: %s", type(exc).__name__)
                             continue
@@ -3684,7 +3911,11 @@ class Session:
         with self._state_lock:
             if self._closed or self._stop.is_set():
                 return
-            if not self.active or self.state != "listening" or not self.turn_q.empty():
+            if (
+                not self.active
+                or self.state != "listening"
+                or self._user_busy_locked(time.time())
+            ):
                 self.report_q.put(rep)
                 return
             gen = self._gen
@@ -3693,6 +3924,7 @@ class Session:
         result = str(rep.get("result") or "")
         error = str(rep.get("error") or "")
         partial = str(rep.get("partial_result") or "")
+        attachments = attach.snapshot_attachments(rep.get("attachments"))
         if ok:
             result_text = result
             tail = "これをユーザーに簡潔に報告して。前置き不要、音声で読み上げるので1〜3文。"
@@ -3705,9 +3937,16 @@ class Session:
             else:
                 result_text = f"失敗（{error}）"
             tail = "これをユーザーに簡潔に報告して。失敗したことを自分の言葉で短く詫びて。前置き不要、音声で読み上げるので1〜3文。"
+        attach_note = ""
+        if attachments:
+            names = "、".join(a["name"] for a in attachments)
+            attach_note = (
+                f"\nユーザーに見せる添付: {len(attachments)} 件（{names}）。"
+                "これらに軽く触れて報告して。"
+            )
         report_text = (
             f"（システム通知：サブエージェントの調査が終わった）\n依頼ID: {rep.get('id')}\n"
-            f"依頼: {goal}\n結果:\n{result_text}\n\n{tail}"
+            f"依頼: {goal}\n結果:\n{result_text}\n\n{tail}{attach_note}"
         )
         if not rep.get("_agent_done_emitted"):
             rep["_agent_done_emitted"] = True
@@ -3740,83 +3979,99 @@ class Session:
                 done_msg["timeout_sec"] = rep["timeout_sec"]
             if partial:
                 done_msg["partial_result"] = partial
+            if attachments:
+                done_msg["attachments"] = [dict(a) for a in attachments]
             self.emit(done_msg)
         spoken: list[str] = []
         stream = None
         requeued = False
         emitted = False
+        carry = ""
         t_stream0 = time.monotonic()
         t_llm = t_stream0
         try:
             history_snapshot = self._auto_compact_history(gen)
-            stream = generate_reply_stream(history_snapshot, report_text)
-            try:
-                carry = ""
-                for chunk in stream:
-                    combined = carry + chunk
-                    display = _strip_acting_tags(combined)
-                    if not display:
-                        carry = combined
-                        continue
-                    raw = combined
-                    carry = ""
-                    with self._state_lock:
-                        if self._closed or self._stop.is_set():
-                            break
-                        if not self.active or self._gen != gen:
-                            # Interrupted before any emit: requeue for the next listening turn.
-                            if not emitted:
-                                requeued = True
-                            break
-                        first = not spoken
-                        if first:
-                            if self.state != "listening" or not self.turn_q.empty():
-                                requeued = True
+            with self._state_lock:
+                if not self._closed and not self._stop.is_set() and (
+                    not self.active
+                    or self._gen != gen
+                    or self._user_busy_locked(time.time())
+                ):
+                    requeued = True
+            if not requeued:
+                stream = generate_reply_stream(history_snapshot, report_text)
+                try:
+                    for chunk in stream:
+                        combined = carry + chunk
+                        display = _strip_acting_tags(combined)
+                        if not display:
+                            carry = combined
+                            continue
+                        raw = combined
+                        carry = ""
+                        with self._state_lock:
+                            if self._closed or self._stop.is_set():
                                 break
-                            t_llm = time.monotonic()
-                            self.emit({"type": "assistant_text", "text": display})
-                            emitted = True
-                            if self._apply_state_locked("speaking"):
-                                self.emit({"type": "state", "value": "speaking"})
-                        else:
+                            if not self.active or self._gen != gen:
+                                # Interrupted before any emit: requeue for the next listening turn.
+                                if not emitted:
+                                    requeued = True
+                                break
+                            first = not spoken
+                            if first:
+                                if (
+                                    self.state != "listening"
+                                    or self._user_busy_locked(time.time())
+                                ):
+                                    requeued = True
+                                    break
+                                t_llm = time.monotonic()
+                                first_msg = {"type": "assistant_text", "text": display}
+                                if attachments:
+                                    first_msg["attachments"] = [dict(a) for a in attachments]
+                                self.emit(first_msg)
+                                emitted = True
+                                if self._apply_state_locked("speaking"):
+                                    self.emit({"type": "state", "value": "speaking"})
+                            else:
+                                self.emit(
+                                    {"type": "assistant_text", "text": display, "append": True}
+                                )
+                        t_synth0 = time.monotonic()
+                        tts_text = _tts_text_for_chunk(raw, display)
+                        path = Path(synthesize_speech(tts_text))
+                        t_tts = time.monotonic()
+                        with self._state_lock:
+                            if (
+                                self._closed
+                                or self._stop.is_set()
+                                or not self.active
+                                or self._gen != gen
+                            ):
+                                break
+                            if first:
+                                timings = {
+                                    "llm_ms": round((t_llm - t_stream0) * 1000.0, 1),
+                                    "tts_ms": round((t_tts - t_synth0) * 1000.0, 1),
+                                    "total_ms": round((t_tts - t_stream0) * 1000.0, 1),
+                                }
+                            else:
+                                timings = {"tts_ms": round((t_tts - t_synth0) * 1000.0, 1)}
                             self.emit(
-                                {"type": "assistant_text", "text": display, "append": True}
+                                {
+                                    "type": "say",
+                                    "id": path.stem,
+                                    "text": display,
+                                    "url": f"/audio/{path.name}",
+                                    "timings": timings,
+                                    "gen": gen if gen is not None else self._gen,
+                                }
                             )
-                    t_synth0 = time.monotonic()
-                    tts_text = _tts_text_for_chunk(raw, display)
-                    path = Path(synthesize_speech(tts_text))
-                    t_tts = time.monotonic()
-                    with self._state_lock:
-                        if (
-                            self._closed
-                            or self._stop.is_set()
-                            or not self.active
-                            or self._gen != gen
-                        ):
-                            break
-                        if first:
-                            timings = {
-                                "llm_ms": round((t_llm - t_stream0) * 1000.0, 1),
-                                "tts_ms": round((t_tts - t_synth0) * 1000.0, 1),
-                                "total_ms": round((t_tts - t_stream0) * 1000.0, 1),
-                            }
-                        else:
-                            timings = {"tts_ms": round((t_tts - t_synth0) * 1000.0, 1)}
-                        self.emit(
-                            {
-                                "type": "say",
-                                "id": path.stem,
-                                "text": display,
-                                "url": f"/audio/{path.name}",
-                                "timings": timings,
-                                "gen": gen if gen is not None else self._gen,
-                            }
-                        )
-                        spoken.append(display)
-            finally:
-                close = getattr(stream, "close", None)
-                if close:
-                    close()
+                            spoken.append(display)
+                finally:
+                    close = getattr(stream, "close", None)
+                    if close:
+                        close()
             if requeued:
                 with self._state_lock:
                     if not self._closed and not self._stop.is_set():
@@ -3824,45 +4079,74 @@ class Session:
                 return
             if not spoken and carry.strip():
                 raise LLMGenerationError("acting-tag-only reply")
-            if spoken:
-                acked = False
-                history_updated = False
-                with self._state_lock:
-                    if self.active and self._gen == gen:
-                        self.history.extend(
-                            [
-                                {
-                                    "role": "user",
-                                    "content": "（システム通知：サブエージェントの結果が届いた）",
-                                },
-                                {"role": "assistant", "content": "".join(spoken)},
-                            ]
-                        )
-                        history_updated = True
-                        acked = bool(rep.get("id"))
-                if history_updated:
-                    self._save_conversation()
-                if acked:
-                    try:
-                        task_store.get_task_store().ack(str(rep["id"]))
-                    except Exception as exc:
-                        LOG.warning("task store ack failed: %s", type(exc).__name__)
         except Exception as exc:
             LOG.warning("report turn failed: %s", type(exc).__name__)
+        if not spoken:
+            retry = False
+            acked = False
+            with self._state_lock:
+                closed = self._closed or self._stop.is_set()
+                if not closed:
+                    attempts = int(rep.get("_report_attempts") or 0) + 1
+                    rep["_report_attempts"] = attempts
+                    if attempts < 2 and not emitted:
+                        self.report_q.put(rep)
+                        retry = True
+                    elif self.active and self._gen == gen:
+                        self._log_event(
+                            {
+                                "type": "error",
+                                "kind": "error",
+                                "message": "応答の生成に失敗した",
+                            }
+                        )
+                        self.emit(
+                            {"type": "error", "message": "応答の生成に失敗した"}, log=False
+                        )
+                        if self._apply_state_locked("listening"):
+                            self.emit({"type": "state", "value": "listening"})
+                if not retry:
+                    acked = bool(rid)
+            if acked:
+                try:
+                    task_store.get_task_store().ack(str(rid))
+                except Exception as exc:
+                    LOG.warning("task store ack failed: %s", type(exc).__name__)
+        else:
+            history_updated = False
+            notify_content = "（システム通知：サブエージェントの結果が届いた）"
+            if attachments:
+                root = _attach_store()
+                lines = [notify_content]
+                for a in attachments:
+                    real = ""
+                    if root is not None:
+                        meta = attach.load_meta(root, a["id"])
+                        if meta is not None:
+                            path_obj = attach.attachment_file(root, meta, a["id"])
+                            if path_obj is not None:
+                                real = str(path_obj.resolve())
+                    lines.append(f"- {a['name']} URL: {a['url']} 実パス: {real}")
+                notify_content = "\n".join(lines)
             with self._state_lock:
                 if self.active and self._gen == gen:
-                    self._log_event(
-                        {
-                            "type": "error",
-                            "kind": "error",
-                            "message": "応答の生成に失敗した",
-                        }
+                    self.history.extend(
+                        [
+                            {
+                                "role": "user",
+                                "content": notify_content,
+                            },
+                            {"role": "assistant", "content": "".join(spoken)},
+                        ]
                     )
-                    self.emit(
-                        {"type": "error", "message": "応答の生成に失敗した"}, log=False
-                    )
-                    if self._apply_state_locked("listening"):
-                        self.emit({"type": "state", "value": "listening"})
+                    history_updated = True
+            if history_updated:
+                self._save_conversation()
+            if rid:
+                try:
+                    task_store.get_task_store().ack(str(rid))
+                except Exception as exc:
+                    LOG.warning("task store ack failed: %s", type(exc).__name__)
         self._save_conversation()
 
     def _turn_loop(self) -> None:
@@ -3876,7 +4160,7 @@ class Session:
                         self.active
                         and not self._stop.is_set()
                         and self.state == "listening"
-                        and self.turn_q.empty()
+                        and not self._user_busy_locked(time.time())
                     )
                 if ready:
                     try:
@@ -3908,10 +4192,12 @@ class Session:
                 else:
                     user_text = transcribe(utt)
                 t_stt = time.monotonic()
+                raw_attachments = turn_ctx.get("attachments") or []
+                raw_paths = turn_ctx.get("paths") or []
                 with self._state_lock:
                     if not self.active or (gen is not None and self._gen != gen):
                         continue
-                    if not user_text:
+                    if not user_text and not raw_attachments:
                         self._partial_emit_text = ""
                         self._partial_emit_ts = 0.0
                         self.emit({"type": "partial_text", "text": ""})
@@ -3930,6 +4216,8 @@ class Session:
                             self.emit({"type": "state", "value": "listening"})
                         continue
                     user_msg = {"type": "user_text", "text": user_text}
+                    if raw_attachments:
+                        user_msg["attachments"] = [dict(a) for a in raw_attachments]
                     nsp = getattr(user_text, "no_speech_prob", None)
                     lp = getattr(user_text, "avg_logprob", None)
                     if nsp is not None:
@@ -3940,6 +4228,18 @@ class Session:
                 speech_end = float(turn_ctx.get("t_speech_end", t_stt0))
                 spoken: list[str] = []
                 prev_text = user_text
+                llm_text = user_text
+                if raw_attachments:
+                    block_entries = []
+                    for idx, raw_att in enumerate(raw_attachments):
+                        path_val = raw_paths[idx] if idx < len(raw_paths) else ""
+                        block_entries.append(
+                            {
+                                **raw_att,
+                                "path": str(Path(path_val).resolve()) if path_val else "",
+                            }
+                        )
+                    llm_text = user_text + "\n\n" + attach.llm_block(block_entries)
                 delegations: list[dict] = []
                 emotions: list[str] = []
                 delegate_errors: list[str] = []
@@ -3948,14 +4248,14 @@ class Session:
                 if generate_reply_stream is _ORIGINAL_GENERATE_REPLY_STREAM:
                     stream = generate_reply_stream(
                         history_snapshot,
-                        user_text,
+                        llm_text,
                         delegations,
                         emotions=emotions,
                         delegate_errors=delegate_errors,
                         compact_requests=compact_requests,
                     )
                 else:
-                    stream = generate_reply_stream(history_snapshot, user_text)
+                    stream = generate_reply_stream(history_snapshot, llm_text)
                 try:
                     carry = ""
                     for chunk in stream:
@@ -4059,46 +4359,6 @@ class Session:
                                 self.emit({"type": "emotion", "emotion": emotion})
                         else:
                             LOG.debug("emotion dropped: turn superseded")
-                if delegations:
-                    with self._state_lock:
-                        still = (
-                            self.active
-                            and (gen is None or self._gen == gen)
-                            and not self._stop.is_set()
-                        )
-                    if still and not spoken:
-                        fallback = _delegation_fallback(
-                            [str(d.get("action") or "submit") for d in delegations]
-                        )
-                        fallback_display = _strip_acting_tags(fallback)
-                        if fallback_display:
-                            with self._state_lock:
-                                if self.active and (gen is None or self._gen == gen):
-                                    self.emit({"type": "assistant_text", "text": fallback_display})
-                                    if self._apply_state_locked("speaking"):
-                                        self.emit({"type": "state", "value": "speaking"})
-                            t_f0 = time.monotonic()
-                            ftts = _tts_text_for_chunk(fallback, fallback_display, prev_text)
-                            fpath = Path(synthesize_speech(ftts))
-                            t_f1 = time.monotonic()
-                            with self._state_lock:
-                                if not self.active or (gen is not None and self._gen != gen):
-                                    pass
-                                else:
-                                    self.emit(
-                                        {
-                                            "type": "say",
-                                            "id": fpath.stem,
-                                            "text": fallback_display,
-                                            "url": f"/audio/{fpath.name}",
-                                            "timings": {
-                                                "tts_ms": round((t_f1 - t_f0) * 1000.0, 1),
-                                                "total_ms": round((t_f1 - t_f0) * 1000.0, 1),
-                                            },
-                                            "gen": gen if gen is not None else self._gen,
-                                        }
-                                    )
-                                    spoken.append(fallback_display)
                 if not spoken and carry.strip():
                     raise LLMGenerationError("acting-tag-only reply")
                 if spoken:
@@ -4107,7 +4367,7 @@ class Session:
                         if self.active and (gen is None or self._gen == gen):
                             self.history.extend(
                                 [
-                                    {"role": "user", "content": user_text},
+                                    {"role": "user", "content": llm_text},
                                     {"role": "assistant", "content": "".join(spoken)},
                                 ]
                             )
@@ -4194,20 +4454,23 @@ class Session:
                                 timeout_sec=timeout_sec,
                                 depends_on=depends_on,
                             ):
-                                self.report_q.put(
-                                    {
-                                        "id": res.get("id") or holder["id"],
-                                        "goal": task,
-                                        "ok": bool(res.get("ok")),
-                                        "result": str(res.get("result") or ""),
-                                        "error": str(res.get("error") or ""),
-                                        "task": str(res.get("task") or task),
-                                        "timeout_sec": timeout_sec,
-                                        "partial_result": str(res.get("partial_result") or ""),
-                                        "attempts": res.get("attempts"),
-                                        "depends_on": str(depends_on or ""),
-                                    }
-                                )
+                                report = {
+                                    "id": res.get("id") or holder["id"],
+                                    "goal": task,
+                                    "ok": bool(res.get("ok")),
+                                    "result": str(res.get("result") or ""),
+                                    "error": str(res.get("error") or ""),
+                                    "task": str(res.get("task") or task),
+                                    "timeout_sec": timeout_sec,
+                                    "partial_result": str(res.get("partial_result") or ""),
+                                    "attempts": res.get("attempts"),
+                                    "depends_on": str(depends_on or ""),
+                                }
+                                if res.get("attachments"):
+                                    report["attachments"] = [
+                                        dict(a) for a in res["attachments"]
+                                    ]
+                                self.report_q.put(report)
 
                             def emit_started(
                                 holder=holder,
@@ -4327,6 +4590,23 @@ class Session:
                                             "task store mark_done failed: %s",
                                             type(exc).__name__,
                                         )
+                                if bool(res.get("ok")) and not is_cancelled:
+                                    root = _attach_store()
+                                    if root is not None:
+                                        try:
+                                            got = attach.ingest_outbox(
+                                                root,
+                                                str(res.get("id") or tid or holder["id"] or ""),
+                                            )
+                                        except Exception as exc:
+                                            LOG.warning(
+                                                "attachment outbox ingest failed: %s",
+                                                type(exc).__name__,
+                                            )
+                                            got = []
+                                        if got:
+                                            res = dict(res)
+                                            res["attachments"] = got
                                 with self._state_lock:
                                     if self._closed or self._stop.is_set():
                                         if tid:

@@ -12,6 +12,8 @@ import threading
 import time
 from pathlib import Path
 
+from aizuchi import attachments as attachments_mod
+
 LOG = logging.getLogger("aizuchi")
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +26,8 @@ WORKER_SYSTEM_PROMPT = (
     "依頼された調査・検索・PC作業を、MCPツールやファイル・シェルを含む全ツールを使って自分で完結させる。"
     "最後に要点（結果・根拠URL・実行内容・不確実な点）を簡潔な日本語で報告する。質問で返さない。"
     "破壊的・不可逆な操作（削除・上書き・送金・外部投稿など）は実行せず、その旨を報告する。"
+    "ユーザーに見せたい成果物（画像・テキスト・PDF、各25MB以下）を、"
+    "タスク本文で指定された出力ディレクトリに保存すれば添付としてユーザーに届く。"
 )
 
 DEFAULT_SETTINGS = {
@@ -818,7 +822,7 @@ def _inject_dep_result(task: str, dep_id: str, result: str) -> str:
 class PiSubagentPool:
     """Runs tasks on resident PiSubagent workers, reusing idle ones."""
 
-    def __init__(self, max_workers: int | None = None, factory=None):
+    def __init__(self, max_workers: int | None = None, factory=None, outbox_root=None):
         if max_workers is None:
             raw = os.environ.get("AIZUCHI_AGENT_CONCURRENCY")
             try:
@@ -827,6 +831,7 @@ class PiSubagentPool:
                 max_workers = 5
         self.max_workers = max(1, min(5, int(max_workers)))
         self._factory = factory or PiSubagent
+        self._outbox_root = Path(outbox_root) if outbox_root is not None else None
         self._lock = threading.Lock()
         self._active: list[dict] = []
         self._pending: collections.deque = collections.deque()
@@ -857,6 +862,12 @@ class PiSubagentPool:
             item["on_done"](res)
         except Exception as exc:
             LOG.warning("pool on_done failed: %s", type(exc).__name__)
+        finally:
+            if self._outbox_root is not None:
+                try:
+                    attachments_mod.clear_outbox(self._outbox_root, item["id"])
+                except Exception as exc:
+                    LOG.warning("pool outbox cleanup failed: %s", type(exc).__name__)
 
     def _emit_item_event(self, item: dict, ev: dict) -> None:
         item["last_event"] = _event_summary(ev)
@@ -1093,9 +1104,18 @@ class PiSubagentPool:
         def wrapped(res, item=item, entry=entry):
             self._worker_done(entry, item, res)
 
+        task_text = item["task"]
+        if self._outbox_root is not None:
+            try:
+                outbox = attachments_mod.prepare_outbox(self._outbox_root, item["id"])
+                if outbox is not None:
+                    task_text = attachments_mod.task_prefix(outbox) + str(task_text)
+            except Exception as exc:
+                LOG.warning("pool outbox prepare failed: %s", type(exc).__name__)
+
         try:
             worker.submit(
-                item["task"],
+                task_text,
                 on_event=wrapped_event,
                 on_done=wrapped,
                 task_id=item["id"],
@@ -1136,6 +1156,7 @@ class PiSubagentPool:
     def _worker_done(self, entry: dict, item: dict, res) -> None:
         result = dict(res) if isinstance(res, dict) else {}
         result["id"] = item["id"]
+        result["task"] = item["task"]
         result["attempts"] = int(item.get("attempts") or 0)
         worker = entry["worker"]
         to_close = False

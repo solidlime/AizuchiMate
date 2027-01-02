@@ -5,244 +5,404 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>AizuchiMate</title>
 <style>
-  :root { color-scheme: dark; --avatar-scale: 60; }
+  :root {
+    color-scheme: dark;
+    --avatar-scale: 60;
+    --bg: #0b0912;
+    --bg-1: #14111d;
+    --bg-2: #1b1727;
+    --bg-3: #241e34;
+    --border: #2c2540;
+    --border-strong: #3e3559;
+    --text: #ece9f5;
+    --text-dim: #a9a1bf;
+    --text-muted: #7d7594;
+    --accent: #8b7cf6;
+    --accent-strong: #a596ff;
+    --accent-soft: rgba(139, 124, 246, .15);
+    --accent-line: rgba(139, 124, 246, .45);
+    --teal: #4fd1c5;
+    --teal-soft: rgba(79, 209, 197, .13);
+    --danger: #ff8f8f;
+    --danger-soft: #3a1a22;
+    --danger-line: #6b2f3a;
+    --warn: #e7c27d;
+    --ok: #6ee7a8;
+    --radius-sm: 8px;
+    --radius: 12px;
+    --radius-lg: 18px;
+    --pill: 999px;
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, .35);
+    --shadow-2: 0 10px 30px rgba(0, 0, 0, .45);
+    --shadow-3: 0 24px 64px rgba(0, 0, 0, .6);
+    --font-sans: "Yu Gothic UI", "Segoe UI", system-ui, -apple-system, "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
+    --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
+    --dur: 170ms;
+    --ease: cubic-bezier(.2, .7, .2, 1);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { height: 100%; overflow: hidden; }
-  body { margin: 0; font-family: system-ui, "Segoe UI", sans-serif; background: #12202b; color: #e8f0f7; overscroll-behavior: none; }
-  :focus-visible { outline: 2px solid #7cc4ff; outline-offset: 2px; }
-  main { box-sizing: border-box; height: 100vh; height: 100dvh; max-width: 1400px; margin: 0 auto; padding: calc(16px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px)); display: flex; flex-direction: column; overflow: hidden; }
-  h1 { font-size: 1.3rem; margin: 0 0 10px; }
-  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; }
-  .bar label { display: inline-flex; align-items: center; gap: 8px; font-size: .9rem; }
-  #volume { width: 120px; }
-  button { font-size: 1rem; padding: 10px 20px; border: 0; border-radius: 8px; background: #2f81f7; color: #fff; cursor: pointer; }
-  button.stop { background: #d64545; }
-  #state { padding: 4px 12px; border-radius: 999px; background: #1c3040; font-size: .9rem; }
-  #state[data-state="listening"] { background: #1f6f4a; }
-  #state[data-state="thinking"] { background: #7a5a16; }
-  #state[data-state="speaking"] { background: #74407e; }
-  .chat-area { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 12px; }
-  #avatarPanel { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-width: 0; min-height: 0; }
-  #avatarMount { display: flex; justify-content: center; align-items: center; width: 100%; min-height: 0; }
-  .avatar-size { display: flex; align-items: center; gap: 8px; width: 100%; max-width: 260px; font-size: .78rem; color: #8fb4cc; }
-  .avatar-size input { flex: 1 1 auto; min-width: 0; height: 24px; accent-color: #2f81f7; }
-  .avatar-stage { margin: 0; width: min(100%, calc(min(calc(var(--avatar-scale) * 1dvh), var(--avatar-limit, 45dvh)) * 985 / 1232)); }
-  .avatar-stage-frame { position: relative; box-sizing: border-box; width: 100%; aspect-ratio: 985 / 1232; border: 1px solid #263a48; border-radius: 8px; background: #0b1015; overflow: hidden; }
+  body {
+    margin: 0; font-family: var(--font-sans); font-size: 15px; line-height: 1.55; color: var(--text);
+    background: radial-gradient(1100px 680px at 10% -12%, rgba(139, 124, 246, .17), transparent 62%),
+      radial-gradient(900px 620px at 104% 112%, rgba(79, 209, 197, .10), transparent 58%), var(--bg);
+    overscroll-behavior: none; -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  input[type="range"] { accent-color: var(--accent); }
+
+  /* --- shell --- */
+  .app { height: 100dvh; max-width: 1680px; margin: 0 auto; padding: calc(12px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px)); display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+  .topbar { flex: 0 0 auto; display: flex; align-items: center; gap: 14px; padding: 2px 2px 12px; border-bottom: 1px solid var(--border); }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand-mark { flex: 0 0 auto; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 11px; background: linear-gradient(140deg, var(--accent-strong), #5b46c9); color: #fff; font-weight: 700; font-size: 1rem; box-shadow: 0 4px 14px rgba(139, 124, 246, .34); }
+  .brand-text { min-width: 0; }
+  .brand-title { margin: 0; font-size: .98rem; font-weight: 700; letter-spacing: .01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brand-sub { display: block; font-size: .72rem; letter-spacing: .06em; color: var(--text-muted); text-transform: uppercase; }
+  .topbar-controls { margin-left: auto; display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .volume-control { display: inline-flex; align-items: center; gap: 6px; font-size: .78rem; color: var(--text-dim); }
+  .volume-val { min-width: 3.4ch; font-variant-numeric: tabular-nums; color: var(--text-muted); }
+  #volume { width: 110px; }
+
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; padding: 8px 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-2); color: var(--text); font-size: .88rem; font-weight: 600; transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), transform var(--dur) var(--ease); }
+  .btn:hover { background: var(--bg-3); border-color: var(--border-strong); }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .55; cursor: default; transform: none; }
+  .btn-primary { border-color: var(--accent-line); background: linear-gradient(180deg, var(--accent-strong), var(--accent)); color: #14101f; box-shadow: 0 6px 18px rgba(139, 124, 246, .26); }
+  .btn-primary:hover { background: linear-gradient(180deg, #b3a6ff, #9384f8); border-color: var(--accent-strong); }
+  .btn.stop, .btn-primary.stop { border-color: var(--danger-line); background: linear-gradient(180deg, #ff9f9f, #e26666); color: #2a1014; box-shadow: none; }
+  .icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; flex: 0 0 auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-2); color: var(--text-dim); font-size: 1rem; line-height: 1; transition: background var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease); }
+  .icon-btn:hover { background: var(--bg-3); border-color: var(--border-strong); color: var(--text); }
+  .icon-btn[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-strong); }
+  .icon-btn:disabled { opacity: .5; cursor: default; }
+
+  .state-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 46ch; padding: 4px 12px; border: 1px solid var(--border); border-radius: var(--pill); background: var(--bg-2); color: var(--text-dim); font-size: .78rem; font-weight: 600; letter-spacing: .02em; overflow-wrap: anywhere; }
+  .state-pill::before { content: ""; flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
+  .state-pill[data-state="listening"] { color: var(--teal); border-color: rgba(79, 209, 197, .4); background: var(--teal-soft); }
+  .state-pill[data-state="listening"]::before { background: var(--teal); }
+  .state-pill[data-state="thinking"] { color: var(--warn); border-color: rgba(231, 194, 125, .4); background: rgba(231, 194, 125, .12); }
+  .state-pill[data-state="thinking"]::before { background: var(--warn); }
+  .state-pill[data-state="speaking"] { color: var(--accent-strong); border-color: var(--accent-line); background: var(--accent-soft); }
+  .state-pill[data-state="speaking"]::before { background: var(--accent-strong); }
+  .state-pill[data-state="error"] { color: var(--danger); border-color: var(--danger-line); background: var(--danger-soft); }
+  .state-pill[data-state="error"]::before { background: var(--danger); }
+  @media (prefers-reduced-motion: no-preference) {
+    .state-pill[data-state="listening"]::before,
+    .state-pill[data-state="speaking"]::before { animation: pill-pulse 1.5s ease-in-out infinite; }
+    .state-pill[data-state="thinking"]::before { animation: pill-pulse .9s ease-in-out infinite; }
+    @keyframes pill-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.8); } }
+  }
+
+  /* --- chat area grid --- */
+  .chat-area { position: relative; flex: 1 1 auto; min-height: 0; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr) minmax(320px, 400px); grid-template-rows: minmax(0, 1fr) auto; grid-template-areas: "chat avatar" "chat agent"; }
+  .chat-col { grid-area: chat; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .chat-surface { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: linear-gradient(180deg, rgba(27, 23, 39, .94), rgba(20, 17, 29, .94)); box-shadow: var(--shadow-1); overflow: hidden; }
+
+  #log { flex: 1 1 auto; display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+  .line { display: flex; flex-direction: column; gap: 8px; max-width: min(88%, 680px); padding: 9px 13px; border-radius: 14px; border: 1px solid transparent; font-size: .92rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .user { align-self: flex-end; background: var(--bg-3); border-color: var(--border-strong); border-bottom-right-radius: 4px; }
+  .assistant { align-self: flex-start; background: rgba(139, 124, 246, .10); border-color: rgba(139, 124, 246, .28); border-top-left-radius: 4px; }
+  .bc { align-self: flex-start; max-width: 92%; padding: 3px 11px; border: 1px dashed var(--border); border-radius: var(--pill); background: transparent; color: var(--text-muted); font-size: .8rem; }
+  .user.partial { background: transparent; border: 1px dashed var(--border-strong); color: var(--text-dim); }
+  .bc-chip { display: inline-block; margin: 0 3px; padding: 1px 8px; border: 1px solid var(--border); border-radius: var(--pill); background: var(--bg-1); color: var(--text-dim); font-size: .74rem; vertical-align: baseline; overflow-wrap: anywhere; }
+  .error { align-self: flex-start; background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger); }
+
+  /* --- attachments in log --- */
+  .line-atts, .agent-atts { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
+  .agent-atts { padding: 4px 8px 6px; }
+  .att-thumb-btn { padding: 0; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--bg-1); overflow: hidden; line-height: 0; transition: border-color var(--dur) var(--ease), transform var(--dur) var(--ease); }
+  .att-thumb-btn:hover { border-color: var(--accent-line); transform: translateY(-1px); }
+  .att-thumb { display: block; max-width: 240px; max-height: 180px; width: auto; height: auto; object-fit: contain; }
+  .att-card { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--bg-1); color: var(--text); font-size: .82rem; text-decoration: none; text-align: left; transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease); }
+  .att-card:hover { background: var(--bg-2); border-color: var(--accent-line); }
+  .att-kind { flex: 0 0 auto; display: grid; place-items: center; min-width: 36px; height: 26px; padding: 0 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-3); color: var(--text-dim); font-size: .62rem; font-weight: 700; letter-spacing: .05em; }
+  .att-kind[data-kind="text"] { background: var(--teal-soft); border-color: rgba(79, 209, 197, .35); color: var(--teal); }
+  .att-kind[data-kind="pdf"] { background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger); }
+  .att-meta { display: flex; flex-direction: column; min-width: 0; }
+  .att-name { max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .att-size { color: var(--text-muted); font-size: .72rem; }
+
+  /* --- composer --- */
+  .composer-wrap { flex: 0 0 auto; display: flex; flex-direction: column; gap: 8px; }
+  .attach-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .att-chip { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 5px 6px 5px 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--bg-2); font-size: .78rem; }
+  .att-chip-thumb { flex: 0 0 auto; width: 32px; height: 32px; border-radius: 7px; object-fit: cover; }
+  .att-chip-meta { display: flex; flex-direction: column; min-width: 0; }
+  .att-chip-name { max-width: 20ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .att-chip-size { color: var(--text-muted); font-size: .68rem; }
+  .att-chip-remove { flex: 0 0 auto; display: grid; place-items: center; width: 24px; height: 24px; border: 0; border-radius: 6px; background: transparent; color: var(--text-muted); font-size: .95rem; line-height: 1; }
+  .att-chip-remove:hover { background: var(--danger-soft); color: var(--danger); }
+  #composer { display: flex; align-items: flex-end; gap: 8px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-1); transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease); }
+  #composer:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft); }
+  #textInput { flex: 1 1 auto; min-width: 0; padding: 9px 10px; border: 0; border-radius: var(--radius-sm); background: transparent; font-size: .95rem; }
+  #textInput::placeholder { color: var(--text-muted); }
+  #textInput:focus { outline: none; }
+  #attachBtn { width: 40px; height: 40px; font-size: 1.1rem; }
+  #textSend { flex: 0 0 auto; }
+  .composer-hint { margin: 0; padding: 0 2px; color: var(--text-muted); font-size: .72rem; }
+
+  /* --- avatar stage --- */
+  #avatarPanel { grid-area: avatar; display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: radial-gradient(120% 80% at 50% 0%, rgba(139, 124, 246, .16), transparent 62%), linear-gradient(180deg, var(--bg-2), var(--bg-1)); box-shadow: var(--shadow-2); overflow: hidden; }
+  #avatarMount { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; width: 100%; overflow: hidden; }
+  .avatar-size { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; font-size: .74rem; color: var(--text-muted); }
+  .avatar-size input { flex: 1 1 auto; min-width: 0; height: 22px; }
+  .avatar-stage { margin: 0; display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; min-height: 0; }
+  .avatar-stage-frame { position: relative; box-sizing: border-box; aspect-ratio: 985 / 1232; height: min(100%, calc(var(--avatar-scale) * 1dvh)); max-width: 100%; border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: radial-gradient(100% 70% at 50% 105%, rgba(139, 124, 246, .22), transparent 65%), #0b0912; overflow: hidden; box-shadow: inset 0 0 48px rgba(139, 124, 246, .12); }
   .avatar-stage-canvas, .avatar-stage-fallback { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .avatar-stage-fallback[src=""] { display: none; }
   .avatar-stage-frame[data-state="live"] .avatar-stage-fallback { display: none; }
   .avatar-stage-frame:not([data-state="live"]) .avatar-stage-canvas { visibility: hidden; }
-  .avatar-stage-status { position: absolute; left: 8px; top: 8px; margin: 0; padding: 2px 8px; border-radius: 6px; background: #0f1a22; border: 1px solid #263a48; font-size: .75rem; color: #8fb4cc; }
-  .avatar-stage-status[hidden] { display: none; }
-  @media (min-width: 1000px) {
-    .chat-area { grid-template-columns: min(calc(calc(var(--avatar-scale) * 1dvh) * 985 / 1232), calc(100vw - 400px)) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-    #avatarPanel { container-type: size; }
-    #avatarMount { flex: 1 1 auto; }
-    .avatar-stage { width: min(100cqw, calc(min(calc(var(--avatar-scale) * 1dvh), calc(100cqh - 40px)) * 985 / 1232)); }
-  }
-  .chat-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
-  #log { flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; scrollbar-width: thin; scrollbar-color: #2b4254 transparent; }
-  #composer { flex: 0 0 auto; display: flex; gap: 8px; }
-  #textInput { flex: 1 1 auto; min-width: 0; padding: 8px 10px; border: 1px solid #2b4254; border-radius: 8px; background: #0b1015; color: #e8f0f7; font-size: 1rem; }
-  #textSend { flex: 0 0 auto; padding: 8px 16px; }
-  .line { padding: 8px 12px; border-radius: 8px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .user { background: #1c3040; align-self: flex-end; max-width: 85%; }
-  .assistant { background: #233d2f; max-width: 85%; }
-  .bc { background: transparent; color: #8fb4cc; font-size: .85rem; padding: 0 4px; }
-  .user.partial { background: transparent; border: 1px dashed #4f7fa3; color: #cfe3f2; opacity: .85; }
-  .bc-chip { display: inline-block; margin: 0 3px; font-size: .75rem; color: #8fb4cc; background: #132330; border-radius: 999px; padding: 1px 7px; vertical-align: baseline; overflow-wrap: anywhere; }
-  .error { background: #4a1f1f; color: #ffb4b4; }
-  #hint { flex: 0 0 auto; color: #8fa6b8; font-size: .82rem; margin-top: 8px; }
-  #settingsToggle { padding: 4px 10px; background: #1c3040; font-size: 1rem; }
-  #settingsPanel { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 10px; border: 1px solid #263a48; border-radius: 8px; background: #0f1a22; font-size: .9rem; }
-  #settingsPanel[hidden] { display: none; }
-  #assistantName { width: 160px; padding: 5px 8px; border: 1px solid #2b4254; border-radius: 6px; background: #0b1015; color: #e8f0f7; }
-  #settingsSave { padding: 5px 12px; font-size: .85rem; }
-  #settingsMsg { color: #8fb4cc; font-size: .82rem; overflow-wrap: anywhere; }
-  #settingsPanel select, #settingsPanel input[type="text"], #settingsPanel input[type="file"] { padding: 5px 8px; border: 1px solid #2b4254; border-radius: 6px; background: #0b1015; color: #e8f0f7; max-width: 100%; }
-  #ttsBackend, #voiceSelect { width: 220px; max-width: 100%; }
-  #voiceNote { flex: 1 1 100%; color: #e6c07b; font-size: .82rem; overflow-wrap: anywhere; }
-  #voiceNote[hidden] { display: none; }
-  #voiceGenForm { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding-top: 6px; border-top: 1px solid #263a48; }
-  #voiceGenName, #voiceGenLabel { width: 150px; }
-  #voiceGenName { font-family: "Cascadia Mono", Consolas, monospace; }
-  #voiceGenBtn { padding: 5px 12px; font-size: .85rem; }
-  #voiceGenMsg { color: #8fb4cc; font-size: .82rem; overflow-wrap: anywhere; }
-  #settingsPanel label.inline-check { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-  #toasts { position: fixed; top: calc(16px + env(safe-area-inset-top, 0px)); right: calc(16px + env(safe-area-inset-right, 0px)); z-index: 1000; display: flex; flex-direction: column; gap: 8px; max-width: min(360px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))); max-height: calc(100dvh - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); overflow-y: auto; overscroll-behavior: contain; pointer-events: none; }
-  .toast { background: #4a1f1f; color: #ffd0d0; border: 1px solid #a34a4a; border-radius: 8px; padding: 10px 14px; font-size: .9rem; line-height: 1.4; box-shadow: 0 4px 16px rgba(0, 0, 0, .4); overflow-wrap: anywhere; pointer-events: auto; }
-  .toast.success { background: #1c3040; color: #d9e8f4; border-color: #3a5568; }
-  .agent-pane-meta { margin-top: 2px; color: #7f9db3; font-size: .68rem; overflow-wrap: anywhere; }
-  .agent-pane-meta[hidden] { display: none; }
-  .agent-retry { color: #e6c07b; }
-  .agent-steer { color: #a9c9df; font-style: italic; }
-  #agentPanel { flex: 0 1 auto; max-height: 38dvh; min-height: 0; display: flex; flex-direction: column; margin-top: 10px; border: 1px solid #263a48; border-radius: 8px; background: #0b1015; overflow: hidden; font-family: "Cascadia Mono", Consolas, "Courier New", monospace; }
-  #agentPanel[hidden] { display: none; }
-  #agentHeader { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #0f1a22; border-bottom: 1px solid #263a48; font-size: .85rem; color: #cfe3f2; }
-  #agentHeader .agent-title { font-weight: 600; }
-  #agentStatus { padding: 1px 8px; border-radius: 999px; background: #1c3040; color: #8fb4cc; font-size: .75rem; }
-  #agentStatus[data-busy="1"] { background: #7a5a16; color: #fff; }
-  #agentToggle { margin-left: auto; padding: 2px 8px; font-size: .8rem; border-radius: 4px; background: #1c3040; }
-  #agentQueued { padding: 5px 10px; background: #0d151c; border-bottom: 1px solid #263a48; font-size: .72rem; color: #8fb4cc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #agentGrid { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; padding: 8px; }
-  .agent-pane { display: flex; flex-direction: column; min-width: 0; border: 1px solid #263a48; border-radius: 6px; background: #0b1015; overflow: hidden; }
-  .agent-pane-head { padding: 5px 8px; background: #0f1a22; border-bottom: 1px solid #263a48; font-size: .75rem; min-width: 0; }
+  .avatar-stage-status { position: absolute; left: 10px; top: 10px; margin: 0; padding: 2px 9px; border: 1px solid var(--border-strong); border-radius: var(--pill); background: rgba(11, 9, 18, .78); font-size: .72rem; color: var(--text-dim); }
+
+  /* --- agent panel --- */
+  #agentPanel { grid-area: agent; display: flex; flex-direction: column; max-height: 38dvh; min-height: 0; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-1); overflow: hidden; font-family: var(--font-mono); }
+  #agentHeader { display: flex; align-items: center; gap: 8px; padding: 7px 11px; border-bottom: 1px solid var(--border); background: var(--bg-2); font-family: var(--font-sans); font-size: .82rem; color: var(--text-dim); }
+  .agent-title { font-weight: 700; color: var(--text); }
+  #agentStatus { padding: 1px 9px; border-radius: var(--pill); background: var(--bg-3); color: var(--text-muted); font-size: .72rem; }
+  #agentStatus[data-busy="1"] { background: rgba(231, 194, 125, .16); color: var(--warn); }
+  #agentQueued { padding: 5px 11px; border-bottom: 1px solid var(--border); background: var(--bg-1); font-size: .72rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #agentGrid { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; padding: 9px; }
+  .agent-pane { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-2); overflow: hidden; }
+  .agent-pane-head { padding: 6px 9px; border-bottom: 1px solid var(--border); background: var(--bg-3); font-size: .74rem; min-width: 0; }
   .agent-pane-top { display: flex; align-items: center; gap: 6px; }
-  .agent-pane-id { color: #cfe3f2; font-weight: 600; }
-  .agent-badge { padding: 0 7px; border-radius: 999px; font-size: .68rem; background: #1c3040; color: #8fb4cc; white-space: nowrap; }
-  .agent-badge[data-status="running"] { background: #7a5a16; color: #fff; }
-  .agent-badge[data-status="done"] { background: #1f6f4a; color: #d9ffe9; }
-  .agent-badge[data-status="failed"] { background: #4a1f1f; color: #ffb4b4; }
-  .agent-badge[data-status="cancelled"] { background: #2a2f36; color: #b9c2cc; }
-  .agent-pane-goal { margin-top: 2px; color: #8fb4cc; font-size: .72rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .agent-pane-log { flex: 1 1 auto; box-sizing: border-box; padding: 6px 8px; min-height: 56px; max-height: 220px; overflow-y: auto; font-size: .78rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; color: #c8d8e4; }
+  .agent-pane-id { color: var(--text); font-weight: 700; }
+  .agent-badge { padding: 0 8px; border-radius: var(--pill); font-size: .66rem; background: var(--bg-1); color: var(--text-muted); white-space: nowrap; }
+  .agent-badge[data-status="running"] { background: rgba(231, 194, 125, .18); color: var(--warn); }
+  .agent-badge[data-status="done"] { background: var(--teal-soft); color: var(--teal); }
+  .agent-badge[data-status="failed"] { background: var(--danger-soft); color: var(--danger); }
+  .agent-badge[data-status="cancelled"] { background: var(--bg-1); color: var(--text-muted); }
+  .agent-pane-goal { margin-top: 2px; color: var(--text-dim); font-size: .72rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .agent-pane-meta { margin-top: 2px; color: var(--text-muted); font-size: .66rem; overflow-wrap: anywhere; }
+  .agent-pane-log { flex: 1 1 auto; box-sizing: border-box; padding: 6px 9px; min-height: 56px; max-height: 220px; overflow-y: auto; font-size: .76rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; color: var(--text-dim); }
   .agent-line { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
-  .agent-line.agent-text { color: #e8f0f7; }
-  .agent-ask { color: #8fb4cc; }
-  .agent-tool { color: #a9c9df; }
-  .agent-ok { color: #7ee2a8; }
-  .agent-fail { color: #ff9b9b; }
-  .agent-result { color: #8fb4cc; }
+  .agent-line.agent-text { color: var(--text); }
+  .agent-ask, .agent-result { color: var(--text-dim); }
+  .agent-tool { color: var(--text-muted); }
+  .agent-ok { color: var(--ok); }
+  .agent-fail { color: var(--danger); }
+  .agent-retry { color: var(--warn); }
+  .agent-steer { color: var(--teal); font-style: italic; }
+
+  /* --- drop overlay --- */
+  .drop-overlay { position: absolute; inset: 0; z-index: 40; display: grid; place-items: center; border: 2px dashed var(--accent-line); border-radius: var(--radius-lg); background: rgba(11, 9, 18, .82); color: var(--accent-strong); font-weight: 600; pointer-events: none; }
+  .drop-overlay p { margin: 0; padding: 12px 20px; border: 1px solid var(--accent-line); border-radius: var(--pill); background: var(--accent-soft); }
+
+  /* --- settings drawer --- */
+  #drawerBackdrop { position: fixed; inset: 0; z-index: 890; background: rgba(6, 5, 10, .62); }
+  #settingsPanel { position: fixed; top: 0; right: 0; bottom: 0; z-index: 900; width: min(420px, 92vw); display: flex; flex-direction: column; gap: 16px; padding: calc(18px + env(safe-area-inset-top, 0px)) calc(18px + env(safe-area-inset-right, 0px)) calc(18px + env(safe-area-inset-bottom, 0px)) 18px; border-left: 1px solid var(--border); background: var(--bg-1); box-shadow: var(--shadow-3); overflow-y: auto; overscroll-behavior: contain; }
+  #settingsPanel:focus { outline: none; }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .drawer-title { margin: 0; font-size: .96rem; font-weight: 700; }
+  .field-group { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .group-title { margin: 0; font-size: .7rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--text-muted); }
+  .field { display: flex; flex-direction: column; gap: 6px; font-size: .8rem; color: var(--text-dim); }
+  .field > input[type="text"], #settingsPanel select, #settingsPanel input[type="file"] { width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-2); font-size: .86rem; max-width: 100%; }
+  .field > input[type="text"]:focus-visible, #settingsPanel select:focus-visible { border-color: var(--accent-line); }
+  .inline-check { display: inline-flex; align-items: center; gap: 8px; font-size: .82rem; color: var(--text-dim); }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .note { margin: 0; color: var(--text-muted); font-size: .76rem; overflow-wrap: anywhere; }
+  .note.warn { color: var(--warn); }
+  #voiceGenForm { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px dashed var(--border); }
+  #voiceGenForm > label { font-size: .8rem; color: var(--text-dim); }
+  #voiceGenName { font-family: var(--font-mono); }
+  #voiceGenBtn { align-self: flex-start; }
+  #hint { padding-top: 14px; border-top: 1px solid var(--border); }
+
+  /* --- attachment modal --- */
+  #attachModal { position: fixed; inset: 0; z-index: 950; display: grid; place-items: center; padding: 18px; background: rgba(6, 5, 10, .8); }
+  .modal-card { display: flex; flex-direction: column; gap: 10px; max-width: min(900px, 100%); max-height: 100%; padding: 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--bg-1); box-shadow: var(--shadow-3); }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .modal-title { margin: 0; font-size: .86rem; overflow-wrap: anywhere; }
+  .modal-body { min-height: 0; display: flex; overflow: auto; }
+  .modal-image { display: block; max-width: 100%; max-height: 78dvh; border-radius: var(--radius); }
+  .modal-text { margin: 0; max-height: 78dvh; overflow: auto; padding: 12px; border-radius: var(--radius); background: var(--bg); font-family: var(--font-mono); font-size: .78rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  /* --- toasts --- */
+  #toasts { position: fixed; top: calc(16px + env(safe-area-inset-top, 0px)); right: calc(16px + env(safe-area-inset-right, 0px)); z-index: 1000; display: flex; flex-direction: column; gap: 8px; max-width: min(360px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))); max-height: calc(100dvh - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); overflow-y: auto; overscroll-behavior: contain; pointer-events: none; }
+  .toast { padding: 10px 14px; border: 1px solid var(--danger-line); border-radius: var(--radius); background: var(--danger-soft); color: var(--danger); font-size: .86rem; line-height: 1.4; box-shadow: var(--shadow-2); overflow-wrap: anywhere; pointer-events: auto; }
+  .toast.success { border-color: var(--border-strong); background: var(--bg-2); color: var(--text); }
+  @media (prefers-reduced-motion: no-preference) {
+    .toast { animation: toast-in var(--dur) var(--ease); }
+    @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+    #settingsPanel { animation: drawer-in var(--dur) var(--ease); }
+    @keyframes drawer-in { from { opacity: .4; transform: translateX(18px); } to { opacity: 1; transform: none; } }
+    #drawerBackdrop { animation: fade-in var(--dur) var(--ease); }
+    @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+  }
+
+  /* --- tablet --- */
+  @media (max-width: 1099px) and (min-width: 721px) {
+    .chat-area { grid-template-columns: minmax(0, 1fr) minmax(250px, 320px); gap: 12px; }
+    #agentGrid { max-height: min(42dvh, 360px); }
+  }
+
+  /* --- touch / narrow: agent pane accordion --- */
   @media (max-width: 999px) {
-    main {
-      --avatar-limit: max(88px, min(36dvh, calc(100dvh - 450px)));
-      padding: calc(10px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right, 0px)) calc(8px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px));
-      overflow-y: auto;
-      overflow-x: hidden;
-      overscroll-behavior: contain;
-    }
-    main:has(#agentPanel:not([hidden])) { --avatar-limit: max(88px, min(26dvh, calc(100dvh - 700px))); }
-    main:has(#settingsPanel:not([hidden])) { --avatar-limit: max(88px, min(24dvh, calc(100dvh - 560px))); }
-    main:has(#agentPanel:not([hidden])):has(#settingsPanel:not([hidden])) { --avatar-limit: max(88px, min(20dvh, calc(100dvh - 780px))); }
-    main:has(#settingsPanel:not([hidden])) #hint { display: none; }
-    h1 { font-size: 1.1rem; margin-bottom: 6px; }
-    .bar { gap: 8px; margin-bottom: 8px; }
-    button { min-height: 44px; }
-    #toggle { padding: 10px 16px; }
-    #volume { width: 76px; height: 44px; }
-    #settingsToggle { min-width: 44px; padding: 0 6px; }
-    .avatar-size input { height: 44px; }
-    .chat-area { flex: 1 1 0; min-height: 248px; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(96px, 1fr); gap: 8px; }
-    #log { min-height: 96px; }
-    #textInput { min-height: 44px; box-sizing: border-box; font-size: 16px; }
-    #hint { margin-top: 6px; font-size: .78rem; line-height: 1.35; }
-    #settingsPanel { padding: 8px; gap: 6px 8px; }
-    #settingsPanel label { flex: 1 1 100%; }
-    #assistantName { flex: 1 1 100%; width: 100%; min-width: 0; min-height: 44px; box-sizing: border-box; font-size: 16px; padding: 8px 10px; }
-    #settingsSave { min-width: 72px; padding: 8px 16px; font-size: .95rem; }
-    #ttsBackend, #voiceSelect, #voiceGenName, #voiceGenLabel, #voiceGenFile { flex: 1 1 100%; width: 100%; min-width: 0; min-height: 44px; box-sizing: border-box; font-size: 16px; }
-    #voiceGenBtn { min-width: 96px; padding: 8px 16px; font-size: .95rem; }
-    #agentPanel { flex: 0 0 auto; max-height: 32dvh; margin-top: 8px; }
-    #agentHeader { min-height: 44px; box-sizing: border-box; padding: 4px 8px; }
-    #agentToggle { min-width: 44px; min-height: 44px; padding: 0 12px; font-size: 1rem; display: inline-flex; align-items: center; justify-content: center; }
-    #agentGrid { padding: 6px; gap: 6px; }
-    .agent-pane-head { min-height: 44px; box-sizing: border-box; padding: 6px 10px; cursor: pointer; display: flex; flex-direction: column; justify-content: center; }
-    .agent-pane-head:active { background: #162632; }
-    .agent-pane-top::after { content: "\25B8"; margin-left: auto; color: #8fb4cc; }
+    .agent-pane-head { min-height: 44px; padding: 6px 10px; cursor: pointer; display: flex; flex-direction: column; justify-content: center; }
+    .agent-pane-top::after { content: "\25B8"; margin-left: auto; color: var(--text-muted); }
     .agent-pane.open .agent-pane-top::after { content: "\25BE"; }
     .agent-pane:not(.open) .agent-pane-log { display: none; }
     .agent-pane.open .agent-pane-log { display: block; min-height: 0; max-height: min(200px, 16dvh); }
   }
-  @media (max-width: 767px) {
-    #agentGrid { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(240px, 84vw); overflow: auto; overscroll-behavior: contain; }
-    main:has(#settingsPanel:not([hidden])) { --avatar-limit: max(88px, min(36dvh, calc(100dvh - 450px))); }
-    #settingsPanel {
-      position: fixed;
-      left: calc(10px + env(safe-area-inset-left, 0px));
-      right: calc(10px + env(safe-area-inset-right, 0px));
-      bottom: calc(10px + env(safe-area-inset-bottom, 0px));
-      z-index: 900;
-      margin: 0;
-      max-height: min(60dvh, 320px);
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      box-shadow: 0 -6px 24px rgba(0, 0, 0, .45);
-    }
-    main:has(#agentPanel:not([hidden])):has(#settingsPanel:not([hidden])) { --avatar-limit: max(88px, min(20dvh, calc(100dvh - 780px))); }
+
+  /* --- mobile --- */
+  @media (max-width: 720px) {
+    .app { height: 100dvh; padding: calc(8px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right, 0px)) 0 calc(10px + env(safe-area-inset-left, 0px)); gap: 8px; }
+    .topbar { flex-wrap: wrap; gap: 8px; padding-bottom: 8px; }
+    .brand-mark { width: 30px; height: 30px; font-size: .9rem; }
+    .brand-title { font-size: .9rem; }
+    .brand-sub { display: none; }
+    .topbar-controls { gap: 6px; flex: 1 1 100%; flex-wrap: nowrap; }
+    .topbar-controls .btn { white-space: nowrap; padding: 8px 12px; }
+    .volume-label, .volume-val { display: none; }
+    #volume { width: 56px; height: 44px; }
+    .btn { min-height: 44px; padding: 8px 14px; }
+    .icon-btn { width: 44px; height: 44px; }
+    .state-pill { padding: 4px 10px; font-size: .74rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .chat-area { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; grid-template-areas: "avatar" "chat" "agent"; gap: 8px; }
+    #avatarPanel { padding: 8px 10px; border-radius: var(--radius); gap: 6px; }
+    #avatarMount { flex: 0 0 auto; max-height: 22dvh; }
+    .avatar-stage { height: auto; }
+    .avatar-stage-frame { height: min(calc(var(--avatar-scale) * 1dvh), 22dvh); border-radius: var(--radius); }
+    .avatar-size input { height: 40px; }
+    .chat-surface { padding: 10px; gap: 8px; border-radius: var(--radius); }
+    .chat-col { padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }
+    #log { padding-right: 2px; }
+    .line { max-width: 94%; }
+    .composer-wrap { gap: 6px; }
+    #composer { padding: 6px; gap: 6px; }
+    #textInput { font-size: 16px; min-height: 40px; padding: 8px; }
+    #attachBtn { width: 44px; height: 44px; }
+    #textSend { min-height: 44px; }
+    .composer-hint { display: none; }
+    .att-thumb { max-width: 160px; max-height: 140px; }
+    #agentPanel { max-height: 30dvh; }
+    #agentGrid { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(230px, 82vw); overflow: auto; overscroll-behavior: contain; padding: 6px; gap: 6px; }
+    #settingsPanel { position: fixed; inset: 0; width: auto; max-width: none; border-left: 0; padding: calc(14px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px)) calc(14px + env(safe-area-inset-left, 0px)); }
+    .field > input[type="text"], #settingsPanel select, #settingsPanel input[type="file"] { font-size: 16px; min-height: 44px; }
+    #attachModal { padding: 10px; }
+    .modal-image { max-height: 70dvh; }
+    #toasts { top: calc(10px + env(safe-area-inset-top, 0px)); right: calc(10px + env(safe-area-inset-right, 0px)); }
   }
-  @media (min-width: 768px) and (max-width: 999px) {
-    main { --avatar-limit: max(88px, min(40dvh, calc(100dvh - 430px))); }
-    #settingsPanel { max-height: min(42dvh, 360px); overflow-y: auto; overscroll-behavior: contain; }
-    main:has(#agentPanel:not([hidden])) { --avatar-limit: max(88px, min(26dvh, calc(100dvh - 640px))); }
-    main:has(#settingsPanel:not([hidden])) { --avatar-limit: max(88px, min(28dvh, calc(100dvh - 520px))); }
-    main:has(#agentPanel:not([hidden])):has(#settingsPanel:not([hidden])) { --avatar-limit: max(88px, min(20dvh, calc(100dvh - 780px))); }
-    main:has(#agentPanel:not([hidden])):has(#settingsPanel:not([hidden])) #agentPanel { max-height: 26dvh; }
-  }
-  @media (max-width: 999px) and (max-height: 500px) and (orientation: landscape) {
-    main { --avatar-limit: max(90px, min(46dvh, calc(100dvh - 200px))); }
-    .chat-area { min-height: 150px; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: minmax(96px, 1fr); }
-    #avatarPanel { width: 32vw; max-width: 240px; }
-    .avatar-size { max-width: 100%; }
-    #hint { display: none; }
-    h1 { font-size: .95rem; margin-bottom: 4px; }
-    #agentPanel { max-height: 26dvh; }
-    main:has(#agentPanel:not([hidden])):has(#settingsPanel:not([hidden])) { --avatar-limit: max(88px, min(20dvh, calc(100dvh - 780px))); }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
   }
 </style>
 </head>
 <body>
-<main>
-  <h1>声のあいづち付きエージェント</h1>
-  <div class="bar">
-    <button id="toggle">会話を始める</button>
-    <span id="state" data-state="idle">idle</span>
-    <label>音量
-      <input id="volume" type="range" min="0" max="100" step="1" aria-label="音量">
-      <span id="volumeVal">100%</span>
-    </label>
-    <button id="settingsToggle" type="button" aria-label="設定" aria-expanded="false">⚙</button>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">H</span>
+      <div class="brand-text">
+        <h1 class="brand-title">声のあいづち付きエージェント</h1>
+        <span class="brand-sub">AizuchiMate</span>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <span id="state" class="state-pill" data-state="idle" role="status" aria-live="polite">idle</span>
+      <button id="toggle" class="btn btn-primary" type="button">会話を始める</button>
+      <label class="volume-control" for="volume">
+        <span class="volume-label">音量</span>
+        <input id="volume" type="range" min="0" max="100" step="1" aria-label="音量">
+        <span id="volumeVal" class="volume-val">100%</span>
+      </label>
+      <button id="agentToggle" class="icon-btn" type="button" aria-label="エージェントログを折りたたむ" title="エージェント">−</button>
+      <button id="settingsToggle" class="icon-btn" type="button" aria-label="設定" aria-expanded="false" title="設定">⚙</button>
+    </div>
+  </header>
+  <div class="chat-area">
+    <aside id="avatarPanel" aria-label="アバター">
+      <div id="avatarMount"></div>
+      <label class="avatar-size" for="avatarScale">サイズ
+        <input id="avatarScale" type="range" min="30" max="100" step="1" aria-label="アバターサイズ">
+        <span id="avatarScaleVal">60%</span>
+      </label>
+    </aside>
+    <section class="chat-col" aria-label="会話">
+      <div class="chat-surface">
+        <div id="log" role="log" aria-live="polite" aria-label="会話ログ"></div>
+        <div class="composer-wrap">
+          <div id="attachChips" class="attach-chips" hidden></div>
+          <form id="composer" autocomplete="off">
+            <button id="attachBtn" class="icon-btn" type="button" aria-label="ファイルを添付" title="ファイルを添付">＋</button>
+            <input id="attachInput" type="file" multiple hidden accept=".png,.jpg,.jpeg,.gif,.webp,.txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.log,.py,.js,.ts,.tsx,.jsx,.html,.htm,.css,.yml,.yaml,.xml,.ini,.conf,.toml,.c,.h,.cpp,.hpp,.cs,.go,.rs,.java,.kt,.sql,.sh,.bash,.ps1,.bat,.cmd,.vue,.svelte,.rb,.php,.swift,.dart,.lua,.r,.tex,.pdf">
+            <input id="textInput" type="text" maxlength="4000" placeholder="メッセージを入力（Enterで送信）" aria-label="テキストメッセージ">
+            <button id="textSend" class="btn btn-primary" type="submit">送信</button>
+          </form>
+          <p class="composer-hint">ドラッグ&amp;ドロップや画像の貼り付けでも添付できるよ（最大5件・25MB）</p>
+        </div>
+      </div>
+    </section>
+    <section id="agentPanel" hidden>
+      <div id="agentHeader">
+        <span class="agent-title">エージェント（pi）</span>
+        <span id="agentStatus" data-busy="0">待機</span>
+      </div>
+      <div id="agentQueued" hidden></div>
+      <div id="agentGrid"></div>
+    </section>
+    <div id="dropOverlay" class="drop-overlay" hidden><p>ここにドロップして添付</p></div>
   </div>
-  <div id="settingsPanel" hidden>
-    <label for="assistantName">アシスタント名</label>
-    <input id="assistantName" type="text" maxlength="30" autocomplete="off">
+</div>
+<div id="drawerBackdrop" hidden></div>
+<aside id="settingsPanel" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" tabindex="-1" hidden>
+  <div class="drawer-head">
+    <h2 class="drawer-title" id="settingsTitle">設定</h2>
+    <button id="settingsClose" class="icon-btn" type="button" aria-label="設定を閉じる">×</button>
+  </div>
+  <section class="field-group">
+    <h3 class="group-title">アシスタント</h3>
+    <div class="field">
+      <label for="assistantName">アシスタント名</label>
+      <input id="assistantName" type="text" maxlength="30" autocomplete="off">
+    </div>
     <label class="inline-check" for="actingTags">
       <input id="actingTags" type="checkbox" checked>
       演技タグ（音響監督）
     </label>
-    <span id="actingNote" hidden>未導入（.venv-acting が必要）</span>
-    <button id="settingsSave" type="button">保存</button>
-    <span id="settingsMsg" aria-live="polite"></span>
-    <label for="ttsBackend">TTS バックエンド</label>
-    <select id="ttsBackend" aria-label="TTS バックエンド"></select>
-    <label for="voiceSelect">音声モデル</label>
-    <select id="voiceSelect" aria-label="音声モデル"></select>
-    <div id="voiceNote" hidden></div>
+    <span id="actingNote" class="note warn" hidden>未導入（.venv-acting が必要）</span>
+    <div class="row">
+      <button id="settingsSave" class="btn" type="button">保存</button>
+      <span id="settingsMsg" class="note" aria-live="polite"></span>
+    </div>
+  </section>
+  <section class="field-group">
+    <h3 class="group-title">音声</h3>
+    <div class="field">
+      <label for="ttsBackend">TTS バックエンド</label>
+      <select id="ttsBackend" aria-label="TTS バックエンド"></select>
+    </div>
+    <div class="field">
+      <label for="voiceSelect">音声モデル</label>
+      <select id="voiceSelect" aria-label="音声モデル"></select>
+    </div>
+    <div id="voiceNote" class="note warn" hidden></div>
     <div id="voiceGenForm">
       <label for="voiceGenName">音声生成（参照 WAV から）</label>
       <input id="voiceGenName" type="text" maxlength="32" autocomplete="off" placeholder="voice id (例: nilou)" pattern="[a-z0-9][a-z0-9_-]{0,31}" title="英小文字・数字・_・-（1〜32文字、先頭は英数字）">
       <input id="voiceGenLabel" type="text" maxlength="40" autocomplete="off" placeholder="ラベル (任意)">
       <input id="voiceGenFile" type="file" accept=".wav,audio/wav" aria-label="参照 WAV">
       <label class="inline-check"><input id="voiceGenReplace" type="checkbox"> 上書き</label>
-      <button id="voiceGenBtn" type="button">生成</button>
-      <span id="voiceGenMsg" aria-live="polite"></span>
+      <button id="voiceGenBtn" class="btn" type="button">生成</button>
+      <span id="voiceGenMsg" class="note" aria-live="polite"></span>
     </div>
-  </div>
-  <div class="chat-area">
-    <aside id="avatarPanel" aria-label="アバター">
-      <div id="avatarMount"></div>
-      <label class="avatar-size">サイズ
-        <input id="avatarScale" type="range" min="30" max="100" step="1" aria-label="アバターサイズ">
-        <span id="avatarScaleVal">60%</span>
-      </label>
-    </aside>
-    <div class="chat-col">
-      <div id="log"></div>
-      <form id="composer" autocomplete="off">
-        <input id="textInput" type="text" maxlength="4000" placeholder="メッセージを入力（Enterで送信）" aria-label="テキストメッセージ">
-        <button id="textSend" type="submit">送信</button>
-      </form>
-    </div>
-  </div>
-  <section id="agentPanel" hidden>
-    <div id="agentHeader">
-      <span class="agent-title">エージェント（pi）</span>
-      <span id="agentStatus" data-busy="0">待機</span>
-      <button id="agentToggle" type="button" aria-label="エージェントログを折りたたむ">−</button>
-    </div>
-    <div id="agentQueued" hidden></div>
-    <div id="agentGrid"></div>
   </section>
-  <div id="hint">マイク使用を許可すると、声に合わせてあいづちと返答が返ります。下の入力欄からテキストでも送信できます。</div>
-</main>
+  <p id="hint" class="note">マイク使用を許可すると、声に合わせてあいづちと返答が返ります。下の入力欄からテキストでも送信できます。</p>
+</aside>
+<div id="attachModal" role="dialog" aria-modal="true" aria-labelledby="attachModalTitle" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 class="modal-title" id="attachModalTitle"></h2>
+      <button id="attachModalClose" class="icon-btn" type="button" aria-label="閉じる">×</button>
+    </div>
+    <div id="attachModalBody" class="modal-body"></div>
+  </div>
+</div>
 <div id="toasts" role="status" aria-live="polite"></div>
 <script>
 (() => {
@@ -278,6 +438,18 @@
   const $voiceGenBtn = document.getElementById("voiceGenBtn");
   const $voiceGenMsg = document.getElementById("voiceGenMsg");
   const $toasts = document.getElementById("toasts");
+  const $chatArea = document.querySelector(".chat-area");
+  const $attachBtn = document.getElementById("attachBtn");
+  const $attachInput = document.getElementById("attachInput");
+  const $attachChips = document.getElementById("attachChips");
+  const $dropOverlay = document.getElementById("dropOverlay");
+  const $drawerBackdrop = document.getElementById("drawerBackdrop");
+  const $settingsClose = document.getElementById("settingsClose");
+  const $modal = document.getElementById("attachModal");
+  const $modalTitle = document.getElementById("attachModalTitle");
+  const $modalBody = document.getElementById("attachModalBody");
+  const $modalClose = document.getElementById("attachModalClose");
+  const $textSend = document.getElementById("textSend");
   let assistantName = "ヘルタ";
   function assistantPrefix() { return assistantName + ": "; }
   function showToast(message, kind = "error") {
@@ -287,6 +459,140 @@
     div.textContent = String(message || "");
     $toasts.appendChild(div);
     setTimeout(() => { if (div.parentNode) div.parentNode.removeChild(div); }, 5000);
+  }
+
+  // --- attachments: shared rendering (log / agent pane) ---
+  const ATTACH_ID_RE = /^[0-9a-f]{16}$/;
+  const ATTACH_KINDS = ["image", "text", "pdf"];
+  let lastModalFocus = null;
+  // mirrors server url_for(): urllib quote(name, safe="")
+  function quoteAttachName(name) {
+    return encodeURIComponent(name).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  }
+  function normalizeAttachments(list) {
+    const out = [];
+    if (!Array.isArray(list)) return out;
+    for (const a of list) {
+      if (!a || typeof a !== "object") continue;
+      if (typeof a.id !== "string" || !ATTACH_ID_RE.test(a.id)) continue;
+      if (!ATTACH_KINDS.includes(a.kind)) continue;
+      if (typeof a.name !== "string") continue;
+      if (typeof a.url !== "string") continue;
+      if (a.url !== "/attachments/" + a.id + "/" + quoteAttachName(a.name)) continue;
+      const size = typeof a.size === "number" && Number.isFinite(a.size) && a.size >= 0 ? a.size : 0;
+      out.push({ id: a.id, name: a.name, kind: a.kind, size, url: a.url });
+    }
+    return out;
+  }
+  function formatBytes(n) {
+    const size = Number(n) || 0;
+    if (size < 1024) return size + " B";
+    if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
+    return (size / (1024 * 1024)).toFixed(1) + " MB";
+  }
+  function rowTextNode(el) {
+    if (!el || typeof el.querySelector !== "function") return el;
+    return el.querySelector(".line-text") || el.querySelector(".flow") || el;
+  }
+  function closeAttachModal() {
+    if (!$modal) return;
+    $modal.hidden = true;
+    if ($modalBody) $modalBody.textContent = "";
+    if (lastModalFocus && typeof lastModalFocus.focus === "function") {
+      try { lastModalFocus.focus(); } catch (_) {}
+    }
+    lastModalFocus = null;
+  }
+  function openAttachModal(title) {
+    if (!$modal) return;
+    lastModalFocus = document.activeElement;
+    if ($modalTitle) $modalTitle.textContent = title;
+    if ($modalBody) $modalBody.textContent = "";
+    $modal.hidden = false;
+    if ($modalClose) $modalClose.focus();
+  }
+  function openImageModal(a) {
+    openAttachModal(a.name);
+    if (!$modalBody) return;
+    const img = document.createElement("img");
+    img.className = "modal-image";
+    img.src = a.url;
+    img.alt = a.name;
+    $modalBody.appendChild(img);
+  }
+  async function openTextModal(a) {
+    openAttachModal(a.name);
+    if (!$modalBody) return;
+    const pre = document.createElement("pre");
+    pre.className = "modal-text";
+    pre.textContent = "読み込み中…";
+    $modalBody.appendChild(pre);
+    try {
+      const res = await fetch(a.url);
+      if (!res || !res.ok) throw new Error("open failed");
+      pre.textContent = await res.text();
+    } catch (_) {
+      pre.textContent = "開けなかった";
+      showToast("テキストを開けなかった");
+    }
+  }
+  function attCardInner(a) {
+    const frag = document.createDocumentFragment();
+    const icon = document.createElement("span");
+    icon.className = "att-kind";
+    icon.dataset.kind = a.kind;
+    icon.textContent = a.kind === "pdf" ? "PDF" : "TXT";
+    const meta = document.createElement("span");
+    meta.className = "att-meta";
+    const name = document.createElement("span");
+    name.className = "att-name";
+    name.textContent = a.name;
+    name.title = a.name;
+    const size = document.createElement("span");
+    size.className = "att-size";
+    size.textContent = formatBytes(a.size);
+    meta.append(name, size);
+    frag.append(icon, meta);
+    return frag;
+  }
+  function createAttNode(a) {
+    if (a.kind === "image") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "att-thumb-btn";
+      btn.setAttribute("aria-label", a.name + " を拡大表示");
+      const img = document.createElement("img");
+      img.className = "att-thumb";
+      img.src = a.url;
+      img.alt = a.name;
+      img.loading = "lazy";
+      btn.appendChild(img);
+      btn.addEventListener("click", () => openImageModal(a));
+      return btn;
+    }
+    if (a.kind === "pdf") {
+      const link = document.createElement("a");
+      link.className = "att-card";
+      link.href = a.url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.appendChild(attCardInner(a));
+      return link;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "att-card";
+    btn.appendChild(attCardInner(a));
+    btn.addEventListener("click", () => { openTextModal(a); });
+    return btn;
+  }
+  function appendAttachments(el, atts) {
+    const list = normalizeAttachments(atts);
+    if (!list.length || !el) return;
+    const box = document.createElement("div");
+    box.className = "line-atts";
+    for (const a of list) box.appendChild(createAttNode(a));
+    el.appendChild(box);
   }
   let avatarStage = null;
   function initAvatar() {
@@ -353,7 +659,7 @@
       for (const oldPrefix of prevs) {
         if (oldPrefix && entry.text.startsWith(oldPrefix + ": ")) {
           entry.text = assistantPrefix() + entry.text.slice(oldPrefix.length + 2);
-          row.el.textContent = entry.text;
+          rowTextNode(row.el).textContent = entry.text;
           changed = true;
           break;
         }
@@ -374,15 +680,19 @@
     $log.scrollTop = $log.scrollHeight;
   }
   function createLogLine(kind, text) {
-    const div = document.createElement("div");
-    div.className = "line " + kind;
-    div.textContent = text;
-    return div;
+    const wrap = document.createElement("div");
+    wrap.className = "line " + kind;
+    const body = document.createElement("span");
+    body.className = "line-text";
+    body.textContent = text;
+    wrap.appendChild(body);
+    return wrap;
   }
   function createPartsLine(kind, parts) {
     const el = document.createElement("div");
     el.className = "line " + kind;
     const flow = document.createElement("span");
+    flow.className = "flow";
     for (const p of parts) {
       if (typeof p.chip === "string") {
         const chip = document.createElement("span");
@@ -415,11 +725,15 @@
       if (!parts.length) return null;
       const entry = { kind: e.kind, parts };
       if (typeof e.seq === "number") entry.seq = e.seq;
+      const atts = normalizeAttachments(e.attachments);
+      if (atts.length) entry.attachments = atts;
       return entry;
     }
     if (typeof e.text !== "string") return null;
     const entry = { kind: e.kind, text: e.text };
     if (typeof e.seq === "number") entry.seq = e.seq;
+    const atts = normalizeAttachments(e.attachments);
+    if (atts.length) entry.attachments = atts;
     return entry;
   }
   function restoreLog() {
@@ -435,6 +749,7 @@
       if (!entry) continue;
       if (typeof entry.seq === "number" && entry.seq > maxSeq) maxSeq = entry.seq;
       const el = entry.parts ? createPartsLine(entry.kind, entry.parts) : createLogLine(entry.kind, entry.text);
+      appendAttachments(el, entry.attachments);
       $log.appendChild(el);
       logRows.push({ entry, el });
     }
@@ -458,8 +773,11 @@
         ? assistantPrefix() + item.text
         : item.text;
       const el = createLogLine(item.kind, text);
+      const atts = normalizeAttachments(item.attachments);
+      appendAttachments(el, atts);
       $log.appendChild(el);
       const entry = { kind: item.kind, text };
+      if (atts.length) entry.attachments = atts;
       if (typeof item.seq === "number") {
         entry.seq = item.seq;
         if (item.seq > maxSeq) maxSeq = item.seq;
@@ -742,14 +1060,28 @@
     });
   }
 
-  if ($settingsToggle) {
-    $settingsToggle.addEventListener("click", () => {
-      if (!$settingsPanel) return;
-      $settingsPanel.hidden = !$settingsPanel.hidden;
-      $settingsToggle.setAttribute("aria-expanded", $settingsPanel.hidden ? "false" : "true");
-      if (!$settingsPanel.hidden) loadAudioSettings();
-    });
+  function setSettingsOpen(open) {
+    if (!$settingsPanel) return;
+    $settingsPanel.hidden = !open;
+    if ($drawerBackdrop) $drawerBackdrop.hidden = !open;
+    if ($settingsToggle) $settingsToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      loadAudioSettings();
+      try { $settingsPanel.focus(); } catch (_) {}
+    }
   }
+  if ($settingsToggle) $settingsToggle.addEventListener("click", () => setSettingsOpen($settingsPanel.hidden));
+  if ($settingsClose) $settingsClose.addEventListener("click", () => setSettingsOpen(false));
+  if ($drawerBackdrop) $drawerBackdrop.addEventListener("click", () => setSettingsOpen(false));
+  if ($modalClose) $modalClose.addEventListener("click", () => closeAttachModal());
+  if ($modal) {
+    $modal.addEventListener("click", (e) => { if (e.target === $modal) closeAttachModal(); });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if ($modal && !$modal.hidden) { closeAttachModal(); return; }
+    if ($settingsPanel && !$settingsPanel.hidden) setSettingsOpen(false);
+  });
   if ($settingsSave) $settingsSave.addEventListener("click", saveSettings);
   if ($assistantNameInput) {
     $assistantNameInput.addEventListener("keydown", (e) => {
@@ -783,7 +1115,7 @@
   // --- serial playback queue (bc + say) ---
   let queue = [];
   let playing = false;
-  let lastPlayedKind = null;
+  let sayNeedsAck = false;
   let currentAudio = null;
   let sessionToken = 0;
   let lastSayGen = null;
@@ -863,7 +1195,7 @@
     }
     queue = [];
     playing = false;
-    lastPlayedKind = null;
+    sayNeedsAck = false;
     lastSayGen = null;
     sessionToken += 1;
     setAvatarSpeaking(false);
@@ -883,12 +1215,13 @@
       playing = false;
       currentAudio = null;
       setAvatarSpeaking(false);
-      if (lastPlayedKind === "say" && ws && ws.readyState === WebSocket.OPEN) {
+      if (sayNeedsAck && ws && ws.readyState === WebSocket.OPEN) {
         const msg = { type: "playback_done" };
         if (lastSayGen !== null && lastSayGen !== undefined) msg.gen = lastSayGen;
         ws.send(JSON.stringify(msg));
       }
-      lastPlayedKind = null;
+      sayNeedsAck = false;
+      lastSayGen = null;
       return;
     }
     const item = queue.shift();
@@ -911,8 +1244,10 @@
       audio.onplaying = null;
       audio.onended = null;
       audio.onerror = null;
-      lastPlayedKind = item.kind;
-      if (item.kind === "say") lastSayGen = item.gen;
+      if (item.kind === "say") {
+        sayNeedsAck = true;
+        lastSayGen = item.gen;
+      }
       playNext();
     };
     audio.onplaying = () => {
@@ -931,11 +1266,14 @@
     });
   }
 
-  function addLine(kind, text, seq) {
+  function addLine(kind, text, seq, attachments) {
     const stick = nearLogBottom();
     const entry = { kind, text };
     if (typeof seq === "number") entry.seq = seq;
+    const atts = normalizeAttachments(attachments);
+    if (atts.length) entry.attachments = atts;
     const div = createLogLine(kind, text);
+    appendAttachments(div, atts);
     $log.appendChild(div);
     pushLogRow(entry, div);
     if (stick) scrollLogToEnd();
@@ -1004,9 +1342,9 @@
     updatePartialText(value);
     if (stick) scrollLogToEnd();
   }
-  function finalizePartial(text, seq) {
+  function finalizePartial(text, seq, attachments) {
     const value = String(text || "");
-    if (!partialEl) { addLine("user", "あなた: " + value, seq); return; }
+    if (!partialEl) { addLine("user", "あなた: " + value, seq, attachments); return; }
     const stick = nearLogBottom();
     const el = partialEl.el;
     updatePartialText(value);
@@ -1022,7 +1360,10 @@
       }
     }
     partialEl = null;
+    const atts = normalizeAttachments(attachments);
+    appendAttachments(el, atts);
     const entry = { kind: "user", parts };
+    if (atts.length) entry.attachments = atts;
     if (typeof seq === "number") entry.seq = seq;
     pushLogRow(entry, el);
     if (stick) scrollLogToEnd();
@@ -1059,6 +1400,7 @@
   function setAgentCollapsed(v) {
     agentCollapsed = v;
     $agentGrid.hidden = v;
+    if (!v) $agentPanel.hidden = false;
     $agentToggle.textContent = v ? "+" : "−";
     $agentToggle.setAttribute("aria-label", v ? "エージェントログを開く" : "エージェントログを折りたたむ");
   }
@@ -1249,6 +1591,14 @@
         "agent-result"
       );
       if (row && partial.length > RESULT_MAX) row.title = partial;
+    }
+    const atts = normalizeAttachments(msg.attachments);
+    if (atts.length) {
+      const box = document.createElement("div");
+      box.className = "agent-atts";
+      for (const a of atts) box.appendChild(createAttNode(a));
+      pane.logEl.appendChild(box);
+      pane.logEl.scrollTop = pane.logEl.scrollHeight;
     }
   }
   function flushPendingPanes() {
@@ -1475,7 +1825,7 @@
       else if (msg.type === "user_text") {
         const seq = typeof msg.seq === "number" ? msg.seq : null;
         if (seq === null || seq > convSeq) {
-          finalizePartial(msg.text || "", seq === null ? undefined : seq);
+          finalizePartial(msg.text || "", seq === null ? undefined : seq, msg.attachments);
           if (seq !== null) convSeq = Math.max(convSeq, seq);
         }
       }
@@ -1483,9 +1833,9 @@
         const hasSeq = typeof msg.seq === "number";
         const seq = hasSeq ? msg.seq : null;
         if (!msg.append) {
-          if (!hasSeq) addLine("assistant", assistantPrefix() + msg.text);
+          if (!hasSeq) addLine("assistant", assistantPrefix() + msg.text, undefined, msg.attachments);
           else if (seq > convSeq) {
-            addLine("assistant", assistantPrefix() + msg.text, seq);
+            addLine("assistant", assistantPrefix() + msg.text, seq, msg.attachments);
             convSeq = Math.max(convSeq, seq);
           }
         } else if (!hasSeq) {
@@ -1497,7 +1847,7 @@
             }
           }
           if (last) {
-            last.el.textContent += msg.text;
+            rowTextNode(last.el).textContent += msg.text;
             last.entry.text += msg.text;
             saveLog();
           } else addLine("assistant", assistantPrefix() + msg.text);
@@ -1523,14 +1873,14 @@
               const off = typeof msg.offset === "number" ? msg.offset : rawLen;
               if (rawLen - off < msg.text.length) {
                 const suffix = msg.text.slice(rawLen - off);
-                row.el.textContent += suffix;
+                rowTextNode(row.el).textContent += suffix;
                 row.entry.text += suffix;
                 saveLog();
               }
             }
             convSeq = Math.max(convSeq, seq);
           } else if (seq > convSeq) {
-            addLine("assistant", assistantPrefix() + msg.text, seq);
+            addLine("assistant", assistantPrefix() + msg.text, seq, msg.attachments);
             convSeq = Math.max(convSeq, seq);
           }
         }
@@ -1654,15 +2004,230 @@
     }
   }
 
+  // --- attachments: pending chips + upload ---
+  const ATTACH_MAX_COUNT = 5;
+  const ATTACH_MAX_BYTES = 25 * 1024 * 1024;
+  const ATTACH_EXT_KIND = { png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", pdf: "pdf", txt: "text", md: "text", markdown: "text", csv: "text", tsv: "text", json: "text", jsonl: "text", log: "text", py: "text", js: "text", ts: "text", tsx: "text", jsx: "text", html: "text", htm: "text", css: "text", yml: "text", yaml: "text", xml: "text", ini: "text", conf: "text", toml: "text", c: "text", h: "text", cpp: "text", hpp: "text", cs: "text", go: "text", rs: "text", java: "text", kt: "text", sql: "text", sh: "text", bash: "text", ps1: "text", bat: "text", cmd: "text", vue: "text", svelte: "text", rb: "text", php: "text", swift: "text", dart: "text", lua: "text", r: "text", tex: "text" };
+  let pendingAttachments = [];
+  let attachSeq = 0;
+  let uploadingAttachments = false;
+  let submittingText = false;
+
+  function attachKindOf(name) {
+    const s = String(name || "");
+    const dot = s.lastIndexOf(".");
+    if (dot < 0) return "";
+    return ATTACH_EXT_KIND[s.slice(dot + 1).toLowerCase()] || "";
+  }
+  function updateComposerState() {
+    if ($textSend) {
+      $textSend.disabled = uploadingAttachments;
+      $textSend.textContent = uploadingAttachments ? "送信中…" : "送信";
+    }
+    if ($attachBtn) $attachBtn.disabled = uploadingAttachments || pendingAttachments.length >= ATTACH_MAX_COUNT;
+  }
+  function renderAttachChips() {
+    if (!$attachChips) return;
+    while ($attachChips.firstChild) $attachChips.removeChild($attachChips.firstChild);
+    $attachChips.hidden = !pendingAttachments.length;
+    for (const item of pendingAttachments) {
+      const chip = document.createElement("div");
+      chip.className = "att-chip";
+      chip.dataset.kind = item.kind;
+      if (item.kind === "image" && item.thumb) {
+        const img = document.createElement("img");
+        img.className = "att-chip-thumb";
+        img.src = item.thumb;
+        img.alt = item.name;
+        chip.appendChild(img);
+      } else {
+        const icon = document.createElement("span");
+        icon.className = "att-kind";
+        icon.dataset.kind = item.kind;
+        icon.textContent = item.kind === "pdf" ? "PDF" : "TXT";
+        chip.appendChild(icon);
+      }
+      const meta = document.createElement("span");
+      meta.className = "att-chip-meta";
+      const nm = document.createElement("span");
+      nm.className = "att-chip-name";
+      nm.textContent = item.name;
+      nm.title = item.name;
+      const sz = document.createElement("span");
+      sz.className = "att-chip-size";
+      sz.textContent = formatBytes(item.size);
+      meta.append(nm, sz);
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "att-chip-remove";
+      rm.setAttribute("aria-label", item.name + " を削除");
+      rm.textContent = "×";
+      rm.addEventListener("click", () => removePendingAttachment(item.key));
+      chip.append(meta, rm);
+      $attachChips.appendChild(chip);
+    }
+    updateComposerState();
+  }
+  function removePendingAttachment(key) {
+    if (uploadingAttachments) return;
+    for (const item of pendingAttachments) {
+      if (item.key !== key) continue;
+      if (item.thumb) { try { URL.revokeObjectURL(item.thumb); } catch (_) {} }
+    }
+    pendingAttachments = pendingAttachments.filter((x) => x.key !== key);
+    renderAttachChips();
+  }
+  function clearPendingAttachments() {
+    for (const item of pendingAttachments) {
+      if (item.thumb) { try { URL.revokeObjectURL(item.thumb); } catch (_) {} }
+    }
+    pendingAttachments = [];
+    renderAttachChips();
+  }
+  function addAttachFiles(fileList) {
+    const files = Array.prototype.slice.call(fileList || []);
+    for (const file of files) {
+      if (!file) continue;
+      const name = typeof file.name === "string" ? file.name : "";
+      if (pendingAttachments.length >= ATTACH_MAX_COUNT) {
+        showToast("添付は最大 " + ATTACH_MAX_COUNT + " 件まで");
+        break;
+      }
+      const kind = attachKindOf(name);
+      if (!kind) {
+        showToast((name || "このファイル") + " は添付できない種類だよ");
+        continue;
+      }
+      if (file.size > ATTACH_MAX_BYTES) {
+        showToast(name + " は大きすぎるよ（上限 25MB）");
+        continue;
+      }
+      const item = { key: "att" + (attachSeq += 1), file, kind, name, size: file.size || 0, thumb: null };
+      if (kind === "image") { try { item.thumb = URL.createObjectURL(file); } catch (_) {} }
+      pendingAttachments.push(item);
+    }
+    renderAttachChips();
+  }
+  if ($attachBtn && $attachInput) {
+    $attachBtn.addEventListener("click", () => { if (!uploadingAttachments) $attachInput.click(); });
+    $attachInput.addEventListener("change", () => {
+      addAttachFiles($attachInput.files);
+      $attachInput.value = "";
+    });
+  }
+  if ($chatArea) {
+    let dragDepth = 0;
+    const hasFiles = (e) => {
+      const dt = e.dataTransfer;
+      if (!dt || !dt.types) return false;
+      return Array.prototype.indexOf.call(dt.types, "Files") >= 0;
+    };
+    const showDrop = (on) => { if ($dropOverlay) $dropOverlay.hidden = !on; };
+    $chatArea.addEventListener("dragenter", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      showDrop(true);
+    });
+    $chatArea.addEventListener("dragover", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      showDrop(true);
+    });
+    $chatArea.addEventListener("dragleave", (e) => {
+      if (!hasFiles(e)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (!dragDepth) showDrop(false);
+    });
+    $chatArea.addEventListener("drop", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth = 0;
+      showDrop(false);
+      addAttachFiles(e.dataTransfer.files);
+    });
+  }
+  document.addEventListener("paste", (e) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const pasted = [];
+    if (cd.files && cd.files.length) {
+      for (const f of Array.prototype.slice.call(cd.files)) {
+        if (!f) continue;
+        if (f.name) { pasted.push(f); continue; }
+        const image = (f.type || "").indexOf("image/") === 0;
+        const ext = image ? ".png" : ".txt";
+        pasted.push(new File([f], "paste-" + Date.now() + ext, { type: f.type || "text/plain" }));
+      }
+    }
+    if (pasted.length) {
+      e.preventDefault();
+      addAttachFiles(pasted);
+      return;
+    }
+    const target = e.target;
+    const typing = !!(target && (target.id === "textInput" || target.tagName === "INPUT" || target.tagName === "TEXTAREA"));
+    const text = typeof cd.getData === "function" ? cd.getData("text/plain") : "";
+    if (!typing && text && text.trim()) {
+      e.preventDefault();
+      addAttachFiles([new File([text], "paste-" + Date.now() + ".txt", { type: "text/plain" })]);
+    }
+  });
+
   async function submitText() {
+    if (submittingText || uploadingAttachments) return;
     const text = ($textInput.value || "").trim();
-    if (!text) return;
+    const items = pendingAttachments.slice();
+    if (!text && !items.length) return;
+    submittingText = true;
+    try {
     resumeMouthAudio();
     const sock = connectSocket();
     try { await waitSocketOpen(sock); } catch (_) { showToast("接続エラー"); return; }
     if (sock !== ws || sock.readyState !== WebSocket.OPEN) { showToast("接続エラー"); return; }
-    $textInput.value = "";
-    sock.send(JSON.stringify({ type: "text_input", text }));
+    const ids = [];
+    if (items.length) {
+      uploadingAttachments = true;
+      updateComposerState();
+      try {
+        for (const item of items) {
+          const res = await fetch("/api/attachments?name=" + encodeURIComponent(item.name), {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: item.file,
+          });
+          if (!res || !res.ok) {
+            throw new Error(await responseDetail(res, "添付のアップロードに失敗した"));
+          }
+          const data = await res.json();
+          if (!data || typeof data.id !== "string" || !data.id) {
+            throw new Error("添付のアップロードに失敗した");
+          }
+          ids.push(data.id);
+        }
+      } catch (err) {
+        uploadingAttachments = false;
+        updateComposerState();
+        showToast(err && err.message ? err.message : "添付のアップロードに失敗した");
+        return;
+      }
+      uploadingAttachments = false;
+      updateComposerState();
+    }
+    if (sock !== ws || sock.readyState !== WebSocket.OPEN) { showToast("接続エラー"); return; }
+    const payload = { type: "text_input", text };
+    if (ids.length) payload.attachments = ids;
+    if ($textInput.value.trim() === text) $textInput.value = "";
+    if (items.length) {
+      for (const item of items) { if (item.thumb) { try { URL.revokeObjectURL(item.thumb); } catch (_) {} } }
+      pendingAttachments = pendingAttachments.filter((i) => !items.includes(i));
+      renderAttachChips();
+    }
+    sock.send(JSON.stringify(payload));
+    } finally {
+      submittingText = false;
+    }
   }
 
   $composer.addEventListener("submit", (e) => {

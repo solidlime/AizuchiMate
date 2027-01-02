@@ -569,10 +569,18 @@ def test_stream_disabled_agent_does_not_attach_tools(tmp_path, monkeypatch):
     assert "tool_choice" not in calls[0]
 
 
-def test_ws_zero_content_tool_call_speaks_fallback_and_submits(tmp_path, monkeypatch):
+def test_ws_zero_content_tool_call_gets_llm_wording_and_submits(tmp_path, monkeypatch):
     _auth(tmp_path, monkeypatch)
     fake_mgr = FakeManager()
-    _setup_ws(monkeypatch, fake_mgr, lambda req: _tool_lines(preface=None))
+
+    def handler(req):
+        last = req["messages"][-1]
+        content = last.get("content") if isinstance(last, dict) else None
+        if isinstance(content, str) and content.startswith("（システム通知：直前のツール実行"):
+            return _content_lines("承ったよ。")
+        return _tool_lines(preface=None)
+
+    _setup_ws(monkeypatch, fake_mgr, handler)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"type": "start"})
@@ -583,10 +591,10 @@ def test_ws_zero_content_tool_call_speaks_fallback_and_submits(tmp_path, monkeyp
             lambda m: m.get("type") == "agent_task" and m.get("status") == "started",
         )
         says = [m for m in seen if m.get("type") == "say"]
-        assert [s["text"] for s in says] == ["任せて。"]
+        assert [s["text"] for s in says] == ["承ったよ。"]
         assistant = [m for m in seen if m.get("type") == "assistant_text"]
         assert assistant == [
-            {"type": "assistant_text", "text": "任せて。", "seq": 2, "offset": 0}
+            {"type": "assistant_text", "text": "承ったよ。", "seq": 2, "offset": 0}
         ]
         tasks = [m for m in seen if m.get("type") == "agent_task"]
         assert tasks == [
@@ -620,7 +628,7 @@ def test_ws_zero_content_tool_call_speaks_fallback_and_submits(tmp_path, monkeyp
             hist = list(sess.history)
         assert hist[-2:] == [
             {"role": "user", "content": "明日の東京の天気を調べて"},
-            {"role": "assistant", "content": "任せて。"},
+            {"role": "assistant", "content": "承ったよ。"},
         ]
 
 
@@ -1914,10 +1922,47 @@ def test_discarded_report_acks_task(tmp_path, monkeypatch):
     assert tid not in store.pending_brief()
 
 
-def test_delegation_fallback_status_search_never_speaks_raw_dump():
-    raw = "- id=task-1 status=done result=**前提** hogehoge"
-    assert server._delegation_fallback(["status"], [raw]) == "状況を確認したよ。"
-    assert server._delegation_fallback(["search"], [raw]) == "検索したよ。"
+def test_delegation_followup_wording_comes_from_llm_not_fixed_phrases(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    assert not hasattr(server, "_delegation_fallback")
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    calls = []
+    status_args = json.dumps({"action": "status", "task_id": tid})
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        calls.append(json["messages"])
+        if len(calls) == 1:
+            return FakeStreamResp(_tool_call_lines([("delegate_task", status_args)]))
+        if len(calls) == 2:
+            return FakeStreamResp(["data: [DONE]"])
+        return FakeStreamResp(_content_lines("確認できたよ。"))
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    out = list(server.generate_reply_stream([], "状況教えて", delegations=[]))
+    assert out == ["確認できたよ。"]
+    assert len(calls) == 3
+
+
+def test_delegation_silent_when_llm_gives_no_wording(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    calls = []
+    status_args = json.dumps({"action": "status", "task_id": tid})
+
+    def fake_stream(method, url, headers=None, json=None, timeout=None):
+        calls.append(json["messages"])
+        if len(calls) == 1:
+            return FakeStreamResp(_tool_call_lines([("delegate_task", status_args)]))
+        return FakeStreamResp(["data: [DONE]"])
+
+    monkeypatch.setattr(server.httpx, "stream", fake_stream)
+    out = list(server.generate_reply_stream([], "状況教えて", delegations=[]))
+    assert out == []
+    assert len(calls) == 3
 
 
 def test_new_session_acks_other_session_unreported(tmp_path, monkeypatch):
@@ -2136,10 +2181,18 @@ def test_cancelled_report_guard_skips_llm(tmp_path, monkeypatch):
     assert sess.report_q.empty()
 
 
-def test_ws_non_submit_fallback_is_short(tmp_path, monkeypatch):
+def test_ws_non_submit_reply_wording_comes_from_llm(tmp_path, monkeypatch):
     _auth(tmp_path, monkeypatch)
     fake_mgr = FakeManager()
-    _setup_ws(monkeypatch, fake_mgr, lambda req: _tool_lines_args('{"action":"list"}'))
+
+    def handler(req):
+        last = req["messages"][-1]
+        content = last.get("content") if isinstance(last, dict) else None
+        if isinstance(content, str) and content.startswith("（システム通知：直前のツール実行"):
+            return _content_lines("わかったよ。")
+        return _tool_lines_args('{"action":"list"}')
+
+    _setup_ws(monkeypatch, fake_mgr, handler)
     client = TestClient(server.app)
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"type": "start"})
@@ -2147,7 +2200,7 @@ def test_ws_non_submit_fallback_is_short(tmp_path, monkeypatch):
         _send_utterance(ws)
         seen = _recv_until(ws, lambda m: m.get("type") == "say")
         texts = [m["text"] for m in seen if m.get("type") == "say"]
-        assert "わかった。" in texts
+        assert "わかったよ。" in texts
 
 
 def test_ws_status_action_result_reaches_user_and_llm(tmp_path, monkeypatch):
@@ -2416,7 +2469,7 @@ def test_reported_task_report_guard_skips_llm(tmp_path, monkeypatch):
     assert sess.report_q.empty()
 
 
-def test_report_interrupted_after_say_does_not_ack(tmp_path, monkeypatch):
+def test_report_interrupted_after_say_is_acked_without_history(tmp_path, monkeypatch):
     _auth(tmp_path, monkeypatch)
     store = server.task_store.reset_task_store(tmp_path / "tasks.json")
     tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
@@ -2443,7 +2496,7 @@ def test_report_interrupted_after_say_does_not_ack(tmp_path, monkeypatch):
     assert sess.report_q.empty()
     assert [m["text"] for m in emitted if m.get("type") == "say"] == ["一文目。"]
     assert sess.history == []
-    assert store.get(tid)["reported"] is False
+    assert store.get(tid)["reported"] is True
 
 
 def test_persona_prompt_cache_respects_ttl(tmp_path, monkeypatch):
@@ -2901,9 +2954,13 @@ def test_handle_report_llm_failure_emits_error_only(tmp_path, monkeypatch):
         yield ""
 
     monkeypatch.setattr(server, "generate_reply_stream", fail_stream)
-    sess._handle_report(
-        {"id": "", "goal": "調べ物", "ok": True, "result": "結果", "error": ""}
-    )
+    rep = {"id": "", "goal": "調べ物", "ok": True, "result": "結果", "error": ""}
+    sess._handle_report(rep)
+    assert sess.report_q.get_nowait() is rep
+    assert not any(e.get("type") == "error" for e in events)
+    events.clear()
+    sess._handle_report(rep)
+    assert sess.report_q.empty()
     assert not any(e.get("type") in ("assistant_text", "say") for e in events)
     errs = [e for e in events if e.get("type") == "error"]
     assert len(errs) == 1
@@ -2930,6 +2987,154 @@ def test_report_tag_only_stream_emits_error_and_returns_listening(tmp_path, monk
         "task": "調べ物",
     }
     sess._handle_report(rep)
+    assert sess.report_q.get_nowait() is rep
+    assert not any(m.get("type") == "error" for m in emitted)
+    emitted.clear()
+    sess._handle_report(rep)
+    assert sess.report_q.empty()
     assert not any(m.get("type") in ("assistant_text", "say") for m in emitted)
     assert any(m.get("type") == "error" for m in emitted)
     assert sess.state == "listening"
+
+
+def test_report_generation_exception_requeues_then_succeeds(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    calls = {"n": 0}
+
+    def fake_stream(history, text):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise server.LLMGenerationError("failed")
+        yield "晴れだよ。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    monkeypatch.setattr(
+        server, "synthesize_speech", lambda text: server.AUDIO_DIR / "test_say.wav"
+    )
+    sess = server.Session()
+    sess._log_event = lambda msg: None
+    sess.active = True
+    sess.state = "listening"
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    rep = {"id": tid, "goal": "天気", "ok": True, "result": "晴れ", "error": ""}
+    sess._handle_report(rep)
+    assert sess.report_q.get_nowait() is rep
+    assert not any(m.get("type") == "error" for m in emitted)
+    assert not any(m.get("type") == "say" for m in emitted)
+    assert store.get(tid)["reported"] is False
+    sess._handle_report(rep)
+    assert sess.report_q.empty()
+    assert calls["n"] == 2
+    assert [m["text"] for m in emitted if m.get("type") == "say"] == ["晴れだよ。"]
+    assert not any(m.get("type") == "error" for m in emitted)
+    assert store.get(tid)["reported"] is True
+
+
+def test_report_empty_stream_retries_then_emits_error_and_acks(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    calls = {"n": 0}
+
+    def empty_stream(history, text):
+        calls["n"] += 1
+        return iter(())
+
+    monkeypatch.setattr(server, "generate_reply_stream", empty_stream)
+    sess = server.Session()
+    sess._log_event = lambda msg: None
+    sess.active = True
+    sess.state = "listening"
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    rep = {"id": tid, "goal": "天気", "ok": True, "result": "晴れ", "error": ""}
+    sess._handle_report(rep)
+    assert sess.report_q.get_nowait() is rep
+    assert not any(m.get("type") == "error" for m in emitted)
+    assert store.get(tid)["reported"] is False
+    sess._handle_report(rep)
+    assert sess.report_q.empty()
+    assert calls["n"] == 2
+    assert len([m for m in emitted if m.get("type") == "error"]) == 1
+    assert store.get(tid)["reported"] is True
+
+
+def test_report_tts_exception_after_emit_emits_error_and_acks(tmp_path, monkeypatch):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    monkeypatch.setattr(server, "generate_reply_stream", lambda h, t: iter(["晴れだよ。"]))
+    calls = {"n": 0}
+
+    def fail_tts(text):
+        calls["n"] += 1
+        raise RuntimeError("tts down")
+
+    monkeypatch.setattr(server, "synthesize_speech", fail_tts)
+    sess = server.Session()
+    sess._log_event = lambda msg: None
+    sess.active = True
+    sess.state = "listening"
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    rep = {"id": tid, "goal": "天気", "ok": True, "result": "晴れ", "error": ""}
+    sess._handle_report(rep)
+    assert sess.report_q.empty()
+    assert calls["n"] == 1
+    assert not any(m.get("type") == "say" for m in emitted)
+    assert len([m for m in emitted if m.get("type") == "error"]) == 1
+    assert sess.state == "listening"
+    assert [m for m in emitted if m.get("type") == "state"][-1] == {
+        "type": "state",
+        "value": "listening",
+    }
+    assert store.get(tid)["reported"] is True
+
+
+def test_report_waits_for_recent_user_voice_and_state_reset_clears(
+    tmp_path, monkeypatch
+):
+    _auth(tmp_path, monkeypatch)
+    store = server.task_store.reset_task_store(tmp_path / "tasks.json")
+    tid = store.create(goal="天気", task="天気", timeout_sec=60.0)
+    store.mark_done(tid, ok=True, result="晴れ")
+    calls = {"n": 0}
+
+    def fake_stream(history, text):
+        calls["n"] += 1
+        yield "晴れだよ。"
+
+    monkeypatch.setattr(server, "generate_reply_stream", fake_stream)
+    monkeypatch.setattr(
+        server, "synthesize_speech", lambda text: server.AUDIO_DIR / "test_say.wav"
+    )
+    sess = server.Session()
+    sess.active = True
+    sess.state = "listening"
+    emitted = []
+    monkeypatch.setattr(sess, "emit", lambda msg, log=True: emitted.append(msg))
+    rep = {"id": tid, "goal": "天気", "ok": True, "result": "晴れ", "error": ""}
+    sess._user_voice_ts = time.time()
+    sess._handle_report(rep)
+    assert sess.report_q.get_nowait() is rep
+    assert calls["n"] == 0
+    with sess._state_lock:
+        sess._apply_state_locked("thinking")
+        assert sess._user_voice_ts is None
+        assert sess._user_holding is False
+        sess._apply_state_locked("listening")
+    sess._user_voice_ts = 10.0
+    assert sess._user_busy_locked(10.0 + server.REPORT_SILENCE_SEC) is False
+    assert sess._user_busy_locked(10.0 + server.REPORT_SILENCE_SEC - 0.01) is True
+    sess._user_voice_ts = time.time() - server.REPORT_SILENCE_SEC - 0.001
+    sess._handle_report(rep)
+    assert sess.report_q.empty()
+    assert calls["n"] == 1
+    assert [m["text"] for m in emitted if m.get("type") == "say"] == ["晴れだよ。"]
+    assert store.get(tid)["reported"] is True

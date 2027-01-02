@@ -41,8 +41,8 @@ task fields: id, session_id, goal, task, timeout_sec, status(pending/done/timeou
 - UI は設定パネル（歯車）でアシスタント名を編集・保存。assistant 行ラベルとログ復元ラベルに反映（既定 "ヘルタ"、固定 "AI: " は廃止）。タブ title も更新。プロンプトやエージェントペインのラベルには入れない。
 - LLM 失敗/ストリーム失敗時は assistant_text も say も出さず WS `{"type":"error","message":"応答の生成に失敗した"}` のみ emit する（`kind:"error"` は JSONL 会話ログにのみ記録）。フォールバック発話経路 `LLM_FALLBACK` は廃止。
 - UI は error をトースト通知（右上固定・5秒自動消滅・複数可・role=status/aria-live・音声なし）で表示。接続エラー/マイク取得エラーもトースト併用（ログ行は残す）。
-- 例外: ツールのみ実行でテキスト無し→follow-up も空の最終保険（action 別: submit 受付 / status / search / steer / cancel / ack）は正常発話として say で出す。status/search は固定文（「状況を確認したよ。」/「検索したよ。」）のみで、結果の生テキストは混ぜない。
-- レポートターンの LLM 生成が失敗した場合、そのタスクは ack されず未報告（`reported=False`）のまま残る（自動再試行はせず、次回の状況ブロックに残る）。ただし dead session の未報告 finished タスク（セッション close 後に完了したもの、前プロセスの残骸、別セッションの非 pending のもの）は `on_done`/`_discard_reports`・起動時 `mark_stale_on_startup`・新セッション開始時の `ack_other_sessions` で ack され、次セッションには漏れない（旧セッションの pending は `ack_other_sessions` の対象外で、完了時に旧 `on_done` が ack し結果は発話されない）。
+- 例外: ツールのみ実行でテキスト無し→follow-up も空のときは、最後にもう一度だけ LLM に一言を促す（固定文の保険は使わない）。それでも空なら無言で終える。結果の生テキストは読み上げない。
+- レポート発話はユーザー発話中・他ターン処理中・非 listening のあいだ `report_q` に戻して待つ（`_user_voice_ts` から `REPORT_SILENCE_SEC`(既定 0.8s) 未満、`_user_holding`、`turn_q` 非空、または state が listening 以外）。LLM 失敗・空ストリーム・演技タグのみで発話できなかった場合は 1 回だけ再試行し、2 回目も失敗なら `error` を emit して ack する（未報告を残さない）。途中まで発話した後に barge-in 等で `_gen` が変わった場合は ack のみ行う（履歴には追記しない）。close/stop 中は ack のみ。dead session の未報告 finished タスクただし dead session の未報告 finished タスク（セッション close 後に完了したもの、前プロセスの残骸、別セッションの非 pending のもの）は `on_done`/`_discard_reports`・起動時 `mark_stale_on_startup`・新セッション開始時の `ack_other_sessions` で ack され、次セッションには漏れない（旧セッションの pending は `ack_other_sessions` の対象外で、完了時に旧 `on_done` が ack し結果は発話されない）。
 
 ## 6. UI タスクペイン
 
